@@ -1,0 +1,23 @@
+# Rust / Tauri
+/src-tauri/target/
+/target/
+**/*.rs.bk
+
+# Node
+node_modules/
+/dist/
+*.local
+
+# Local media + native binaries fetched at setup time
+/samples/
+/src-tauri/lib/
+
+# App runtime data / logs
+*.log
+logs/
+
+# Editor / OS
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store

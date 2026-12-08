@@ -1,0 +1,11 @@
+[package]
+name = "moonfros-core"
+version = "0.1.0"
+edition = "2021"
+description = "Platform-independent logic for MoonFros Player: parsing, matching, models, storage schema."
+publish = false
+
+[dependencies]
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"

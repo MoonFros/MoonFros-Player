@@ -1,0 +1,3 @@
+[workspace]
+members = ["crates/moonfros-core", "src-tauri"]
+resolver = "2"
