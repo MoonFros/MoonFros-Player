@@ -178,3 +178,31 @@ back door.
   scan tests never touch the real library; `MOONFROS_SCAN=<folder>` scans and
   prints a report headlessly; `MOONFROS_UITEST=library` drives the real library
   screen (scan, card click, player check).
+
+## D13 — Metadata providers (Phase 4)
+
+- **No written phase list exists; Phase 4 is taken as metadata matching.**
+  The Phase 1 parser gives a title and year; this phase asks a provider for a
+  canonical title, year, overview and poster, and shows the best match.
+- **AniList is keyless; TMDB needs the user's key.** Anime (`is_anime`/`is_ova`)
+  goes to AniList. Everything else goes to TMDB. The key is saved in the local
+  `settings` table through a first-run banner; “Skip” leaves movies without
+  metadata but never blocks the library.
+- **Trait in core, network in the app.** `MetadataProvider` and the candidate
+  types live in `moonfros-core`; the `ureq` clients live in
+  `src-tauri/providers.rs`. Responses are cached in `metadata_cache` for seven
+  days, so repeat lookups do not hit the network.
+- **Alias scoring.** AniList's English title (`Frieren: Beyond Journey's End`)
+  hid the original query (`Sousou no Frieren`) and picked a spin-off. Candidates
+  now carry aliases (romaji, original title) and are scored on all of them.
+  Threshold is 0.75 after observing that unrelated titles reach ~0.7 on
+  Jaro-Winkler.
+- **Path prefix.** `canonicalize()` on Windows returns `\\?\C:\...`; scans now
+  strip that for `library_folders.path` and rewrite older rows on the next scan.
+  Unit test `folder_path_has_no_verbatim_prefix` plus a real scan cover it.
+- **Library scan tests.** Eleven tests in `library.rs` use an in-memory schema
+  and temporary folders: add, ignore non-video, rescan/update, two files, parsed
+  episode fields, missing, return, prefix strip, old-row cleanup.
+- **Proof.** AniList returned id 154587, “Frieren: Beyond Journey's End”, 2023,
+  score 1.000, poster and overview. TMDB without a key returns “TMDB API key is
+  not set.” The Info button opens the match in a modal with the poster.

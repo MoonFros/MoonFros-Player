@@ -55,6 +55,22 @@ pub struct LibraryOverview {
     pub extras: i64,
 }
 
+/// Windows `canonicalize` returns a verbatim path (`\\?\C:\...`). Strip it so
+/// folder rows are readable and compare equal across runs.
+fn clean_string(input: &str) -> String {
+    if let Some(rest) = input.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = input.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        input.to_string()
+    }
+}
+
+fn clean_path(path: &Path) -> String {
+    clean_string(&path.display().to_string())
+}
+
 /// Walks `root`, parses every video file, and upserts it into the database.
 pub(crate) fn scan(conn: &mut Connection, root: &Path) -> Result<ScanReport, String> {
     let started = Instant::now();
@@ -64,9 +80,33 @@ pub(crate) fn scan(conn: &mut Connection, root: &Path) -> Result<ScanReport, Str
     let canonical = root
         .canonicalize()
         .map_err(|e| format!("could not resolve {}: {e}", root.display()))?;
-    let folder_path = canonical.display().to_string();
+    let folder_path = clean_path(&canonical);
 
     let tx = conn.transaction().map_err(|e| e.to_string())?;
+
+    // Older scans stored the verbatim prefix. Clean those rows first so the
+    // upsert below matches instead of creating a second folder.
+    {
+        let mut stmt = tx
+            .prepare("SELECT id, path FROM library_folders")
+            .map_err(|e| e.to_string())?;
+        let rows: Vec<(i64, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        drop(stmt);
+        for (id, existing) in rows {
+            let cleaned = clean_string(&existing);
+            if cleaned != existing {
+                tx.execute(
+                    "UPDATE OR IGNORE library_folders SET path = ?1 WHERE id = ?2",
+                    params![cleaned, id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+    }
     tx.execute(
         "INSERT INTO library_folders(path, kind) VALUES(?1, 'mixed')
          ON CONFLICT(path) DO NOTHING",
@@ -335,4 +375,204 @@ pub fn library_overview(
         .lock()
         .map_err(|_| "database lock was poisoned".to_string())?;
     overview(&conn)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let mut path = std::env::temp_dir();
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let t = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            path.push(format!("moonfros_test_{tag}_{}_{n}_{t}", std::process::id()));
+            fs::create_dir_all(&path).unwrap();
+            TempDir(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn db() -> Connection {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        moonfros_core::db::migrate(&mut conn).unwrap();
+        conn
+    }
+
+    fn touch(dir: &Path, name: &str) -> PathBuf {
+        let path = dir.join(name);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&path, b"not a real video").unwrap();
+        path
+    }
+
+    #[test]
+    fn clean_string_strips_drive_prefix() {
+        assert_eq!(clean_string(r"\\?\C:\Media\Shows"), r"C:\Media\Shows");
+    }
+
+    #[test]
+    fn clean_string_strips_unc_prefix() {
+        assert_eq!(clean_string(r"\\?\UNC\server\share"), r"\\server\share");
+    }
+
+    #[test]
+    fn clean_string_leaves_normal_paths() {
+        assert_eq!(clean_string(r"C:\Media"), r"C:\Media");
+    }
+
+    #[test]
+    fn scan_adds_videos_and_ignores_other_files() {
+        let dir = TempDir::new("add");
+        touch(dir.path(), "The.Matrix.1999.1080p.BluRay.x264-GROUP.mkv");
+        touch(dir.path(), "notes.txt");
+
+        let mut conn = db();
+        let report = scan(&mut conn, dir.path()).unwrap();
+        assert_eq!(report.files_seen, 1);
+        assert_eq!(report.added, 1);
+        assert_eq!(report.updated, 0);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+
+        let view = overview(&conn).unwrap();
+        assert_eq!(view.files, 1);
+        assert_eq!(view.movies, 1);
+        assert_eq!(view.episodes, 0);
+        assert_eq!(view.entries[0].title, "The Matrix");
+        assert_eq!(view.entries[0].year, Some(1999));
+        assert!(view.entries[0].tags.iter().any(|t| t == "1080p"));
+    }
+
+    #[test]
+    fn rescan_updates_without_duplicating() {
+        let dir = TempDir::new("rescan");
+        touch(dir.path(), "Show.Name.1x07.HDTV.x264-LOL.mkv");
+
+        let mut conn = db();
+        let first = scan(&mut conn, dir.path()).unwrap();
+        assert_eq!(first.added, 1);
+
+        let second = scan(&mut conn, dir.path()).unwrap();
+        assert_eq!(second.added, 0);
+        assert_eq!(second.updated, 1);
+
+        let view = overview(&conn).unwrap();
+        assert_eq!(view.files, 1);
+        assert_eq!(view.episodes, 1);
+        assert_eq!(view.entries[0].season, Some(1));
+        assert_eq!(view.entries[0].episode, Some(7));
+    }
+
+    #[test]
+    fn two_files_become_two_entries() {
+        let dir = TempDir::new("two");
+        touch(dir.path(), "A.Movie.2020.1080p.mkv");
+        touch(dir.path(), "A.Movie.2020.720p.mkv");
+
+        let mut conn = db();
+        let report = scan(&mut conn, dir.path()).unwrap();
+        assert_eq!(report.added, 2);
+        assert_eq!(overview(&conn).unwrap().files, 2);
+    }
+
+    #[test]
+    fn scan_keeps_parsed_episode_fields() {
+        let dir = TempDir::new("episode");
+        touch(dir.path(), "Attack on Titan/Season 2/E01.mkv");
+
+        let mut conn = db();
+        scan(&mut conn, dir.path()).unwrap();
+        let view = overview(&conn).unwrap();
+        assert_eq!(view.entries.len(), 1);
+        let entry = &view.entries[0];
+        assert_eq!(entry.title, "Attack on Titan");
+        assert_eq!(entry.kind, "episode");
+        assert_eq!(entry.season, Some(2));
+        assert_eq!(entry.episode, Some(1));
+    }
+
+    #[test]
+    fn removed_file_is_marked_missing_and_hidden() {
+        let dir = TempDir::new("missing");
+        let file = touch(dir.path(), "Breaking.Bad.S02E05.720p.HDTV.x264-KILLERS.mkv");
+
+        let mut conn = db();
+        scan(&mut conn, dir.path()).unwrap();
+        fs::remove_file(&file).unwrap();
+
+        let report = scan(&mut conn, dir.path()).unwrap();
+        assert_eq!(report.files_seen, 0);
+        assert_eq!(report.missing, 1);
+        assert_eq!(overview(&conn).unwrap().files, 0);
+    }
+
+    #[test]
+    fn rescan_clears_missing_when_file_returns() {
+        let dir = TempDir::new("returns");
+        let file = touch(dir.path(), "Movie.Name.2.0.2012.mkv");
+
+        let mut conn = db();
+        scan(&mut conn, dir.path()).unwrap();
+        fs::remove_file(&file).unwrap();
+        scan(&mut conn, dir.path()).unwrap();
+        assert_eq!(overview(&conn).unwrap().files, 0);
+
+        fs::write(&file, b"again").unwrap();
+        let report = scan(&mut conn, dir.path()).unwrap();
+        assert_eq!(report.missing, 0);
+        assert_eq!(overview(&conn).unwrap().files, 1);
+    }
+
+    #[test]
+    fn folder_path_has_no_verbatim_prefix() {
+        let dir = TempDir::new("prefix");
+        let mut conn = db();
+        scan(&mut conn, dir.path()).unwrap();
+
+        let view = overview(&conn).unwrap();
+        assert_eq!(view.folders.len(), 1);
+        assert!(!view.folders[0].path.starts_with(r"\\?\"));
+        assert!(!view.folders[0].path.starts_with(r"\\?\UNC\"));
+    }
+
+    #[test]
+    fn existing_verbatim_folder_rows_are_cleaned() {
+        let dir = TempDir::new("clean-old");
+        let mut conn = db();
+        let clean = clean_path(&dir.path().canonicalize().unwrap());
+        let verbatim = format!(r"\\?\{clean}");
+
+        conn.execute(
+            "INSERT INTO library_folders(path, kind) VALUES(?1, 'mixed')",
+            params![verbatim],
+        )
+        .unwrap();
+
+        scan(&mut conn, dir.path()).unwrap();
+        let view = overview(&conn).unwrap();
+        assert_eq!(view.folders.len(), 1);
+        assert_eq!(view.folders[0].path, clean);
+    }
 }

@@ -74,6 +74,21 @@ type DbStatus = {
   log_dir: string;
 };
 
+type MetadataStatus = {
+  tmdb_key_set: boolean;
+};
+
+type MetadataResult = {
+  provider: string;
+  provider_id: string;
+  title: string;
+  year: number | null;
+  overview: string;
+  poster_url: string | null;
+  score: number;
+  query: string;
+};
+
 function bytes(size: number): string {
   if (size < 1024) return `${size} B`;
   if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`;
@@ -122,38 +137,52 @@ function meta(entry: LibEntry): string {
 function EntryCard({
   entry,
   onPlay,
+  onInfo,
 }: {
   entry: LibEntry;
   onPlay: (path: string) => void;
+  onInfo: (path: string) => void;
 }) {
   return (
-    <button
-      onClick={() => onPlay(entry.path)}
-      className="group overflow-hidden rounded-xl border border-white/10 bg-[#0e1120] text-left transition hover:border-[#7aa2ff]/60"
+    <div
+      className="group overflow-hidden rounded-xl border border-white/10 bg-[#0e1120] transition hover:border-[#7aa2ff]/60"
       title={entry.path}
     >
-      <div className="flex aspect-video items-center justify-center bg-gradient-to-br from-[#1b2340] to-[#0a0d17]">
-        <span className="text-[10px] uppercase tracking-widest text-white/25 transition group-hover:text-[#a9c4ff]">
-          ▶ Play
-        </span>
-      </div>
-      <div className="p-3">
-        <div className="truncate text-sm text-white/85">
-          {entry.title || entry.relative_path}
+      <button
+        onClick={() => onPlay(entry.path)}
+        className="block w-full text-left"
+      >
+        <div className="flex aspect-video items-center justify-center bg-gradient-to-br from-[#1b2340] to-[#0a0d17]">
+          <span className="text-[10px] uppercase tracking-widest text-white/25 transition group-hover:text-[#a9c4ff]">
+            ▶ Play
+          </span>
         </div>
-        <div className="mt-0.5 flex items-center gap-2 font-mono text-[10px] text-white/40">
-          <span>{meta(entry)}</span>
-          <span>{bytes(entry.size_bytes)}</span>
-        </div>
-        {entry.tags.length > 0 && (
-          <div className="mt-2 flex flex-wrap gap-1">
-            {entry.tags.slice(0, 4).map((t) => (
-              <Badge key={t}>{t}</Badge>
-            ))}
+        <div className="px-3 pt-3">
+          <div className="truncate text-sm text-white/85">
+            {entry.title || entry.relative_path}
           </div>
-        )}
+          <div className="mt-0.5 flex items-center gap-2 font-mono text-[10px] text-white/40">
+            <span>{meta(entry)}</span>
+            <span>{bytes(entry.size_bytes)}</span>
+          </div>
+          {entry.tags.length > 0 && (
+            <div className="mt-2 flex flex-wrap gap-1">
+              {entry.tags.slice(0, 4).map((t) => (
+                <Badge key={t}>{t}</Badge>
+              ))}
+            </div>
+          )}
+        </div>
+      </button>
+      <div className="flex justify-end px-3 pb-2 pt-1">
+        <button
+          onClick={() => onInfo(entry.path)}
+          className="rounded-md border border-white/15 px-2 py-1 text-[10px] text-white/55 transition hover:bg-white/5"
+        >
+          Info
+        </button>
       </div>
-    </button>
+    </div>
   );
 }
 
@@ -161,10 +190,12 @@ function EntrySection({
   title,
   entries,
   onPlay,
+  onInfo,
 }: {
   title: string;
   entries: LibEntry[];
   onPlay: (path: string) => void;
+  onInfo: (path: string) => void;
 }) {
   if (entries.length === 0) return null;
   return (
@@ -174,7 +205,12 @@ function EntrySection({
       </h2>
       <div className="mt-2 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4">
         {entries.map((entry) => (
-          <EntryCard key={entry.id} entry={entry} onPlay={onPlay} />
+          <EntryCard
+            key={entry.id}
+            entry={entry}
+            onPlay={onPlay}
+            onInfo={onInfo}
+          />
         ))}
       </div>
     </section>
@@ -196,6 +232,14 @@ function Library({
   const [error, setError] = useState<string | null>(null);
   const [pathInput, setPathInput] = useState("");
   const [sample, setSample] = useState<string | null>(null);
+  const [tmdbSet, setTmdbSet] = useState(false);
+  const [showKey, setShowKey] = useState(false);
+  const [keyInput, setKeyInput] = useState("");
+  const [keyBusy, setKeyBusy] = useState(false);
+  const [metaPath, setMetaPath] = useState<string | null>(null);
+  const [meta, setMeta] = useState<MetadataResult | null>(null);
+  const [metaError, setMetaError] = useState<string | null>(null);
+  const [metaBusy, setMetaBusy] = useState(false);
 
   const reload = useCallback(async () => {
     try {
@@ -210,7 +254,42 @@ function Library({
     invoke<string | null>("demo_media_path")
       .then(setSample)
       .catch(() => setSample(null));
+    invoke<MetadataStatus>("metadata_status")
+      .then((s) => {
+        setTmdbSet(s.tmdb_key_set);
+        setShowKey(!s.tmdb_key_set);
+      })
+      .catch(() => {});
   }, [reload]);
+
+  async function saveKey() {
+    setKeyBusy(true);
+    try {
+      await invoke("set_tmdb_key", { key: keyInput });
+      setTmdbSet(true);
+      setShowKey(false);
+      setKeyInput("");
+      setError(null);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setKeyBusy(false);
+    }
+  }
+
+  async function openInfo(path: string) {
+    setMetaPath(path);
+    setMeta(null);
+    setMetaError(null);
+    setMetaBusy(true);
+    try {
+      setMeta(await invoke<MetadataResult>("metadata_fetch", { path }));
+    } catch (e) {
+      setMetaError(String(e));
+    } finally {
+      setMetaBusy(false);
+    }
+  }
 
   const scan = useCallback(
     async (path: string) => {
@@ -272,6 +351,12 @@ function Library({
         <span className="text-xs text-white/40">{brand.maker}</span>
         <div className="ml-auto flex items-center gap-2">
           <button
+            onClick={() => setShowKey(true)}
+            className="rounded-lg border border-white/15 px-3 py-1.5 text-xs text-white/70 transition hover:bg-white/5"
+          >
+            TMDB key{tmdbSet ? " ✓" : ""}
+          </button>
+          <button
             onClick={addFolder}
             className="rounded-lg bg-[#7aa2ff] px-3 py-1.5 text-xs font-medium text-[#07080f] transition hover:bg-[#a9c4ff]"
           >
@@ -297,6 +382,40 @@ function Library({
 
       <main className="flex-1 overflow-auto px-6 py-5">
         <div className="mx-auto max-w-6xl space-y-5">
+          {showKey && (
+            <section className="rounded-xl border border-[#7aa2ff]/30 bg-[#101833] p-4">
+              <h2 className="text-sm font-semibold text-white/80">
+                TMDB API key (optional)
+              </h2>
+              <p className="mt-1 text-xs leading-relaxed text-white/45">
+                Anime uses AniList and needs no key. Movies use TMDB. The key is
+                saved in your local database, never in the project files.
+              </p>
+              <div className="mt-2 flex gap-2">
+                <input
+                  type="password"
+                  value={keyInput}
+                  onChange={(e) => setKeyInput(e.target.value)}
+                  placeholder="Paste your TMDB v3 API key"
+                  className="min-w-0 flex-1 rounded-lg border border-white/10 bg-black/30 px-3 py-2 font-mono text-xs text-white/70 outline-none focus:border-[#7aa2ff]"
+                />
+                <button
+                  onClick={saveKey}
+                  disabled={keyBusy || !keyInput.trim()}
+                  className="rounded-lg bg-[#7aa2ff] px-3 py-2 text-xs font-medium text-[#07080f] transition hover:bg-[#a9c4ff] disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  {keyBusy ? "Saving…" : "Save key"}
+                </button>
+                <button
+                  onClick={() => setShowKey(false)}
+                  className="rounded-lg border border-white/15 px-3 py-2 text-xs text-white/70 transition hover:bg-white/5"
+                >
+                  Skip
+                </button>
+              </div>
+            </section>
+          )}
+
           <section className="rounded-xl border border-white/10 bg-[#0e1120] p-4">
             <div className="flex flex-wrap gap-2">
               <input
@@ -376,19 +495,30 @@ function Library({
             </section>
           ) : (
             <>
-              <EntrySection title="Movies" entries={movies} onPlay={onPlay} />
+              <EntrySection
+                title="Movies"
+                entries={movies}
+                onPlay={onPlay}
+                onInfo={openInfo}
+              />
               <EntrySection
                 title="Episodes"
                 entries={episodes}
                 onPlay={onPlay}
+                onInfo={openInfo}
               />
-              <EntrySection title="Other" entries={others} onPlay={onPlay} />
+              <EntrySection
+                title="Other"
+                entries={others}
+                onPlay={onPlay}
+                onInfo={openInfo}
+              />
             </>
           )}
 
           <p className="break-all text-[11px] text-white/25">
-            Phase 3 of 7 — library scan and browse. Metadata and posters come
-            later.{" "}
+            Phase 4 of 7 — metadata matching. AniList needs no key; TMDB uses
+            your key.{" "}
             {dbError
               ? `database error: ${dbError}`
               : db
@@ -397,6 +527,60 @@ function Library({
           </p>
         </div>
       </main>
+
+      {metaPath && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-6"
+          onClick={() => setMetaPath(null)}
+        >
+          <div
+            className="max-h-full w-full max-w-2xl overflow-auto rounded-xl border border-white/15 bg-[#0e1120] p-5"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start gap-2">
+              <h2 className="text-base font-semibold text-white/85">
+                {meta?.title ?? "Metadata"}
+              </h2>
+              <button
+                onClick={() => setMetaPath(null)}
+                className="ml-auto rounded-lg border border-white/15 px-3 py-1.5 text-xs text-white/70 transition hover:bg-white/5"
+              >
+                Close
+              </button>
+            </div>
+            {metaBusy && (
+              <p className="mt-3 text-xs text-white/40">Fetching metadata…</p>
+            )}
+            {metaError && (
+              <p className="mt-3 text-xs text-red-400">{metaError}</p>
+            )}
+            {meta && (
+              <div className="mt-3 flex gap-4">
+                {meta.poster_url && (
+                  <img
+                    src={meta.poster_url}
+                    alt=""
+                    className="h-56 w-40 shrink-0 rounded-lg object-cover"
+                    referrerPolicy="no-referrer"
+                  />
+                )}
+                <div className="min-w-0 flex-1">
+                  <div className="font-mono text-[11px] text-white/40">
+                    {meta.provider} · {meta.year ?? "?"} · score{" "}
+                    {(meta.score * 100).toFixed(0)}%
+                  </div>
+                  <p className="mt-2 whitespace-pre-line text-xs leading-relaxed text-white/55">
+                    {meta.overview || "No overview."}
+                  </p>
+                  <p className="mt-3 truncate font-mono text-[10px] text-white/25">
+                    {metaPath}
+                  </p>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 }

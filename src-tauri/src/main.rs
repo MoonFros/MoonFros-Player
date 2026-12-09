@@ -5,6 +5,7 @@ mod logging;
 mod library;
 mod mpv;
 mod player;
+mod providers;
 mod storage;
 
 // Brings `App::manage` and `AppHandle::run_on_main_thread` into scope.
@@ -30,6 +31,7 @@ fn main() {
             run_player_if_requested(app);
             run_ui_test_if_requested(app);
             run_scan_if_requested(app);
+            run_meta_if_requested(app);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -46,10 +48,68 @@ fn main() {
             player::demo_media_path,
             player::ui_test_log,
             library::library_scan,
-            library::library_overview
+            library::library_overview,
+            providers::metadata_status,
+            providers::set_tmdb_key,
+            providers::metadata_fetch
         ])
         .run(tauri::generate_context!())
         .expect("failed to start MoonFros Player");
+}
+
+/// Headless metadata fetch used to prove Phase 4 from a terminal.
+///
+/// `MOONFROS_META=<path>` parses the path, asks AniList (anime) or TMDB
+/// (everything else), prints the best match, then exits.
+fn run_meta_if_requested(app: &tauri::App) {
+    if !cfg!(debug_assertions) {
+        return;
+    }
+    let Ok(path) = std::env::var("MOONFROS_META") else {
+        return;
+    };
+    if path.trim().is_empty() {
+        return;
+    }
+
+    let handle = app.handle().clone();
+    let db_path = app.state::<storage::Database>().path.clone();
+
+    tauri::async_runtime::spawn(async move {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let result = tauri::async_runtime::spawn_blocking(move || {
+            let mut conn = moonfros_core::db::open(&db_path).map_err(|e| e.to_string())?;
+            providers::fetch(&mut conn, &path)
+        })
+        .await;
+
+        let code = match result {
+            Ok(Ok(meta)) => {
+                println!(
+                    "[meta] provider={} id={} score={:.3}",
+                    meta.provider, meta.provider_id, meta.score
+                );
+                println!(
+                    "[meta] query={:?} -> title={:?} year={:?}",
+                    meta.query, meta.title, meta.year
+                );
+                println!("[meta] poster={}", meta.poster_url.as_deref().unwrap_or("-"));
+                let overview: String = meta.overview.chars().take(180).collect();
+                println!("[meta] overview={overview}");
+                0
+            }
+            Ok(Err(e)) => {
+                println!("[meta] ERROR {e}");
+                1
+            }
+            Err(e) => {
+                println!("[meta] ERROR task failed: {e}");
+                1
+            }
+        };
+        println!("[meta] finished");
+        handle.exit(code);
+    });
 }
 
 /// Headless library scan used to prove Phase 3 from a terminal.

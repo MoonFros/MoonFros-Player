@@ -9,9 +9,9 @@ plays exactly as it would in mpv.
 
 ## Status
 
-Phase 3 of 7 — library scan and browse. Pick a folder, and MoonFros walks it,
-parses every video name, stores it in SQLite, and shows movies and episodes in
-a grid. Clicking a card plays it. Metadata providers and posters come later.
+Phase 4 of 7 — metadata matching. Anime uses AniList (no key needed); movies use
+TMDB with a key saved in local settings. The library shows the matched title,
+overview and poster. Scanning, browsing and playback from Phase 3 still work.
 
 ## Requirements to build
 

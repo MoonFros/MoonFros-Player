@@ -6,9 +6,11 @@
 //! or mobile build later.
 
 pub mod db;
+pub mod metadata;
 pub mod models;
 pub mod parser;
 
 pub use db::{open, migrate, schema_version, DbError, SCHEMA_VERSION};
+pub use metadata::{best_match, normalize_title, title_score, MetadataCandidate, MetadataProvider, MetadataQuery};
 pub use models::MediaKind;
 pub use parser::{parse_name, parse_path, ParsedMedia};

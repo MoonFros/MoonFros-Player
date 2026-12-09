@@ -8,4 +8,5 @@ publish = false
 [dependencies]
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
+strsim = "0.11"
 thiserror = "2"
