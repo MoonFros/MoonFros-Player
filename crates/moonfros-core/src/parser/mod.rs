@@ -92,6 +92,47 @@ impl ParsedMedia {
             self.title.clone()
         }
     }
+
+    /// Display badges derived from the parsed tags, deduplicated in order.
+    pub fn tags(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        if let Some(r) = self.resolution {
+            out.push(r.to_string());
+        }
+        if let Some(s) = self.source {
+            out.push(s.as_str().to_string());
+        }
+        if let Some(v) = self.video_codec {
+            out.push(v.as_str().to_string());
+        }
+        if let Some(a) = self.audio_codec {
+            out.push(a.as_str().to_string());
+        }
+        if let Some(h) = self.hdr {
+            out.push(h.as_str().to_string());
+        }
+        if let Some(e) = self.edition {
+            out.push(e.as_str().to_string());
+        }
+        for f in &self.flags {
+            out.push(f.as_str().to_string());
+        }
+        if let Some(g) = &self.release_group {
+            out.push(g.clone());
+        }
+        if self.is_anime {
+            out.push("anime".to_string());
+        }
+        if self.is_ova {
+            out.push("OVA".to_string());
+        }
+        if self.is_extra {
+            out.push("extra".to_string());
+        }
+        let mut seen = std::collections::HashSet::new();
+        out.retain(|t| seen.insert(t.clone()));
+        out
+    }
 }
 
 const VIDEO_EXTENSIONS: &[&str] = &[
@@ -107,6 +148,14 @@ pub fn strip_extension(name: &str) -> String {
         }
     }
     name.to_string()
+}
+
+/// True when the path has an extension the parser recognises as video.
+pub fn is_video_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| VIDEO_EXTENSIONS.iter().any(|v| v.eq_ignore_ascii_case(e)))
+        .unwrap_or(false)
 }
 
 pub fn is_hash_like(token: &str) -> bool {
@@ -200,13 +249,12 @@ fn parse_with_parents(file_name: &str, parents: &[String]) -> ParsedMedia {
 
     let stem = strip_extension(file_name);
 
-    // Anime context: a leading fansub bracket, or any parent folder.
+    // Anime context: only a leading fansub bracket. Parent folders are used for
+    // season and title hints, never for absolute numbering: a scanned absolute
+    // path always has parents, which would turn "Movie 2" into episode 2.
     let tokens = tokenize::tokenize(&stem);
     let lg = leading_group(&tokens);
-    let mut anime_context = lg.is_some();
-    if !parents.is_empty() {
-        anime_context = true;
-    }
+    let anime_context = lg.is_some();
 
     // Release group from leading bracket.
     let mut used: std::collections::HashSet<usize> = std::collections::HashSet::new();

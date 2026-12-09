@@ -823,3 +823,30 @@ fn integration_title_case_lowercase_file() {
     let m = parse_name("the.matrix.1999.mkv");
     assert_eq!(m.title, "The Matrix");
 }
+
+#[test]
+fn tags_include_resolution_and_source() {
+    let m = parse_name("The.Matrix.1999.1080p.BluRay.x264-GROUP.mkv");
+    let tags = m.tags();
+    assert!(tags.contains(&"1080p".to_string()));
+    assert!(tags.contains(&"BluRay".to_string()));
+    assert!(tags.contains(&"H.264".to_string()));
+    assert!(tags.contains(&"GROUP".to_string()));
+}
+
+#[test]
+fn is_video_path_accepts_mkv() {
+    assert!(is_video_path(std::path::Path::new("a/b.MKV")));
+}
+
+#[test]
+fn is_video_path_rejects_text() {
+    assert!(!is_video_path(std::path::Path::new("a/b.txt")));
+}
+
+#[test]
+fn path_parent_alone_does_not_make_an_episode() {
+    let m = parse_path("Movies/Movie 2.mkv");
+    assert!(m.is_movie());
+    assert_eq!(m.episode, None);
+}

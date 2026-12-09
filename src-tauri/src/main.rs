@@ -2,6 +2,7 @@
 
 mod app_paths;
 mod logging;
+mod library;
 mod mpv;
 mod player;
 mod storage;
@@ -20,6 +21,7 @@ fn main() {
     );
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let database = storage::open()?;
             app.manage(database);
@@ -27,6 +29,7 @@ fn main() {
             run_spike_if_requested(app);
             run_player_if_requested(app);
             run_ui_test_if_requested(app);
+            run_scan_if_requested(app);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -41,10 +44,104 @@ fn main() {
             player::player_set_rect,
             player::parse_media,
             player::demo_media_path,
-            player::ui_test_log
+            player::ui_test_log,
+            library::library_scan,
+            library::library_overview
         ])
         .run(tauri::generate_context!())
         .expect("failed to start MoonFros Player");
+}
+
+/// Headless library scan used to prove Phase 3 from a terminal.
+///
+/// `MOONFROS_SCAN=<folder>` scans the folder into the app database, prints the
+/// report and the first entries, then exits.
+fn run_scan_if_requested(app: &tauri::App) {
+    if !cfg!(debug_assertions) {
+        return;
+    }
+    let Ok(folder) = std::env::var("MOONFROS_SCAN") else {
+        return;
+    };
+    if folder.trim().is_empty() {
+        return;
+    }
+
+    let handle = app.handle().clone();
+    let db_path = app.state::<storage::Database>().path.clone();
+
+    tauri::async_runtime::spawn(async move {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let result = tauri::async_runtime::spawn_blocking(move || {
+            let mut conn = moonfros_core::db::open(&db_path).map_err(|e| e.to_string())?;
+            let report = library::scan(&mut conn, std::path::Path::new(&folder))?;
+            let view = library::overview(&conn)?;
+            Ok::<_, String>((report, view))
+        })
+        .await;
+
+        let code = match result {
+            Ok(Ok((report, view))) => {
+                println!("[scan] folder={}", report.folder);
+                println!(
+                    "[scan] {} files: {} added, {} updated, {} missing, {} errors, {} ms",
+                    report.files_seen,
+                    report.added,
+                    report.updated,
+                    report.missing,
+                    report.errors.len(),
+                    report.duration_ms
+                );
+                for e in &report.errors {
+                    println!("[scan] error {e}");
+                }
+                println!(
+                    "[scan] library: {} movies, {} episodes, {} extras, {} files, {} folders",
+                    view.movies,
+                    view.episodes,
+                    view.extras,
+                    view.files,
+                    view.folders.len()
+                );
+                for entry in view.entries.iter().take(20) {
+                    let place = match (entry.season, entry.episode) {
+                        (Some(s), Some(e)) => format!("S{s:02}E{e:02}"),
+                        _ => match entry.absolute {
+                            Some(a) => format!("abs {a}"),
+                            None => entry
+                                .year
+                                .map(|y| y.to_string())
+                                .unwrap_or_else(|| "-".to_string()),
+                        },
+                    };
+                    println!(
+                        "[scan] {:>7} {:?} {} {}",
+                        entry.kind,
+                        entry.title,
+                        place,
+                        entry.relative_path
+                    );
+                    if !entry.tags.is_empty() {
+                        println!("[scan]         tags: {}", entry.tags.join(" | "));
+                    }
+                }
+                if report.files_seen == 0 {
+                    println!("[scan] WARN no video files found");
+                }
+                0
+            }
+            Ok(Err(e)) => {
+                println!("[scan] ERROR {e}");
+                1
+            }
+            Err(e) => {
+                println!("[scan] ERROR task failed: {e}");
+                1
+            }
+        };
+        println!("[scan] finished");
+        handle.exit(code);
+    });
 }
 
 /// Script injected into the real webview to click the on-screen controls and
@@ -118,6 +215,69 @@ const UI_TEST_SCRIPT: &str = r#"
 })();
 "#;
 
+/// Library version of the on-screen test: scans a folder from the UI, clicks a
+/// card, and checks the player state.
+const UI_LIBRARY_TEST_SCRIPT: &str = r#"
+(async () => {
+  const inv = window.__TAURI_INTERNALS__.invoke;
+  const log = (m) => inv('ui_test_log', { message: String(m) }).catch(() => {});
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const buttons = () => Array.from(document.querySelectorAll('button'));
+  const click = (text) => {
+    const b = buttons().find((e) => (e.textContent || '').trim() === text);
+    if (!b) return false;
+    b.click();
+    return true;
+  };
+  const clickContains = (text) => {
+    const b = buttons().find((e) => (e.textContent || '').includes(text));
+    if (!b) return false;
+    b.click();
+    return true;
+  };
+  const setInput = (el, value) => {
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+    setter.call(el, String(value));
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+  };
+  try {
+    let ready = false;
+    for (let i = 0; i < 25 && !ready; i++) {
+      await sleep(300);
+      ready = buttons().some((b) => (b.textContent || '').includes('The Matrix'));
+    }
+    log('library ready=' + ready + ' text=' + (document.body.innerText || '').replace(/\s+/g, ' ').slice(0, 500));
+    if (!ready) { log('FAIL library entries not shown'); return; }
+    const folder = window.__MF_TEST_FOLDER;
+    if (folder) {
+      const input = document.querySelector('input:not([type]), input[type=text]');
+      if (input) { setInput(input, folder); await sleep(200); }
+      if (!click('Scan folder')) { log('FAIL no Scan folder button'); return; }
+      await sleep(2500);
+      const body = (document.body.innerText || '').replace(/\s+/g, ' ');
+      const idx = body.indexOf('scanned');
+      log('ui scan=' + (idx >= 0 ? body.slice(idx, idx + 220) : 'no report text'));
+    }
+    if (!clickContains('The Matrix')) { log('FAIL no Matrix card'); return; }
+    await sleep(3000);
+    let st = await inv('player_status');
+    log('opened open=' + st.open + ' title=' + st.title + ' dur=' + st.duration.toFixed(2));
+    if (!st.open) { log('FAIL not open'); return; }
+    if (!click('Pause')) log('FAIL no Pause');
+    await sleep(800);
+    st = await inv('player_status');
+    log('pause paused=' + st.paused + ' pos=' + st.position.toFixed(2));
+    if (!click('Close')) log('FAIL no Close');
+    await sleep(1200);
+    st = await inv('player_status');
+    log('close open=' + st.open);
+    log('DONE');
+  } catch (e) {
+    log('ERROR ' + (e && e.message ? e.message : e));
+  }
+})();
+"#;
+
 /// Debug-only on-screen test: injects `UI_TEST_SCRIPT` and waits for it to exit
 /// the app. The script clicks the real React buttons, so it exercises the same
 /// handlers a user does.
@@ -125,7 +285,8 @@ fn run_ui_test_if_requested(app: &tauri::App) {
     if !cfg!(debug_assertions) {
         return;
     }
-    if std::env::var("MOONFROS_UITEST").as_deref() != Ok("1") {
+    let mode = std::env::var("MOONFROS_UITEST").unwrap_or_default();
+    if mode != "1" && mode != "library" {
         return;
     }
     let handle = app.handle().clone();
@@ -134,10 +295,20 @@ fn run_ui_test_if_requested(app: &tauri::App) {
         handle.exit(1);
         return;
     };
+    let test_folder = std::env::var("MOONFROS_TEST_FOLDER").ok();
     tauri::async_runtime::spawn(async move {
         std::thread::sleep(std::time::Duration::from_millis(2500));
-        println!("[uitest] injecting script");
-        if let Err(e) = window.eval(UI_TEST_SCRIPT) {
+        if let Some(folder) = test_folder {
+            let json = serde_json::to_string(&folder).unwrap_or_else(|_| "\"\"".to_string());
+            let _ = window.eval(&format!("window.__MF_TEST_FOLDER = {json};"));
+        }
+        println!("[uitest] injecting {mode} script");
+        let script = if mode == "library" {
+            UI_LIBRARY_TEST_SCRIPT
+        } else {
+            UI_TEST_SCRIPT
+        };
+        if let Err(e) = window.eval(script) {
             println!("[uitest] ERROR eval {e}");
             handle.exit(1);
             return;

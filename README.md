@@ -9,9 +9,9 @@ plays exactly as it would in mpv.
 
 ## Status
 
-Phase 2 of 7 — libmpv playback screen with a working control bar (play/pause,
-seek, volume) and filename metadata from the Phase 1 parser. Library scanning
-and metadata providers come later.
+Phase 3 of 7 — library scan and browse. Pick a folder, and MoonFros walks it,
+parses every video name, stores it in SQLite, and shows movies and episodes in
+a grid. Clicking a card plays it. Metadata providers and posters come later.
 
 ## Requirements to build
 

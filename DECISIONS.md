@@ -151,3 +151,30 @@ back door.
   same handlers a user does. Verified with the dev server running: pause set
   `paused=true`, play resumed, seek reached 3.9 s, volume became 35, and close
   set `open=false`.
+
+## D12 — Library scan and browse (Phase 3)
+
+- **No written phase list exists in the repo.** Phase 3 is taken as *library scan
+  and browse*: pick a folder, walk it, parse every file, store it, and show a
+  browsable grid. This is the natural step before metadata; recorded here so
+  later work does not re-decide it.
+- **Scanning uses `walkdir` and the Phase 1 parser.** Every video file becomes
+  one `media_items` row plus one `file_identities` row. Re-scan upserts by
+  `absolute_path`; files that disappeared are marked `missing=1` instead of
+  deleted. No schema change was needed: `0001_init.sql` already has the columns.
+- **Folder picker uses `tauri-plugin-dialog`.** The desktop app gets a native
+  directory picker; a text path box remains as a fallback and for single-file
+  playback.
+- **No network and no posters yet.** Cards use parsed titles and a gradient
+  placeholder. TMDB/AniList artwork is a later phase.
+- **Manual scan only.** `notify`-based live watching is deferred; the UI has
+  Add folder and Rescan. This keeps Phase 3 deterministic and testable.
+- **Parser fix found by scanning:** absolute paths always have parent folders,
+  and the old "any parent folder means anime" rule turned `Movie 2.mkv` into
+  episode 2. Anime absolute numbering now requires a leading `[Group]` bracket
+  (the dash form still works). Parent folders are still used for season and
+  title hints. Parser tests are now 206.
+- **Test hooks:** `MOONFROS_DATA_DIR` points the app at a temporary profile so
+  scan tests never touch the real library; `MOONFROS_SCAN=<folder>` scans and
+  prints a report headlessly; `MOONFROS_UITEST=library` drives the real library
+  screen (scan, card click, player check).

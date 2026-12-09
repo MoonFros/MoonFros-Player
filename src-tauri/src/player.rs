@@ -126,42 +126,7 @@ fn destroy(app: &tauri::AppHandle, session: Session) {
 }
 
 fn tags_for(path: &str) -> Vec<String> {
-    let m = moonfros_core::parse_path(path);
-    let mut tags = Vec::new();
-    if let Some(r) = m.resolution {
-        tags.push(r.to_string());
-    }
-    if let Some(s) = m.source {
-        tags.push(s.as_str().to_string());
-    }
-    if let Some(v) = m.video_codec {
-        tags.push(v.as_str().to_string());
-    }
-    if let Some(a) = m.audio_codec {
-        tags.push(a.as_str().to_string());
-    }
-    if let Some(h) = m.hdr {
-        tags.push(h.as_str().to_string());
-    }
-    if let Some(e) = m.edition {
-        tags.push(e.as_str().to_string());
-    }
-    for f in &m.flags {
-        tags.push(f.as_str().to_string());
-    }
-    if let Some(g) = &m.release_group {
-        tags.push(g.clone());
-    }
-    if m.is_anime {
-        tags.push("anime".to_string());
-    }
-    if m.is_ova {
-        tags.push("OVA".to_string());
-    }
-    if m.is_extra {
-        tags.push("extra".to_string());
-    }
-    tags
+    moonfros_core::parse_path(path).tags()
 }
 
 fn status_for(session: &Session) -> PlayerStatus {

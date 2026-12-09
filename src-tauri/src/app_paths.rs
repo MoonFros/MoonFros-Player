@@ -5,6 +5,10 @@ use std::path::PathBuf;
 
 /// Root for all MoonFros state (database, logs, cached artwork).
 pub fn data_dir() -> PathBuf {
+    // Test/portable override: keep library tests away from the real profile.
+    if let Some(dir) = std::env::var_os("MOONFROS_DATA_DIR") {
+        return PathBuf::from(dir);
+    }
     #[cfg(windows)]
     {
         if let Some(appdata) = std::env::var_os("APPDATA") {

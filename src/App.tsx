@@ -1,29 +1,46 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { brand } from "./brand";
 
-type ParsedInfo = {
-  file_name: string;
+type ScanReport = {
+  folder: string;
+  files_seen: number;
+  added: number;
+  updated: number;
+  missing: number;
+  errors: string[];
+  duration_ms: number;
+};
+
+type FolderInfo = {
+  id: number;
+  path: string;
+  files: number;
+};
+
+type LibEntry = {
+  id: number;
+  path: string;
+  relative_path: string;
   title: string;
   kind: string;
   year: number | null;
   season: number | null;
   episode: number | null;
-  episode_end: number | null;
-  absolute_episode: number | null;
-  release_group: string | null;
-  resolution: string | null;
-  video_codec: string | null;
-  audio_codec: string | null;
-  source: string | null;
-  hdr: string | null;
-  edition: string | null;
-  is_anime: boolean;
-  is_ova: boolean;
-  is_extra: boolean;
-  flags: string[];
-  confidence: number;
+  absolute: number | null;
+  size_bytes: number;
+  folder: string;
+  tags: string[];
+};
+
+type LibraryOverview = {
+  folders: FolderInfo[];
+  entries: LibEntry[];
+  files: number;
+  movies: number;
+  episodes: number;
+  extras: number;
 };
 
 type PlayerStatus = {
@@ -75,25 +92,6 @@ function clock(sec: number): string {
   return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`;
 }
 
-function tagsOf(info: ParsedInfo): string[] {
-  const out: string[] = [];
-  const push = (v: string | null) => {
-    if (v) out.push(v);
-  };
-  push(info.resolution);
-  push(info.source);
-  push(info.video_codec);
-  push(info.audio_codec);
-  push(info.hdr);
-  push(info.edition);
-  for (const f of info.flags) out.push(f);
-  push(info.release_group);
-  if (info.is_anime) out.push("anime");
-  if (info.is_ova) out.push("OVA");
-  if (info.is_extra) out.push("extra");
-  return [...new Set(out)];
-}
-
 function Badge({ children }: { children: string }) {
   return (
     <span className="rounded-md border border-white/10 bg-white/5 px-2 py-0.5 text-[10px] uppercase tracking-wide text-white/55">
@@ -102,7 +100,88 @@ function Badge({ children }: { children: string }) {
   );
 }
 
-function Home({
+function Stat({ label, value }: { label: string; value: number }) {
+  return (
+    <span className="rounded-lg border border-white/10 bg-[#0e1120] px-3 py-1.5 text-[11px] text-white/45">
+      <span className="text-white/80">{value}</span> {label}
+    </span>
+  );
+}
+
+function meta(entry: LibEntry): string {
+  if (entry.kind === "episode") {
+    if (entry.season != null && entry.episode != null) {
+      return `S${pad(entry.season)}E${pad(entry.episode)}`;
+    }
+    if (entry.absolute != null) return `Episode ${entry.absolute}`;
+  }
+  if (entry.year != null) return String(entry.year);
+  return entry.kind;
+}
+
+function EntryCard({
+  entry,
+  onPlay,
+}: {
+  entry: LibEntry;
+  onPlay: (path: string) => void;
+}) {
+  return (
+    <button
+      onClick={() => onPlay(entry.path)}
+      className="group overflow-hidden rounded-xl border border-white/10 bg-[#0e1120] text-left transition hover:border-[#7aa2ff]/60"
+      title={entry.path}
+    >
+      <div className="flex aspect-video items-center justify-center bg-gradient-to-br from-[#1b2340] to-[#0a0d17]">
+        <span className="text-[10px] uppercase tracking-widest text-white/25 transition group-hover:text-[#a9c4ff]">
+          ▶ Play
+        </span>
+      </div>
+      <div className="p-3">
+        <div className="truncate text-sm text-white/85">
+          {entry.title || entry.relative_path}
+        </div>
+        <div className="mt-0.5 flex items-center gap-2 font-mono text-[10px] text-white/40">
+          <span>{meta(entry)}</span>
+          <span>{bytes(entry.size_bytes)}</span>
+        </div>
+        {entry.tags.length > 0 && (
+          <div className="mt-2 flex flex-wrap gap-1">
+            {entry.tags.slice(0, 4).map((t) => (
+              <Badge key={t}>{t}</Badge>
+            ))}
+          </div>
+        )}
+      </div>
+    </button>
+  );
+}
+
+function EntrySection({
+  title,
+  entries,
+  onPlay,
+}: {
+  title: string;
+  entries: LibEntry[];
+  onPlay: (path: string) => void;
+}) {
+  if (entries.length === 0) return null;
+  return (
+    <section>
+      <h2 className="text-sm font-semibold text-white/80">
+        {title} <span className="ml-1 text-white/30">{entries.length}</span>
+      </h2>
+      <div className="mt-2 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4">
+        {entries.map((entry) => (
+          <EntryCard key={entry.id} entry={entry} onPlay={onPlay} />
+        ))}
+      </div>
+    </section>
+  );
+}
+
+function Library({
   onPlay,
   db,
   dbError,
@@ -111,160 +190,210 @@ function Home({
   db: DbStatus | null;
   dbError: string | null;
 }) {
-  const [path, setPath] = useState("");
-  const [info, setInfo] = useState<ParsedInfo | null>(null);
+  const [view, setView] = useState<LibraryOverview | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [report, setReport] = useState<ScanReport | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [pathInput, setPathInput] = useState("");
   const [sample, setSample] = useState<string | null>(null);
 
+  const reload = useCallback(async () => {
+    try {
+      setView(await invoke<LibraryOverview>("library_overview"));
+    } catch (e) {
+      setError(String(e));
+    }
+  }, []);
+
   useEffect(() => {
+    void reload();
     invoke<string | null>("demo_media_path")
       .then(setSample)
       .catch(() => setSample(null));
-  }, []);
+  }, [reload]);
 
-  const inspectPath = useCallback((next: string) => {
-    setPath(next);
-    setError(null);
-    if (!next.trim()) {
-      setInfo(null);
-      return;
-    }
-    invoke<ParsedInfo>("parse_media", { path: next })
-      .then(setInfo)
-      .catch((e) => {
-        setInfo(null);
+  const scan = useCallback(
+    async (path: string) => {
+      if (!path.trim()) {
+        setError("Type a folder path first.");
+        return;
+      }
+      setBusy(true);
+      setError(null);
+      setReport(null);
+      try {
+        const result = await invoke<ScanReport>("library_scan", { path });
+        setReport(result);
+        await reload();
+      } catch (e) {
         setError(String(e));
-      });
-  }, []);
+      } finally {
+        setBusy(false);
+      }
+    },
+    [reload]
+  );
 
-  useEffect(() => {
-    let unlisten: (() => void) | undefined;
-    getCurrentWebview()
-      .onDragDropEvent((event) => {
-        const payload = event.payload;
-        if (payload.type === "drop" && payload.paths.length > 0) {
-          inspectPath(payload.paths[0]);
-        }
-      })
-      .then((un) => {
-        unlisten = un;
-      })
-      .catch(() => {});
-    return () => {
-      if (unlisten) unlisten();
-    };
-  }, [inspectPath]);
+  async function addFolder() {
+    try {
+      const dir = await openDialog({ directory: true, multiple: false });
+      if (typeof dir === "string" && dir) {
+        setPathInput(dir);
+        await scan(dir);
+      }
+    } catch (e) {
+      setError(
+        "Folder picker is not available. Type a path and press Scan folder. " +
+          String(e)
+      );
+    }
+  }
 
-  const canPlay = path.trim().length > 0;
+  async function rescanAll() {
+    if (!view) return;
+    for (const folder of view.folders) {
+      await scan(folder.path);
+    }
+  }
+
+  const entries = view?.entries ?? [];
+  const movies = entries.filter((e) => e.kind === "movie");
+  const episodes = entries.filter((e) => e.kind === "episode");
+  const others = entries.filter(
+    (e) => e.kind !== "movie" && e.kind !== "episode"
+  );
 
   return (
     <div className="flex h-full flex-col bg-[#07080f]">
-      <header className="flex items-baseline gap-3 border-b border-white/10 px-6 py-4">
+      <header className="flex items-center gap-3 border-b border-white/10 px-6 py-4">
         <h1 className="text-lg font-semibold tracking-tight text-[#dfeaff]">
           {brand.name}
         </h1>
         <span className="text-xs text-white/40">{brand.maker}</span>
-        <span className="ml-auto text-xs italic text-white/30">{brand.slogan}</span>
+        <div className="ml-auto flex items-center gap-2">
+          <button
+            onClick={addFolder}
+            className="rounded-lg bg-[#7aa2ff] px-3 py-1.5 text-xs font-medium text-[#07080f] transition hover:bg-[#a9c4ff]"
+          >
+            Add folder…
+          </button>
+          <button
+            onClick={rescanAll}
+            disabled={busy || !view || view.folders.length === 0}
+            className="rounded-lg border border-white/15 px-3 py-1.5 text-xs text-white/70 transition hover:bg-white/5 disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            Rescan all
+          </button>
+          {sample && (
+            <button
+              onClick={() => onPlay(sample)}
+              className="rounded-lg border border-white/15 px-3 py-1.5 text-xs text-white/70 transition hover:bg-white/5"
+            >
+              Play sample clip
+            </button>
+          )}
+        </div>
       </header>
 
       <main className="flex-1 overflow-auto px-6 py-5">
-        <div className="mx-auto max-w-3xl space-y-4">
-          <section className="rounded-xl border border-white/10 bg-[#0e1120] p-5">
-            <h2 className="text-sm font-semibold text-white/80">Open a video</h2>
-            <p className="mt-1 text-xs leading-relaxed text-white/45">
-              Drop a video file on this window, or type a full path. The Phase 1
-              parser reads the file name first, then libmpv plays it.
-            </p>
-
-            <div className="mt-3 flex gap-2">
+        <div className="mx-auto max-w-6xl space-y-5">
+          <section className="rounded-xl border border-white/10 bg-[#0e1120] p-4">
+            <div className="flex flex-wrap gap-2">
               <input
-                value={path}
-                onChange={(e) => setPath(e.target.value)}
-                placeholder="Type a full path to a video file"
+                value={pathInput}
+                onChange={(e) => setPathInput(e.target.value)}
+                placeholder="Folder path (or a single video file path)"
                 className="min-w-0 flex-1 rounded-lg border border-white/10 bg-black/30 px-3 py-2 font-mono text-xs text-white/70 outline-none focus:border-[#7aa2ff]"
               />
               <button
-                onClick={() => inspectPath(path)}
-                className="rounded-lg border border-white/15 px-3 py-2 text-xs text-white/70 transition hover:bg-white/5"
+                onClick={() => scan(pathInput)}
+                disabled={busy}
+                className="rounded-lg border border-white/15 px-3 py-2 text-xs text-white/70 transition hover:bg-white/5 disabled:cursor-not-allowed disabled:opacity-40"
               >
-                Inspect
+                {busy ? "Scanning…" : "Scan folder"}
               </button>
               <button
-                onClick={() => canPlay && onPlay(path.trim())}
-                disabled={!canPlay}
-                className="rounded-lg bg-[#7aa2ff] px-3 py-2 text-xs font-medium text-[#07080f] transition hover:bg-[#a9c4ff] disabled:cursor-not-allowed disabled:opacity-40"
+                onClick={() => pathInput.trim() && onPlay(pathInput.trim())}
+                disabled={!pathInput.trim()}
+                className="rounded-lg border border-white/15 px-3 py-2 text-xs text-white/70 transition hover:bg-white/5 disabled:cursor-not-allowed disabled:opacity-40"
               >
-                Play
+                Play file
               </button>
             </div>
-
-            {sample && (
-              <button
-                onClick={() => onPlay(sample)}
-                className="mt-3 rounded-lg border border-white/15 px-3 py-2 text-xs text-white/70 transition hover:bg-white/5"
-              >
-                Play sample clip
-              </button>
-            )}
             {error && <p className="mt-2 text-xs text-red-400">{error}</p>}
+            {report && (
+              <p className="mt-2 break-all font-mono text-[11px] text-white/45">
+                scanned {report.folder}: {report.files_seen} files ·{" "}
+                {report.added} added · {report.updated} updated ·{" "}
+                {report.missing} missing · {report.errors.length} errors ·{" "}
+                {report.duration_ms} ms
+              </p>
+            )}
           </section>
 
-          {info && (
-            <section className="rounded-xl border border-white/10 bg-[#0e1120] p-5">
-              <h2 className="text-sm font-semibold text-white/80">
-                Parser result
-              </h2>
-              <div className="mt-2 text-base text-white/85">
-                {info.title || info.file_name}
-              </div>
-              <div className="mt-1 font-mono text-[11px] text-white/45">
-                kind={info.kind}
-                {info.year ? ` · year=${info.year}` : ""}
-                {info.season != null ? ` · S${pad(info.season)}` : ""}
-                {info.episode != null ? `E${pad(info.episode)}` : ""}
-                {info.absolute_episode != null
-                  ? ` · absolute=${info.absolute_episode}`
-                  : ""}
-                {` · confidence=${Math.round(info.confidence * 100)}%`}
-              </div>
-              <div className="mt-2 flex flex-wrap gap-1">
-                {tagsOf(info).map((t) => (
-                  <Badge key={t}>{t}</Badge>
+          <div className="flex flex-wrap gap-2">
+            <Stat label="folders" value={view?.folders.length ?? 0} />
+            <Stat label="files" value={view?.files ?? 0} />
+            <Stat label="movies" value={view?.movies ?? 0} />
+            <Stat label="episodes" value={view?.episodes ?? 0} />
+            <Stat label="extras" value={view?.extras ?? 0} />
+          </div>
+
+          {view && view.folders.length > 0 && (
+            <section>
+              <h2 className="text-sm font-semibold text-white/80">Folders</h2>
+              <ul className="mt-2 space-y-1">
+                {view.folders.map((folder) => (
+                  <li
+                    key={folder.id}
+                    className="flex items-center gap-3 rounded-lg border border-white/10 bg-[#0e1120] px-3 py-2"
+                  >
+                    <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-white/55">
+                      {folder.path}
+                    </span>
+                    <span className="text-[11px] text-white/35">
+                      {folder.files} files
+                    </span>
+                    <button
+                      onClick={() => scan(folder.path)}
+                      disabled={busy}
+                      className="rounded-md border border-white/15 px-2 py-1 text-[11px] text-white/60 transition hover:bg-white/5 disabled:opacity-40"
+                    >
+                      Rescan
+                    </button>
+                  </li>
                 ))}
-              </div>
+              </ul>
             </section>
           )}
 
-          <section className="rounded-xl border border-white/10 bg-[#0e1120] p-5">
-            <h2 className="text-sm font-semibold text-white/80">
-              Storage and logs
-            </h2>
-            {dbError && (
-              <p className="mt-2 text-xs text-red-400">database: {dbError}</p>
-            )}
-            {db ? (
-              <dl className="mt-3 space-y-1 font-mono text-[11px] text-white/50">
-                <div>
-                  <span className="text-white/30">database </span>
-                  {db.path} ({bytes(db.size_bytes)})
-                </div>
-                <div>
-                  <span className="text-white/30">schema </span>v
-                  {db.schema_version} · {db.tables.length} tables · writable
-                </div>
-                <div>
-                  <span className="text-white/30">logs </span>
-                  {db.log_dir}
-                </div>
-              </dl>
-            ) : (
-              !dbError && <p className="mt-2 text-xs text-white/30">checking…</p>
-            )}
-          </section>
+          {entries.length === 0 ? (
+            <section className="rounded-xl border border-dashed border-white/15 bg-[#0b0e18] p-8 text-center">
+              <p className="text-sm text-white/60">No files in the library yet.</p>
+              <p className="mt-1 text-xs text-white/35">
+                Press “Add folder…” and pick a folder of video files.
+              </p>
+            </section>
+          ) : (
+            <>
+              <EntrySection title="Movies" entries={movies} onPlay={onPlay} />
+              <EntrySection
+                title="Episodes"
+                entries={episodes}
+                onPlay={onPlay}
+              />
+              <EntrySection title="Other" entries={others} onPlay={onPlay} />
+            </>
+          )}
 
-          <p className="text-[11px] text-white/25">
-            Phase 2 of 7 — libmpv playback screen and controls. Library scanning
-            comes later.
+          <p className="break-all text-[11px] text-white/25">
+            Phase 3 of 7 — library scan and browse. Metadata and posters come
+            later.{" "}
+            {dbError
+              ? `database error: ${dbError}`
+              : db
+                ? `db: ${db.path} · schema v${db.schema_version}`
+                : ""}
           </p>
         </div>
       </main>
@@ -463,6 +592,6 @@ export default function App() {
   return file ? (
     <Player path={file} onClose={() => setFile(null)} />
   ) : (
-    <Home onPlay={setFile} db={db} dbError={dbError} />
+    <Library onPlay={setFile} db={db} dbError={dbError} />
   );
 }

@@ -1,1 +1,1 @@
-{"default":{"identifier":"default","description":"Base permissions for the MoonFros main window.","local":true,"windows":["main"],"permissions":["core:default"]}}
+{"default":{"identifier":"default","description":"Base permissions for the MoonFros main window.","local":true,"windows":["main"],"permissions":["core:default","dialog:default"]}}
