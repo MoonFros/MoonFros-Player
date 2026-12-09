@@ -93,5 +93,31 @@ window, prints the report to stdout, and exits with 0 on success / 1 on failure.
 Same code path as the button, so terminal output is real evidence rather than a
 second implementation that could drift. Verified on Windows: mpv v0.42.0,
 VO `gpu-next` on `d3d11[nv12]`, hardware decode `d3d11va`, 1920x1080 H.264 + AAC,
-played 5.76 s of 5.76 s with 0 dropped frames. It is not compiled out of release
-builds yet; gate it behind a debug/build flag before shipping Phase 1.
+played 5.76 s of 5.76 s with 0 dropped frames. From Phase 1 the whole mode is
+compiled out of release builds by a `if !cfg!(debug_assertions) { return; }`
+guard at the top of `run_spike_if_requested`, so a shipped binary has no spike
+back door.
+
+## D10 — Filename parser design (Phase 1)
+
+- **No `regex` crate.** The parser uses a hand-written tokenizer plus table-driven
+  tag lists. It keeps the crate dependency-light and makes each rule easy to test;
+  release names are regular enough that a tokenizer is sufficient.
+- **Dots/underscores split, but short decimals stay together.** `2.0` and `5.1`
+  are kept as one token (digit run <= 2 on each side), so `Movie.Name.2.0.2012`
+  keeps its version and audio layouts survive.
+- **Last year wins.** When several 4-digit years appear, the last one in
+  year range (1900-2099) is the release year: `Blade.Runner.2049.2017` -> title
+  "Blade Runner 2049", year 2017.
+- **Anime absolute numbering only in context.** A bare number becomes an episode
+  when a leading `[Group]` bracket exists, a parent folder exists, or the number
+  follows a `-` (`One Piece - 1015`). This avoids reading `Movie 2` as episode 2.
+- **`2.0` is a channel layout only next to an audio codec.** Without an adjacent
+  audio tag it stays title text, which is what `Movie.Name.2.0.2012` needs.
+  `5.1` and `7.1` are strong enough to be read on their own.
+- **Season folders are hints.** `Season 2`, `S02` in a parent folder set the
+  season; generic or tech-named folders are skipped. If the file name has no
+  title (e.g. `E01.mkv`), the nearest non-season folder becomes the title.
+- Public API: `parse_name(&str)` and `parse_path(impl AsRef<Path>)` return
+  `ParsedMedia` (title, year, season/episode/absolute, group, tech tags, flags,
+  confidence). Both are pure: no I/O, no network.

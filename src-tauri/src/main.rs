@@ -38,6 +38,10 @@ fn main() {
 /// Same code path as the "Run playback spike" button; it exists so the spike can
 /// be verified from a terminal without a human clicking anything.
 fn run_spike_if_requested(app: &tauri::App) {
+    // Debug-only back door: never shipped in a release build.
+    if !cfg!(debug_assertions) {
+        return;
+    }
     if std::env::var("MOONFROS_SPIKE").as_deref() != Ok("1") {
         return;
     }

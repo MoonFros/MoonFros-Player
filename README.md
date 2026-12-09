@@ -9,7 +9,8 @@ plays exactly as it would in mpv.
 
 ## Status
 
-Phase 0 of 7 — foundation. Nothing in the UI beyond the playback spike yet.
+Phase 1 of 7 — pure Rust filename parser in `moonfros-core` (202 passing tests,
+no UI, no network). The app UI still shows only the Phase 0 playback spike.
 
 ## Requirements to build
 
