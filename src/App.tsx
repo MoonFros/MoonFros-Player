@@ -38,6 +38,8 @@ type LibEntry = {
   watched: boolean;
 };
 
+type SortKey = "title" | "year" | "added";
+
 type LibraryOverview = {
   folders: FolderInfo[];
   entries: LibEntry[];
@@ -137,8 +139,6 @@ function meta(entry: LibEntry): string {
   if (entry.year != null) return String(entry.year);
   return entry.kind;
 }
-
-type SortKey = "title" | "year" | "added";
 
 function resumeAt(entry: LibEntry): number {
   if (entry.watched || entry.duration_ms <= 0) return 0;
@@ -606,8 +606,8 @@ function Library({
           )}
 
           <p className="break-all text-[11px] text-white/25">
-            Phase 6 of 7 — search and sort. Search by title, path or tag; sort
-            by title, year or recently added.{" "}
+            Phase 6 of 7 — search by title, path or tag; sort by title, year or
+            recently added.{" "}
             {dbError
               ? `database error: ${dbError}`
               : db
