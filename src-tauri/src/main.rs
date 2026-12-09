@@ -3,6 +3,7 @@
 mod app_paths;
 mod logging;
 mod mpv;
+mod player;
 mod storage;
 
 // Brings `App::manage` and `AppHandle::run_on_main_thread` into scope.
@@ -24,11 +25,105 @@ fn main() {
             app.manage(database);
             tracing::info!("startup complete");
             run_spike_if_requested(app);
+            run_player_if_requested(app);
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![mpv::spike_play, storage::db_status])
+        .invoke_handler(tauri::generate_handler![
+            mpv::spike_play,
+            storage::db_status,
+            player::player_open,
+            player::player_close,
+            player::player_status,
+            player::player_toggle_pause,
+            player::player_seek,
+            player::player_set_volume,
+            player::player_set_rect,
+            player::parse_media,
+            player::demo_media_path
+        ])
         .run(tauri::generate_context!())
         .expect("failed to start MoonFros Player");
+}
+
+/// Headless player mode used to prove Phase 2 from a terminal.
+///
+/// Set `MOONFROS_PLAY=<path>` to open the real player, play for a few seconds,
+/// print position/codec lines, and quit. `MOONFROS_PLAY_SECONDS` controls how
+/// long it plays (default 6).
+fn run_player_if_requested(app: &tauri::App) {
+    if !cfg!(debug_assertions) {
+        return;
+    }
+    let Ok(path) = std::env::var("MOONFROS_PLAY") else {
+        return;
+    };
+    if path.trim().is_empty() {
+        return;
+    }
+    let seconds: f64 = std::env::var("MOONFROS_PLAY_SECONDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(6.0);
+
+    let handle = app.handle().clone();
+    let Some(window) = app.get_webview_window("main") else {
+        println!("[player] ERROR no main window");
+        handle.exit(1);
+        return;
+    };
+
+    tauri::async_runtime::spawn(async move {
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        println!("[player] opening {path}");
+
+        let code = match player::open(&handle, &window, &path, 0.0, 0.0, 1200.0, 700.0) {
+            Ok(status) => {
+                println!(
+                    "[player] title={:?} kind={} {}x{} duration={:.2}s tags={:?}",
+                    status.title,
+                    status.kind,
+                    status.width,
+                    status.height,
+                    status.duration,
+                    status.tags
+                );
+                let iterations = (seconds.max(1.0) * 2.0) as usize;
+                println!("[player] polling {seconds:.1}s ({iterations} samples)");
+                let mut last = 0.0f64;
+                let mut last_duration = status.duration;
+                for _ in 0..iterations {
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    let s = player::player_status();
+                    last = s.position;
+                    if s.duration > 0.0 {
+                        last_duration = s.duration;
+                    }
+                    println!(
+                        "[player] t={:.2}s / {:.2}s paused={} hwdec={} dropped={}",
+                        s.position, s.duration, s.paused, s.hwdec, s.dropped
+                    );
+                }
+                let ok = last > 1.0;
+                if ok {
+                    println!(
+                        "[player] PASS — played {:.2}s of {:.2}s ({})",
+                        last, last_duration, status.title
+                    );
+                } else {
+                    println!("[player] FAIL — playback did not advance");
+                }
+                let _ = player::player_close(handle.clone()).await;
+                if ok { 0 } else { 1 }
+            }
+            Err(e) => {
+                println!("[player] ERROR {e}");
+                let _ = player::player_close(handle.clone()).await;
+                1
+            }
+        };
+        println!("[player] finished");
+        handle.exit(code);
+    });
 }
 
 /// Headless spike mode.

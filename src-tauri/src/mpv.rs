@@ -13,8 +13,8 @@ use libloading::{Library, Symbol};
 use serde::Serialize;
 use windows_sys::Win32::Foundation::{HWND, RECT};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, LoadCursorW, RegisterClassW,
-    CS_OWNDC, IDC_ARROW, WS_CHILD, WS_CLIPSIBLINGS, WS_VISIBLE, WNDCLASSW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, LoadCursorW, MoveWindow,
+    RegisterClassW, CS_OWNDC, IDC_ARROW, WS_CHILD, WS_CLIPSIBLINGS, WS_VISIBLE, WNDCLASSW,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 
@@ -22,7 +22,7 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 // mpv C API subset
 // ---------------------------------------------------------------------------
 
-type MpvHandle = *mut c_void;
+pub(crate) type MpvHandle = *mut c_void;
 
 const MPV_FORMAT_DOUBLE: c_int = 5;
 
@@ -46,12 +46,13 @@ struct MpvEventLogMessage {
     log_level: c_int,
 }
 
-struct MpvApi {
+pub(crate) struct MpvApi {
     // Holding the library keeps the function pointers below valid.
     _lib: Library,
     create: unsafe extern "C" fn() -> MpvHandle,
     initialize: unsafe extern "C" fn(MpvHandle) -> c_int,
     set_option_string: unsafe extern "C" fn(MpvHandle, *const c_char, *const c_char) -> c_int,
+    set_property_string: unsafe extern "C" fn(MpvHandle, *const c_char, *const c_char) -> c_int,
     command: unsafe extern "C" fn(MpvHandle, *const *const c_char) -> c_int,
     get_property: unsafe extern "C" fn(MpvHandle, *const c_char, c_int, *mut c_void) -> c_int,
     get_property_string: unsafe extern "C" fn(MpvHandle, *const c_char) -> *mut c_char,
@@ -73,7 +74,7 @@ macro_rules! load_symbol {
 }
 
 impl MpvApi {
-    fn load(path: &std::path::Path) -> Result<Self, String> {
+    pub(crate) fn load(path: &std::path::Path) -> Result<Self, String> {
         // SAFETY: loading a DLL runs its DllMain. This is the same trust level as
         // any other dependency we ship; the file comes from the app's own folder.
         unsafe {
@@ -90,6 +91,11 @@ impl MpvApi {
                     lib,
                     unsafe extern "C" fn(MpvHandle, *const c_char, *const c_char) -> c_int,
                     "mpv_set_option_string"
+                ),
+                set_property_string: load_symbol!(
+                    lib,
+                    unsafe extern "C" fn(MpvHandle, *const c_char, *const c_char) -> c_int,
+                    "mpv_set_property_string"
                 ),
                 command: load_symbol!(
                     lib,
@@ -137,7 +143,7 @@ impl MpvApi {
         }
     }
 
-    fn error_text(&self, code: c_int) -> String {
+    pub(crate) fn error_text(&self, code: c_int) -> String {
         unsafe {
             let p = (self.error_string)(code);
             if p.is_null() {
@@ -148,7 +154,7 @@ impl MpvApi {
         }
     }
 
-    fn set_option(&self, mpv: MpvHandle, key: &str, value: &str) -> Result<(), String> {
+    pub(crate) fn set_option(&self, mpv: MpvHandle, key: &str, value: &str) -> Result<(), String> {
         let k = to_cstring(key);
         let v = to_cstring(value);
         let rc = unsafe { (self.set_option_string)(mpv, k.as_ptr(), v.as_ptr()) };
@@ -161,7 +167,20 @@ impl MpvApi {
         Ok(())
     }
 
-    fn run_command(&self, mpv: MpvHandle, args: &[&str]) -> Result<(), String> {
+    pub(crate) fn set_property(&self, mpv: MpvHandle, name: &str, value: &str) -> Result<(), String> {
+        let k = to_cstring(name);
+        let v = to_cstring(value);
+        let rc = unsafe { (self.set_property_string)(mpv, k.as_ptr(), v.as_ptr()) };
+        if rc < 0 {
+            return Err(format!(
+                "libmpv rejected property {name}={value}: {}",
+                self.error_text(rc)
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn run_command(&self, mpv: MpvHandle, args: &[&str]) -> Result<(), String> {
         let owned: Vec<CString> = args.iter().map(|a| to_cstring(a)).collect();
         let mut ptrs: Vec<*const c_char> = owned.iter().map(|c| c.as_ptr()).collect();
         ptrs.push(std::ptr::null());
@@ -176,7 +195,7 @@ impl MpvApi {
         Ok(())
     }
 
-    fn get_string(&self, mpv: MpvHandle, name: &str) -> Option<String> {
+    pub(crate) fn get_string(&self, mpv: MpvHandle, name: &str) -> Option<String> {
         let c = to_cstring(name);
         unsafe {
             let p = (self.get_property_string)(mpv, c.as_ptr());
@@ -189,7 +208,7 @@ impl MpvApi {
         }
     }
 
-    fn get_f64(&self, mpv: MpvHandle, name: &str) -> Option<f64> {
+    pub(crate) fn get_f64(&self, mpv: MpvHandle, name: &str) -> Option<f64> {
         let c = to_cstring(name);
         let mut value: f64 = 0.0;
         let rc = unsafe {
@@ -207,8 +226,37 @@ impl MpvApi {
         }
     }
 
-    fn get_i64(&self, mpv: MpvHandle, name: &str) -> Option<i64> {
+    pub(crate) fn get_i64(&self, mpv: MpvHandle, name: &str) -> Option<i64> {
         self.get_f64(mpv, name).map(|v| v as i64)
+    }
+
+    pub(crate) fn new_mpv(&self) -> MpvHandle {
+        unsafe { (self.create)() }
+    }
+
+    pub(crate) fn init(&self, mpv: MpvHandle) -> c_int {
+        unsafe { (self.initialize)(mpv) }
+    }
+
+    pub(crate) fn terminate(&self, mpv: MpvHandle) {
+        unsafe { (self.terminate_destroy)(mpv) }
+    }
+
+    /// Drains queued client events. libmpv expects the host to keep calling
+    /// `mpv_wait_event`; a bounded drain during status polls does that without
+    /// a dedicated event thread.
+    pub(crate) fn pump_events(&self, mpv: MpvHandle) {
+        for _ in 0..64 {
+            let event = unsafe { (self.wait_event)(mpv, 0.0) };
+            if event.is_null() {
+                break;
+            }
+            let id = unsafe { (*event).event_id };
+            if id == 0 {
+                // MPV_EVENT_NONE: queue is empty.
+                break;
+            }
+        }
     }
 }
 
@@ -224,7 +272,34 @@ const VIDEO_CLASS: &str = "MoonFrosVideoSurface\0";
 
 /// Creates a child window inside `parent` that libmpv can render into.
 /// Must run on the UI thread (it is created via `run_on_main_thread`).
-unsafe fn create_video_child(parent: isize, inset: i32) -> Result<isize, String> {
+pub(crate) unsafe fn create_video_child(parent: isize, inset: i32) -> Result<isize, String> {
+    let mut client = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    if GetClientRect(parent as HWND, &mut client) == 0 {
+        return Err(format!(
+            "GetClientRect failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let x = inset;
+    let y = inset;
+    let width = ((client.right - client.left) - inset * 2).max(320);
+    let height = ((client.bottom - client.top) - inset * 2).max(180);
+    create_video_child_rect(parent, x, y, width, height)
+}
+
+/// Creates a child window inside `parent` at a physical-pixel rectangle.
+pub(crate) unsafe fn create_video_child_rect(
+    parent: isize,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+) -> Result<isize, String> {
     if parent == 0 {
         return Err("the Tauri window has no native handle yet".into());
     }
@@ -259,29 +334,13 @@ unsafe fn create_video_child(parent: isize, inset: i32) -> Result<isize, String>
     // check.
     RegisterClassW(&wc);
 
-    let mut client = RECT {
-        left: 0,
-        top: 0,
-        right: 0,
-        bottom: 0,
-    };
-    if GetClientRect(hwnd, &mut client) == 0 {
-        return Err(format!(
-            "GetClientRect failed: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-
-    let width = ((client.right - client.left) - inset * 2).max(320);
-    let height = ((client.bottom - client.top) - inset * 2).max(180);
-
     let child = CreateWindowExW(
         0,
         class_name.as_ptr(),
         class_name.as_ptr(),
         WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
-        inset,
-        inset,
+        x,
+        y,
         width,
         height,
         hwnd,
@@ -300,6 +359,14 @@ unsafe fn create_video_child(parent: isize, inset: i32) -> Result<isize, String>
     Ok(child as isize)
 }
 
+pub(crate) unsafe fn resize_video_child(child: isize, x: i32, y: i32, width: i32, height: i32) {
+    MoveWindow(child as HWND, x, y, width.max(1), height.max(1), 1);
+}
+
+pub(crate) unsafe fn destroy_video_child(child: isize) {
+    DestroyWindow(child as HWND);
+}
+
 // ---------------------------------------------------------------------------
 // Spike
 // ---------------------------------------------------------------------------
@@ -311,7 +378,7 @@ pub struct SpikeReport {
     pub lines: Vec<String>,
 }
 
-fn dll_candidates() -> Vec<PathBuf> {
+pub(crate) fn dll_candidates() -> Vec<PathBuf> {
     let mut out = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
@@ -359,7 +426,7 @@ pub async fn spike_play(
 }
 
 /// Runs `task` on the Tauri UI thread and waits for its result.
-fn on_main_thread<T, F>(app: &tauri::AppHandle, task: F) -> Result<T, String>
+pub(crate) fn on_main_thread<T, F>(app: &tauri::AppHandle, task: F) -> Result<T, String>
 where
     T: Send + 'static,
     F: FnOnce() -> T + Send + 'static,

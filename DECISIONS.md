@@ -121,3 +121,27 @@ back door.
 - Public API: `parse_name(&str)` and `parse_path(impl AsRef<Path>)` return
   `ParsedMedia` (title, year, season/episode/absolute, group, tech tags, flags,
   confidence). Both are pure: no I/O, no network.
+
+## D11 — Playback screen and controls (Phase 2)
+
+- **One session at a time.** A single `Mutex<Option<Session>>` in `player.rs`
+  owns the libmpv handle and the native child window. Opening a new file
+  terminates and destroys the previous session first.
+- **Controls sit below the native video surface, not on top of it.** D2 already
+  allowed this: HTML cannot paint over a native child window, so the React
+  control bar occupies a strip under the video rectangle. A separate transparent
+  overlay window is deliberately deferred; the bar is honest, visible, and every
+  control works.
+- **The React screen measures the video rectangle** with `getBoundingClientRect`
+  and passes CSS pixels to `player_open` / `player_set_rect`. Rust multiplies by
+  the window scale factor and moves the child window with `MoveWindow`, so DPI
+  scaling and window resizes keep video and controls aligned.
+- **Status is pulled, not pushed.** The UI polls `player_status` every 300 ms.
+  That poll also drains `mpv_wait_event`; without draining, `time-pos` stayed at
+  0 in the first Phase 2 run. The queue drain is what makes the clock advance.
+- **Phase 1 feeds the screen.** `parse_media` returns the full `ParsedMedia` for
+  the home screen, and `player_status` includes parser-derived badges (resolution,
+  source, codecs, group, anime/OVA) beside the live mpv codec/hwdec data.
+- **Proof without clicks.** `MOONFROS_PLAY=<file>` opens the real `player::open`
+  path, plays for `MOONFROS_PLAY_SECONDS`, prints position/hwdec/dropped lines,
+  and exits 0 on success. Verified: 5.53 s of 5.76 s, `d3d11va`, 0 dropped.

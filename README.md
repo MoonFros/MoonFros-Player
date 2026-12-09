@@ -9,8 +9,9 @@ plays exactly as it would in mpv.
 
 ## Status
 
-Phase 1 of 7 — pure Rust filename parser in `moonfros-core` (202 passing tests,
-no UI, no network). The app UI still shows only the Phase 0 playback spike.
+Phase 2 of 7 — libmpv playback screen with a working control bar (play/pause,
+seek, volume) and filename metadata from the Phase 1 parser. Library scanning
+and metadata providers come later.
 
 ## Requirements to build
 
