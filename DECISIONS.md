@@ -145,3 +145,9 @@ back door.
 - **Proof without clicks.** `MOONFROS_PLAY=<file>` opens the real `player::open`
   path, plays for `MOONFROS_PLAY_SECONDS`, prints position/hwdec/dropped lines,
   and exits 0 on success. Verified: 5.53 s of 5.76 s, `d3d11va`, 0 dropped.
+- **On-screen control self-test.** `MOONFROS_UITEST=1` injects a script into the
+  real webview, clicks the actual React buttons (Play sample, Pause, Play,
+  sliders, Close), and reads `player_status` after each step. This exercises the
+  same handlers a user does. Verified with the dev server running: pause set
+  `paused=true`, play resumed, seek reached 3.9 s, volume became 35, and close
+  set `open=false`.

@@ -426,6 +426,25 @@ pub fn parse_media(path: String) -> ParsedInfo {
     }
 }
 
+/// Debug-only reporting channel for the automated on-screen control test.
+#[tauri::command]
+pub fn ui_test_log(app: tauri::AppHandle, message: String) {
+    println!("[uitest] {message}");
+    let exit_code = if message == "DONE" {
+        Some(0)
+    } else if message.starts_with("FAIL") || message.starts_with("ERROR") {
+        Some(1)
+    } else {
+        None
+    };
+    if let Some(code) = exit_code {
+        tauri::async_runtime::spawn(async move {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            app.exit(code);
+        });
+    }
+}
+
 /// Absolute path of the bundled sample clip, when it exists locally.
 #[tauri::command]
 pub fn demo_media_path() -> Option<String> {

@@ -26,6 +26,7 @@ fn main() {
             tracing::info!("startup complete");
             run_spike_if_requested(app);
             run_player_if_requested(app);
+            run_ui_test_if_requested(app);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -39,10 +40,113 @@ fn main() {
             player::player_set_volume,
             player::player_set_rect,
             player::parse_media,
-            player::demo_media_path
+            player::demo_media_path,
+            player::ui_test_log
         ])
         .run(tauri::generate_context!())
         .expect("failed to start MoonFros Player");
+}
+
+/// Script injected into the real webview to click the on-screen controls and
+/// report the resulting backend state. Debug-only; see `run_ui_test_if_requested`.
+const UI_TEST_SCRIPT: &str = r#"
+(async () => {
+  const inv = window.__TAURI_INTERNALS__.invoke;
+  const log = (m) => inv('ui_test_log', { message: String(m) }).catch(() => {});
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const buttons = () => Array.from(document.querySelectorAll('button'));
+  const click = (text) => {
+    const b = buttons().find((e) => (e.textContent || '').trim() === text);
+    if (!b) return false;
+    b.click();
+    return true;
+  };
+  const setSlider = (el, value) => {
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+    setter.call(el, String(value));
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+  };
+  try {
+    await sleep(1500);
+    const root = document.getElementById('root');
+    log('diag url=' + location.href + ' state=' + document.readyState + ' hasRoot=' + (!!root) + ' rootKids=' + (root ? root.children.length : -1) + ' title=' + document.title);
+    log('diag body=' + ((document.body && document.body.innerText) || '').replace(/\s+/g, ' ').slice(0, 300));
+    let sample = false;
+    for (let i = 0; i < 20 && !sample; i++) {
+      await sleep(500);
+      sample = buttons().some((e) => (e.textContent || '').trim() === 'Play sample clip');
+    }
+    log('home ready=' + sample + ' buttons=' + buttons().map((b) => b.textContent.trim()).join('|'));
+    if (!sample) { log('FAIL no sample button'); return; }
+    if (!click('Play sample clip')) { log('FAIL sample click'); return; }
+    await sleep(3000);
+    log('screen=' + (document.body.innerText || '').replace(/\s+/g, ' ').slice(0, 400));
+    let st = await inv('player_status');
+    log('opened open=' + st.open + ' title=' + st.title + ' dur=' + st.duration.toFixed(2));
+    if (!st.open) { log('FAIL not open'); return; }
+    if (!click('Pause')) log('FAIL no Pause');
+    await sleep(900);
+    st = await inv('player_status');
+    log('pause paused=' + st.paused + ' pos=' + st.position.toFixed(2));
+    if (!click('Play')) log('FAIL no Play');
+    await sleep(900);
+    st = await inv('player_status');
+    log('play paused=' + st.paused + ' pos=' + st.position.toFixed(2));
+    let sliders = Array.from(document.querySelectorAll('input[type=range]'));
+    log('sliders=' + sliders.length);
+    if (sliders.length >= 1) {
+      setSlider(sliders[0], 3.0);
+      sliders[0].dispatchEvent(new PointerEvent('pointerup', { bubbles: true }));
+    }
+    await sleep(1000);
+    st = await inv('player_status');
+    log('seek pos=' + st.position.toFixed(2));
+    sliders = Array.from(document.querySelectorAll('input[type=range]'));
+    if (sliders.length >= 2) setSlider(sliders[1], 35);
+    await sleep(1000);
+    st = await inv('player_status');
+    log('volume vol=' + st.volume);
+    if (!click('Close')) log('FAIL no Close');
+    await sleep(1500);
+    st = await inv('player_status');
+    log('close open=' + st.open);
+    log('DONE');
+  } catch (e) {
+    log('ERROR ' + (e && e.message ? e.message : e));
+  }
+})();
+"#;
+
+/// Debug-only on-screen test: injects `UI_TEST_SCRIPT` and waits for it to exit
+/// the app. The script clicks the real React buttons, so it exercises the same
+/// handlers a user does.
+fn run_ui_test_if_requested(app: &tauri::App) {
+    if !cfg!(debug_assertions) {
+        return;
+    }
+    if std::env::var("MOONFROS_UITEST").as_deref() != Ok("1") {
+        return;
+    }
+    let handle = app.handle().clone();
+    let Some(window) = app.get_webview_window("main") else {
+        println!("[uitest] ERROR no main window");
+        handle.exit(1);
+        return;
+    };
+    tauri::async_runtime::spawn(async move {
+        std::thread::sleep(std::time::Duration::from_millis(2500));
+        println!("[uitest] injecting script");
+        if let Err(e) = window.eval(UI_TEST_SCRIPT) {
+            println!("[uitest] ERROR eval {e}");
+            handle.exit(1);
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(30));
+        println!("[uitest] TIMEOUT");
+        let _ = player::player_close(handle.clone()).await;
+        handle.exit(2);
+    });
 }
 
 /// Headless player mode used to prove Phase 2 from a terminal.
