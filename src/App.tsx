@@ -32,6 +32,9 @@ type LibEntry = {
   size_bytes: number;
   folder: string;
   tags: string[];
+  position_ms: number;
+  duration_ms: number;
+  watched: boolean;
 };
 
 type LibraryOverview = {
@@ -134,28 +137,49 @@ function meta(entry: LibEntry): string {
   return entry.kind;
 }
 
+function resumeAt(entry: LibEntry): number {
+  if (entry.watched || entry.duration_ms <= 0) return 0;
+  if (entry.position_ms < 1000 || entry.position_ms > entry.duration_ms - 1000)
+    return 0;
+  return entry.position_ms / 1000;
+}
+
 function EntryCard({
   entry,
   onPlay,
   onInfo,
 }: {
   entry: LibEntry;
-  onPlay: (path: string) => void;
+  onPlay: (path: string, startSeconds: number) => void;
   onInfo: (path: string) => void;
 }) {
+  const resume = resumeAt(entry);
+  const percent = entry.duration_ms > 0
+    ? Math.min(100, (entry.position_ms / entry.duration_ms) * 100)
+    : 0;
   return (
     <div
       className="group overflow-hidden rounded-xl border border-white/10 bg-[#0e1120] transition hover:border-[#7aa2ff]/60"
       title={entry.path}
     >
       <button
-        onClick={() => onPlay(entry.path)}
+        onClick={() => onPlay(entry.path, resume)}
         className="block w-full text-left"
       >
-        <div className="flex aspect-video items-center justify-center bg-gradient-to-br from-[#1b2340] to-[#0a0d17]">
+        <div className="relative flex aspect-video items-center justify-center bg-gradient-to-br from-[#1b2340] to-[#0a0d17]">
           <span className="text-[10px] uppercase tracking-widest text-white/25 transition group-hover:text-[#a9c4ff]">
-            ▶ Play
+            {resume > 0
+              ? `▶ Resume ${clock(resume)}`
+              : entry.watched
+                ? "▶ Watched"
+                : "▶ Play"}
           </span>
+          {percent > 0 && !entry.watched && (
+            <div
+              className="absolute bottom-0 left-0 h-1 bg-[#7aa2ff]"
+              style={{ width: `${percent}%` }}
+            />
+          )}
         </div>
         <div className="px-3 pt-3">
           <div className="truncate text-sm text-white/85">
@@ -194,7 +218,7 @@ function EntrySection({
 }: {
   title: string;
   entries: LibEntry[];
-  onPlay: (path: string) => void;
+  onPlay: (path: string, startSeconds: number) => void;
   onInfo: (path: string) => void;
 }) {
   if (entries.length === 0) return null;
@@ -222,7 +246,7 @@ function Library({
   db,
   dbError,
 }: {
-  onPlay: (path: string) => void;
+  onPlay: (path: string, startSeconds: number) => void;
   db: DbStatus | null;
   dbError: string | null;
 }) {
@@ -336,10 +360,16 @@ function Library({
   }
 
   const entries = view?.entries ?? [];
-  const movies = entries.filter((e) => e.kind === "movie");
-  const episodes = entries.filter((e) => e.kind === "episode");
+  const continueWatching = entries.filter((e) => resumeAt(e) > 0);
+  const continuing = new Set(continueWatching.map((e) => e.id));
+  const movies = entries.filter(
+    (e) => e.kind === "movie" && !continuing.has(e.id)
+  );
+  const episodes = entries.filter(
+    (e) => e.kind === "episode" && !continuing.has(e.id)
+  );
   const others = entries.filter(
-    (e) => e.kind !== "movie" && e.kind !== "episode"
+    (e) => e.kind !== "movie" && e.kind !== "episode" && !continuing.has(e.id)
   );
 
   return (
@@ -371,7 +401,7 @@ function Library({
           </button>
           {sample && (
             <button
-              onClick={() => onPlay(sample)}
+              onClick={() => onPlay(sample, 0)}
               className="rounded-lg border border-white/15 px-3 py-1.5 text-xs text-white/70 transition hover:bg-white/5"
             >
               Play sample clip
@@ -432,7 +462,7 @@ function Library({
                 {busy ? "Scanning…" : "Scan folder"}
               </button>
               <button
-                onClick={() => pathInput.trim() && onPlay(pathInput.trim())}
+                onClick={() => pathInput.trim() && onPlay(pathInput.trim(), 0)}
                 disabled={!pathInput.trim()}
                 className="rounded-lg border border-white/15 px-3 py-2 text-xs text-white/70 transition hover:bg-white/5 disabled:cursor-not-allowed disabled:opacity-40"
               >
@@ -495,6 +525,12 @@ function Library({
             </section>
           ) : (
             <>
+              <EntrySection
+                title="Continue watching"
+                entries={continueWatching}
+                onPlay={onPlay}
+                onInfo={openInfo}
+              />
               <EntrySection
                 title="Movies"
                 entries={movies}
@@ -585,13 +621,25 @@ function Library({
   );
 }
 
-function Player({ path, onClose }: { path: string; onClose: () => void }) {
+function Player({
+  path,
+  start,
+  onClose,
+}: {
+  path: string;
+  start: number;
+  onClose: () => void;
+}) {
   const surfaceRef = useRef<HTMLDivElement>(null);
   const [status, setStatus] = useState<PlayerStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [dragPos, setDragPos] = useState<number | null>(null);
   const openRef = useRef(false);
   const seeking = useRef(false);
+  const lastStatus = useRef<PlayerStatus | null>(null);
+  const lastSave = useRef(0);
+  const resumed = useRef(false);
+  const endedSaved = useRef(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -615,6 +663,7 @@ function Player({ path, onClose }: { path: string; onClose: () => void }) {
         .then((s) => {
           if (!cancelled) {
             setStatus(s);
+            lastStatus.current = s;
             openRef.current = true;
           }
         })
@@ -636,7 +685,29 @@ function Player({ path, onClose }: { path: string; onClose: () => void }) {
       if (seeking.current) return;
       invoke<PlayerStatus>("player_status")
         .then((s) => {
-          if (!cancelled) setStatus(s);
+          if (cancelled) return;
+          setStatus(s);
+          lastStatus.current = s;
+          // Resume once, after mpv knows the duration.
+          if (!resumed.current && start > 1 && s.duration > 1) {
+            resumed.current = true;
+            const target = start < s.duration - 0.5 ? start : 0;
+            if (target > 0) {
+              invoke("player_seek", { position: target }).catch(() => {});
+            }
+          }
+          const now = Date.now();
+          const ended = s.ended && !endedSaved.current;
+          if (s.duration > 1 && (now - lastSave.current > 5000 || ended)) {
+            lastSave.current = now;
+            if (ended) endedSaved.current = true;
+            const position = s.ended ? s.duration : s.position;
+            invoke("progress_save", {
+              path,
+              position: Math.round(position * 1000),
+              duration: Math.round(s.duration * 1000),
+            }).catch(() => {});
+          }
         })
         .catch(() => {});
     }, 300);
@@ -647,9 +718,17 @@ function Player({ path, onClose }: { path: string; onClose: () => void }) {
       window.clearInterval(timer);
       observer.disconnect();
       openRef.current = false;
+      const last = lastStatus.current;
+      if (last && last.duration > 1) {
+        invoke("progress_save", {
+          path,
+          position: Math.round((last.ended ? last.duration : last.position) * 1000),
+          duration: Math.round(last.duration * 1000),
+        }).catch(() => {});
+      }
       invoke("player_close").catch(() => {});
     };
-  }, [path]);
+  }, [path, start]);
 
   const duration = status?.duration ?? 0;
   const position = dragPos ?? status?.position ?? 0;
@@ -763,7 +842,7 @@ function Player({ path, onClose }: { path: string; onClose: () => void }) {
 }
 
 export default function App() {
-  const [file, setFile] = useState<string | null>(null);
+  const [play, setPlay] = useState<{ path: string; start: number } | null>(null);
   const [db, setDb] = useState<DbStatus | null>(null);
   const [dbError, setDbError] = useState<string | null>(null);
 
@@ -773,9 +852,17 @@ export default function App() {
       .catch((e) => setDbError(String(e)));
   }, []);
 
-  return file ? (
-    <Player path={file} onClose={() => setFile(null)} />
+  return play ? (
+    <Player
+      path={play.path}
+      start={play.start}
+      onClose={() => setPlay(null)}
+    />
   ) : (
-    <Library onPlay={setFile} db={db} dbError={dbError} />
+    <Library
+      onPlay={(path, start) => setPlay({ path, start })}
+      db={db}
+      dbError={dbError}
+    />
   );
 }

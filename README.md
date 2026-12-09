@@ -9,9 +9,10 @@ plays exactly as it would in mpv.
 
 ## Status
 
-Phase 4 of 7 — metadata matching. Anime uses AniList (no key needed); movies use
-TMDB with a key saved in local settings. The library shows the matched title,
-overview and poster. Scanning, browsing and playback from Phase 3 still work.
+Phase 5 of 7 — playback progress. The player saves its position every five
+seconds and on close. A card shows a progress bar and "Resume" when a file is
+partly watched, and a Continue watching row sits above the library. Scanning,
+browsing, playback and metadata from earlier phases still work.
 
 ## Requirements to build
 

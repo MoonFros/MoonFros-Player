@@ -49,6 +49,8 @@ fn main() {
             player::ui_test_log,
             library::library_scan,
             library::library_overview,
+            library::progress_save,
+            library::progress_get,
             providers::metadata_status,
             providers::set_tmdb_key,
             providers::metadata_fetch
@@ -463,6 +465,107 @@ const UI_META_TEST_SCRIPT: &str = r#"
 })();
 "#;
 
+/// Progress version of the on-screen test: plays a card, seeks, closes, checks
+/// that the position was saved, reopens the card, and checks that it resumed.
+const UI_PROGRESS_TEST_SCRIPT: &str = r#"
+(async () => {
+  const inv = window.__TAURI_INTERNALS__.invoke;
+  const log = (m) => inv('ui_test_log', { message: String(m) }).catch(() => {});
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const buttons = () => Array.from(document.querySelectorAll('button'));
+  const click = (text) => {
+    const b = buttons().find((e) => (e.textContent || '').trim() === text);
+    if (!b) return false;
+    b.click();
+    return true;
+  };
+  const text = () => (document.body.innerText || '').replace(/\s+/g, ' ');
+  const setInput = (el, value) => {
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+    setter.call(el, String(value));
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+  };
+  const cardWith = (needle) => {
+    const b = buttons().find((e) => (e.textContent || '').includes(needle));
+    return b ? b.closest('.group') : null;
+  };
+  const playCard = (needle) => {
+    const card = cardWith(needle);
+    if (!card) return false;
+    const b = Array.from(card.querySelectorAll('button')).find((e) => (e.textContent || '').trim() !== 'Info');
+    if (!b) return false;
+    b.click();
+    return true;
+  };
+  const fails = [];
+  try {
+    let ready = false;
+    for (let i = 0; i < 40 && !ready; i++) {
+      await sleep(250);
+      ready = buttons().some((b) => (b.textContent || '').includes('Add folder'));
+    }
+    const folder = window.__MF_TEST_FOLDER;
+    if (folder) {
+      const input = document.querySelector('input:not([type]), input[type=text]');
+      if (input) { setInput(input, folder); await sleep(200); }
+      if (!click('Scan folder')) { log('FAIL no Scan folder'); return; }
+      await sleep(2500);
+    }
+    let cards = false;
+    for (let i = 0; i < 30 && !cards; i++) {
+      await sleep(300);
+      cards = !!cardWith('Sousou no Frieren');
+    }
+    log('cards=' + cards);
+    if (!cards) { log('FAIL no Frieren card'); return; }
+    const card = cardWith('Sousou no Frieren');
+    const path = card ? card.getAttribute('title') || '' : '';
+    log('path=' + path.slice(-40));
+    if (!playCard('Sousou no Frieren')) { log('FAIL no play button'); return; }
+    let st = null;
+    for (let i = 0; i < 40; i++) {
+      await sleep(300);
+      st = await inv('player_status');
+      if (st.open && st.duration > 1) break;
+    }
+    log('opened=' + (st ? st.open : false) + ' duration=' + (st ? st.duration.toFixed(2) : '0'));
+    if (!st || !st.open) { log('FAIL player did not open'); return; }
+    await inv('player_seek', { position: 2.5 });
+    await sleep(1200);
+    st = await inv('player_status');
+    log('played open=' + st.open + ' pos=' + st.position.toFixed(2));
+    if (!click('Close')) { log('FAIL no player Close'); return; }
+    await sleep(1500);
+    const p = await inv('progress_get', { path });
+    log('saved=' + JSON.stringify(p));
+    if (!p || p.position_ms < 1000) fails.push('no saved progress');
+    await sleep(700);
+    const hasRow = text().includes('Continue watching');
+    const hasResume = /resume/i.test(text());
+    log('continue row=' + hasRow + ' resume label=' + hasResume);
+    if (!hasRow) fails.push('no Continue watching');
+    if (!hasResume) fails.push('no Resume label');
+    if (!playCard('Sousou no Frieren')) { log('FAIL no second play'); return; }
+    let openedAgain = false;
+    for (let i = 0; i < 40; i++) {
+      await sleep(300);
+      const s2 = await inv('player_status');
+      if (s2.open && s2.duration > 1) { openedAgain = true; break; }
+    }
+    await sleep(700);
+    st = await inv('player_status');
+    const expected = p ? p.position_ms / 1000 : 2.5;
+    log('resumed opened=' + openedAgain + ' pos=' + st.position.toFixed(2) + ' expected>=' + (expected - 0.8).toFixed(2));
+    if (!openedAgain || !(st.position >= expected - 0.8)) fails.push('did not resume');
+    if (!click('Close')) { log('FAIL no second Close'); return; }
+    await sleep(500);
+    if (fails.length) log('FAIL ' + fails.join(', ')); else log('DONE');
+  } catch (e) {
+    log('ERROR ' + (e && e.message ? e.message : e));
+  }
+})();
+"#;
+
 /// Debug-only on-screen test: injects `UI_TEST_SCRIPT` and waits for it to exit
 /// the app. The script clicks the real React buttons, so it exercises the same
 /// handlers a user does.
@@ -471,7 +574,7 @@ fn run_ui_test_if_requested(app: &tauri::App) {
         return;
     }
     let mode = std::env::var("MOONFROS_UITEST").unwrap_or_default();
-    if mode != "1" && mode != "library" && mode != "meta" {
+    if mode != "1" && mode != "library" && mode != "meta" && mode != "progress" {
         return;
     }
     let handle = app.handle().clone();
@@ -491,6 +594,7 @@ fn run_ui_test_if_requested(app: &tauri::App) {
         let script = match mode.as_str() {
             "library" => UI_LIBRARY_TEST_SCRIPT,
             "meta" => UI_META_TEST_SCRIPT,
+            "progress" => UI_PROGRESS_TEST_SCRIPT,
             _ => UI_TEST_SCRIPT,
         };
         if let Err(e) = window.eval(script) {
@@ -498,7 +602,13 @@ fn run_ui_test_if_requested(app: &tauri::App) {
             handle.exit(1);
             return;
         }
-        let wait = if mode == "meta" { 90 } else { 30 };
+        let wait = if mode == "meta" {
+            90
+        } else if mode == "progress" {
+            60
+        } else {
+            30
+        };
         std::thread::sleep(std::time::Duration::from_secs(wait));
         println!("[uitest] TIMEOUT");
         let _ = player::player_close(handle.clone()).await;

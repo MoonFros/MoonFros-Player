@@ -43,6 +43,16 @@ pub struct LibEntry {
     pub size_bytes: i64,
     pub folder: String,
     pub tags: Vec<String>,
+    pub position_ms: i64,
+    pub duration_ms: i64,
+    pub watched: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Progress {
+    pub position_ms: i64,
+    pub duration_ms: i64,
+    pub watched: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -300,10 +310,13 @@ pub(crate) fn overview(conn: &Connection) -> Result<LibraryOverview, String> {
                 "SELECT mi.id, fi.absolute_path, fi.relative_path,
                         COALESCE(mi.title, mi.parsed_title, fi.relative_path),
                         mi.kind, mi.parsed_year, mi.season, mi.episode,
-                        mi.absolute_number, fi.size_bytes, lf.path
+                        mi.absolute_number, fi.size_bytes, lf.path,
+                        COALESCE(pp.position_ms, 0), COALESCE(pp.duration_ms, 0),
+                        COALESCE(pp.watched, 0)
                  FROM media_items mi
                  JOIN file_identities fi ON fi.media_item_id = mi.id AND fi.missing = 0
                  JOIN library_folders lf ON lf.id = mi.library_folder_id
+                 LEFT JOIN playback_progress pp ON pp.media_item_id = mi.id
                  ORDER BY mi.parsed_title COLLATE NOCASE, mi.season, mi.episode,
                           fi.relative_path COLLATE NOCASE",
             )
@@ -323,6 +336,9 @@ pub(crate) fn overview(conn: &Connection) -> Result<LibraryOverview, String> {
                     size_bytes: r.get(9)?,
                     folder: r.get(10)?,
                     tags: Vec::new(),
+                    position_ms: r.get(11)?,
+                    duration_ms: r.get(12)?,
+                    watched: r.get::<_, i64>(13)? != 0,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -348,6 +364,72 @@ pub(crate) fn overview(conn: &Connection) -> Result<LibraryOverview, String> {
     })
 }
 
+/// Finds the library item that owns `path`, if the file is scanned.
+pub(crate) fn media_item_for_path(conn: &Connection, path: &str) -> Result<Option<i64>, String> {
+    conn.query_row(
+        "SELECT media_item_id FROM file_identities WHERE absolute_path = ?1",
+        params![path],
+        |r| r.get(0),
+    )
+    .optional()
+    .map_err(|e| e.to_string())
+}
+
+/// Saves the play position for a library file. A file is watched at 95%.
+/// Returns false when the path is not in the library or the duration is zero.
+pub(crate) fn save_progress(
+    conn: &Connection,
+    path: &str,
+    position_ms: i64,
+    duration_ms: i64,
+) -> Result<bool, String> {
+    if duration_ms <= 0 {
+        return Ok(false);
+    }
+    let Some(media_id) = media_item_for_path(conn, path)? else {
+        return Ok(false);
+    };
+    let position_ms = position_ms.clamp(0, duration_ms);
+    let watched = position_ms * 20 >= duration_ms * 19;
+    conn.execute(
+        "INSERT INTO playback_progress
+            (media_item_id, position_ms, duration_ms, watched, finished_at, updated_at)
+         VALUES(?1, ?2, ?3, ?4, CASE WHEN ?4 = 1 THEN datetime('now') END, datetime('now'))
+         ON CONFLICT(media_item_id) DO UPDATE SET
+             position_ms = excluded.position_ms,
+             duration_ms = excluded.duration_ms,
+             watched = excluded.watched,
+             finished_at = COALESCE(playback_progress.finished_at, excluded.finished_at),
+             updated_at = datetime('now')",
+        params![media_id, position_ms, duration_ms, watched as i64],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+pub(crate) fn progress_for_path(
+    conn: &Connection,
+    path: &str,
+) -> Result<Option<Progress>, String> {
+    let Some(media_id) = media_item_for_path(conn, path)? else {
+        return Ok(None);
+    };
+    conn.query_row(
+        "SELECT position_ms, duration_ms, watched
+         FROM playback_progress WHERE media_item_id = ?1",
+        params![media_id],
+        |r| {
+            Ok(Progress {
+                position_ms: r.get(0)?,
+                duration_ms: r.get(1)?,
+                watched: r.get::<_, i64>(2)? != 0,
+            })
+        },
+    )
+    .optional()
+    .map_err(|e| e.to_string())
+}
+
 // ---------------------------------------------------------------------------
 // Tauri commands
 // ---------------------------------------------------------------------------
@@ -364,6 +446,32 @@ pub async fn library_scan(
     })
     .await
     .map_err(|e| format!("scan task failed: {e}"))?
+}
+
+#[tauri::command]
+pub fn progress_save(
+    state: tauri::State<'_, crate::storage::Database>,
+    path: String,
+    position: i64,
+    duration: i64,
+) -> Result<bool, String> {
+    let conn = state
+        .conn
+        .lock()
+        .map_err(|_| "database lock was poisoned".to_string())?;
+    save_progress(&conn, &path, position, duration)
+}
+
+#[tauri::command]
+pub fn progress_get(
+    state: tauri::State<'_, crate::storage::Database>,
+    path: String,
+) -> Result<Option<Progress>, String> {
+    let conn = state
+        .conn
+        .lock()
+        .map_err(|_| "database lock was poisoned".to_string())?;
+    progress_for_path(&conn, &path)
 }
 
 #[tauri::command]
@@ -574,5 +682,57 @@ mod tests {
         let view = overview(&conn).unwrap();
         assert_eq!(view.folders.len(), 1);
         assert_eq!(view.folders[0].path, clean);
+    }
+
+    #[test]
+    fn progress_is_saved_and_shown() {
+        let dir = TempDir::new("progress");
+        touch(dir.path(), "The.Matrix.1999.1080p.BluRay.x264-GROUP.mkv");
+        let mut conn = db();
+        scan(&mut conn, dir.path()).unwrap();
+        let path = overview(&conn).unwrap().entries[0].path.clone();
+
+        assert!(save_progress(&conn, &path, 42_000, 120_000).unwrap());
+        let view = overview(&conn).unwrap();
+        assert_eq!(view.entries[0].position_ms, 42_000);
+        assert_eq!(view.entries[0].duration_ms, 120_000);
+        assert!(!view.entries[0].watched);
+
+        let progress = progress_for_path(&conn, &path).unwrap().unwrap();
+        assert_eq!(progress.position_ms, 42_000);
+    }
+
+    #[test]
+    fn nearly_finished_is_watched() {
+        let dir = TempDir::new("watched");
+        touch(dir.path(), "The.Matrix.1999.1080p.BluRay.x264-GROUP.mkv");
+        let mut conn = db();
+        scan(&mut conn, dir.path()).unwrap();
+        let path = overview(&conn).unwrap().entries[0].path.clone();
+
+        save_progress(&conn, &path, 119_000, 120_000).unwrap();
+        let view = overview(&conn).unwrap();
+        assert!(view.entries[0].watched);
+    }
+
+    #[test]
+    fn progress_for_a_file_not_in_the_library_is_ignored() {
+        let conn = db();
+        assert!(!save_progress(&conn, r"C:\nowhere\Movie.mkv", 10, 100).unwrap());
+        assert!(progress_for_path(&conn, r"C:\nowhere\Movie.mkv")
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn zero_duration_is_not_saved() {
+        let dir = TempDir::new("zero");
+        touch(dir.path(), "The.Matrix.1999.1080p.BluRay.x264-GROUP.mkv");
+        let mut conn = db();
+        scan(&mut conn, dir.path()).unwrap();
+        let path = overview(&conn).unwrap().entries[0].path.clone();
+
+        assert!(!save_progress(&conn, &path, 5_000, 0).unwrap());
+        assert_eq!(overview(&conn).unwrap().entries[0].position_ms, 0);
     }
 }

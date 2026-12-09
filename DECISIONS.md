@@ -206,3 +206,26 @@ back door.
 - **Proof.** AniList returned id 154587, “Frieren: Beyond Journey's End”, 2023,
   score 1.000, poster and overview. TMDB without a key returns “TMDB API key is
   not set.” The Info button opens the match in a modal with the poster.
+
+## D14 — Playback progress and resume (Phase 5)
+
+- **No written phase list exists; Phase 5 is taken as progress and resume.** The
+  schema already had `playback_progress`, and the player already reports a
+  position, so this phase joins them. Parser, player, scan and metadata work are
+  unchanged.
+- **Saving.** The player calls `progress_save` every five seconds while playing
+  and once when it closes or ends. The position is clamped to the duration. A
+  file counts as watched at 95%. A path that is not in the library, or a zero
+  duration, is ignored, so playing a loose file does not create rows.
+- **Resume rule.** A card shows a progress bar and `Resume 0:42` when the saved
+  position is at least one second, at least one second before the end, and the
+  file is not watched. Clicking the card passes that position to the player,
+  which seeks once after mpv reports the duration. Watched files start at zero.
+- **Continue watching.** Resumable items get their own first row and are removed
+  from Movies, Episodes and Other, so no file is listed twice.
+- **Proof.** Four tests in `library.rs` cover save/read, the watched threshold,
+  an unknown path and a zero duration. The `progress` on-screen test played the
+  Frieren card, seeked to 2.5 s, closed, and read back `position_ms=3533`,
+  `duration_ms=5758`, `watched=false`. The Continue watching row and the Resume
+  label appeared, and reopening the card started playback at 4.10 s instead of
+  0.
