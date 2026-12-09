@@ -566,6 +566,84 @@ const UI_PROGRESS_TEST_SCRIPT: &str = r#"
 })();
 "#;
 
+/// Search and sort version of the on-screen test.
+const UI_SEARCH_TEST_SCRIPT: &str = r#"
+(async () => {
+  const inv = window.__TAURI_INTERNALS__.invoke;
+  const log = (m) => inv('ui_test_log', { message: String(m) }).catch(() => {});
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const buttons = () => Array.from(document.querySelectorAll('button'));
+  const click = (text) => {
+    const b = buttons().find((e) => (e.textContent || '').trim() === text);
+    if (!b) return false;
+    b.click();
+    return true;
+  };
+  const text = () => (document.body.innerText || '').replace(/\s+/g, ' ');
+  const setInput = (el, value) => {
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+    setter.call(el, String(value));
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+  };
+  const cardTitles = () => Array.from(document.querySelectorAll('.group')).map((e) => ((e.getAttribute('title') || '').split(/[\\/]/).pop() || ''));
+  const fails = [];
+  try {
+    let ready = false;
+    for (let i = 0; i < 40 && !ready; i++) {
+      await sleep(250);
+      ready = buttons().some((b) => (b.textContent || '').includes('Add folder'));
+    }
+    const folder = window.__MF_TEST_FOLDER;
+    if (folder) {
+      const input = document.querySelector('input:not([type]), input[type=text]');
+      if (input) { setInput(input, folder); await sleep(200); }
+      if (!click('Scan folder')) { log('FAIL no Scan folder'); return; }
+      await sleep(2500);
+    }
+    let cards = false;
+    for (let i = 0; i < 30 && !cards; i++) {
+      await sleep(300);
+      cards = document.querySelectorAll('.group').length > 0;
+    }
+    log('cards=' + document.querySelectorAll('.group').length);
+    if (document.querySelectorAll('.group').length < 2) { log('FAIL need two cards'); return; }
+    const search = document.querySelector('input[placeholder="Search title, path or tag"]');
+    if (!search) { log('FAIL no search box'); return; }
+    setInput(search, 'matrix');
+    await sleep(400);
+    log('matrix filter=' + JSON.stringify(cardTitles()));
+    if (cardTitles().length !== 1 || !/matrix/i.test(cardTitles().join(' '))) fails.push('matrix filter');
+    if (text().includes('Sousou no Frieren')) fails.push('frieren not filtered');
+    setInput(search, 'zzz');
+    await sleep(400);
+    log('zzz no-match=' + text().includes('No matches'));
+    if (!text().includes('No matches')) fails.push('no no-match message');
+    setInput(search, '');
+    await sleep(300);
+    const sel = document.querySelector('#sort');
+    if (!sel) { log('FAIL no sort select'); return; }
+    sel.value = 'year';
+    sel.dispatchEvent(new Event('change', { bubbles: true }));
+    await sleep(500);
+    log('year order=' + JSON.stringify(cardTitles()));
+    const yo = cardTitles();
+    // Frieren has no parsed year (the file name has none), so Matrix (1999)
+    // sorts before it when ordering by year descending.
+    if (!(yo.length >= 2 && /matrix/i.test(yo[0] || '') && /frieren/i.test(yo[1] || ''))) fails.push('year order');
+    sel.value = 'title';
+    sel.dispatchEvent(new Event('change', { bubbles: true }));
+    await sleep(400);
+    sel.value = 'added';
+    sel.dispatchEvent(new Event('change', { bubbles: true }));
+    await sleep(400);
+    log('added order=' + JSON.stringify(cardTitles()));
+    if (fails.length) log('FAIL ' + fails.join(', ')); else log('DONE');
+  } catch (e) {
+    log('ERROR ' + (e && e.message ? e.message : e));
+  }
+})();
+"#;
+
 /// Debug-only on-screen test: injects `UI_TEST_SCRIPT` and waits for it to exit
 /// the app. The script clicks the real React buttons, so it exercises the same
 /// handlers a user does.
@@ -574,7 +652,7 @@ fn run_ui_test_if_requested(app: &tauri::App) {
         return;
     }
     let mode = std::env::var("MOONFROS_UITEST").unwrap_or_default();
-    if mode != "1" && mode != "library" && mode != "meta" && mode != "progress" {
+    if mode != "1" && mode != "library" && mode != "meta" && mode != "progress" && mode != "search" {
         return;
     }
     let handle = app.handle().clone();
@@ -595,6 +673,7 @@ fn run_ui_test_if_requested(app: &tauri::App) {
             "library" => UI_LIBRARY_TEST_SCRIPT,
             "meta" => UI_META_TEST_SCRIPT,
             "progress" => UI_PROGRESS_TEST_SCRIPT,
+            "search" => UI_SEARCH_TEST_SCRIPT,
             _ => UI_TEST_SCRIPT,
         };
         if let Err(e) = window.eval(script) {
@@ -604,7 +683,7 @@ fn run_ui_test_if_requested(app: &tauri::App) {
         }
         let wait = if mode == "meta" {
             90
-        } else if mode == "progress" {
+        } else if mode == "progress" || mode == "search" {
             60
         } else {
             30

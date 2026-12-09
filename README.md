@@ -9,10 +9,9 @@ plays exactly as it would in mpv.
 
 ## Status
 
-Phase 5 of 7 — playback progress. The player saves its position every five
-seconds and on close. A card shows a progress bar and "Resume" when a file is
-partly watched, and a Continue watching row sits above the library. Scanning,
-browsing, playback and metadata from earlier phases still work.
+Phase 6 of 7 — search and sort. Search by title, path or tag; sort by title,
+year or recently added. Playback progress, metadata, scanning and browsing from
+earlier phases still work.
 
 ## Requirements to build
 

@@ -229,3 +229,20 @@ back door.
   `duration_ms=5758`, `watched=false`. The Continue watching row and the Resume
   label appeared, and reopening the card started playback at 4.10 s instead of
   0.
+
+## D15 — Search and sort (Phase 6)
+
+- **No written phase list exists; Phase 6 is taken as search and sort.** The
+  library already holds the data; this phase makes it findable and orderable.
+  No schema change: `mi.created_at` is exposed as `added_at` on `LibEntry`.
+- **Search** is one box. A word must appear in the title, the relative path,
+  or the tags; several words must all match. An empty result shows “No matches
+  for …”.
+- **Sort** is a select with three options: Title (A–Z), Year (newest first),
+  Recently added (newest first, then title). Sorting applies to every row,
+  including Continue watching.
+- **All work is in the UI.** Filtering and ordering run in React over the
+  loaded overview; there are no new commands or tables.
+- **Proof.** The `search` on-screen test scans the folder, types “matrix” and
+  keeps only the Matrix card, types “zzz” and gets the No matches message, then
+  sorts by year and shows Frieren before Matrix. Exit 0.

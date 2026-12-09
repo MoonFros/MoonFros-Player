@@ -43,6 +43,7 @@ pub struct LibEntry {
     pub size_bytes: i64,
     pub folder: String,
     pub tags: Vec<String>,
+    pub added_at: String,
     pub position_ms: i64,
     pub duration_ms: i64,
     pub watched: bool,
@@ -311,6 +312,7 @@ pub(crate) fn overview(conn: &Connection) -> Result<LibraryOverview, String> {
                         COALESCE(mi.title, mi.parsed_title, fi.relative_path),
                         mi.kind, mi.parsed_year, mi.season, mi.episode,
                         mi.absolute_number, fi.size_bytes, lf.path,
+                        mi.created_at,
                         COALESCE(pp.position_ms, 0), COALESCE(pp.duration_ms, 0),
                         COALESCE(pp.watched, 0)
                  FROM media_items mi
@@ -336,9 +338,10 @@ pub(crate) fn overview(conn: &Connection) -> Result<LibraryOverview, String> {
                     size_bytes: r.get(9)?,
                     folder: r.get(10)?,
                     tags: Vec::new(),
-                    position_ms: r.get(11)?,
-                    duration_ms: r.get(12)?,
-                    watched: r.get::<_, i64>(13)? != 0,
+                    added_at: r.get(11)?,
+                    position_ms: r.get(12)?,
+                    duration_ms: r.get(13)?,
+                    watched: r.get::<_, i64>(14)? != 0,
                 })
             })
             .map_err(|e| e.to_string())?;

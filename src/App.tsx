@@ -32,6 +32,7 @@ type LibEntry = {
   size_bytes: number;
   folder: string;
   tags: string[];
+  added_at: string;
   position_ms: number;
   duration_ms: number;
   watched: boolean;
@@ -136,6 +137,8 @@ function meta(entry: LibEntry): string {
   if (entry.year != null) return String(entry.year);
   return entry.kind;
 }
+
+type SortKey = "title" | "year" | "added";
 
 function resumeAt(entry: LibEntry): number {
   if (entry.watched || entry.duration_ms <= 0) return 0;
@@ -264,6 +267,8 @@ function Library({
   const [meta, setMeta] = useState<MetadataResult | null>(null);
   const [metaError, setMetaError] = useState<string | null>(null);
   const [metaBusy, setMetaBusy] = useState(false);
+  const [query, setQuery] = useState("");
+  const [sort, setSort] = useState<SortKey>("title");
 
   const reload = useCallback(async () => {
     try {
@@ -360,15 +365,31 @@ function Library({
   }
 
   const entries = view?.entries ?? [];
-  const continueWatching = entries.filter((e) => resumeAt(e) > 0);
+  const tokens = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const matches = (e: LibEntry) => {
+    if (tokens.length === 0) return true;
+    const hay = `${e.title} ${e.relative_path} ${e.tags.join(" ")} ${e.year ?? ""}`.toLowerCase();
+    return tokens.every((t) => hay.includes(t));
+  };
+  const sorted = entries.filter(matches).sort((a, b) => {
+    if (sort === "year") {
+      const ay = a.year ?? 0;
+      const by = b.year ?? 0;
+      if (ay !== by) return by - ay;
+    } else if (sort === "added") {
+      if (a.added_at !== b.added_at) return b.added_at.localeCompare(a.added_at);
+    }
+    return a.title.localeCompare(b.title, undefined, { sensitivity: "base" });
+  });
+  const continueWatching = sorted.filter((e) => resumeAt(e) > 0);
   const continuing = new Set(continueWatching.map((e) => e.id));
-  const movies = entries.filter(
+  const movies = sorted.filter(
     (e) => e.kind === "movie" && !continuing.has(e.id)
   );
-  const episodes = entries.filter(
+  const episodes = sorted.filter(
     (e) => e.kind === "episode" && !continuing.has(e.id)
   );
-  const others = entries.filter(
+  const others = sorted.filter(
     (e) => e.kind !== "movie" && e.kind !== "episode" && !continuing.has(e.id)
   );
 
@@ -488,6 +509,33 @@ function Library({
             <Stat label="extras" value={view?.extras ?? 0} />
           </div>
 
+          {entries.length > 0 && (
+            <div className="flex flex-wrap items-center gap-2">
+              <input
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                placeholder="Search title, path or tag"
+                className="min-w-0 flex-1 rounded-lg border border-white/10 bg-black/30 px-3 py-2 text-xs text-white/70 outline-none focus:border-[#7aa2ff]"
+              />
+              <label className="text-[11px] text-white/40" htmlFor="sort">
+                Sort
+              </label>
+              <select
+                id="sort"
+                value={sort}
+                onChange={(e) => setSort(e.target.value as SortKey)}
+                className="rounded-lg border border-white/10 bg-[#0e1120] px-2 py-2 text-xs text-white/70 outline-none focus:border-[#7aa2ff]"
+              >
+                <option value="title">Title</option>
+                <option value="year">Year (newest)</option>
+                <option value="added">Recently added</option>
+              </select>
+              <span className="text-[11px] text-white/35">
+                {sorted.length} shown
+              </span>
+            </div>
+          )}
+
           {view && view.folders.length > 0 && (
             <section>
               <h2 className="text-sm font-semibold text-white/80">Folders</h2>
@@ -525,6 +573,11 @@ function Library({
             </section>
           ) : (
             <>
+              {sorted.length === 0 && (
+                <p className="text-sm text-white/50">
+                  No matches for “{query}”.
+                </p>
+              )}
               <EntrySection
                 title="Continue watching"
                 entries={continueWatching}
@@ -553,8 +606,8 @@ function Library({
           )}
 
           <p className="break-all text-[11px] text-white/25">
-            Phase 4 of 7 — metadata matching. AniList needs no key; TMDB uses
-            your key.{" "}
+            Phase 6 of 7 — search and sort. Search by title, path or tag; sort
+            by title, year or recently added.{" "}
             {dbError
               ? `database error: ${dbError}`
               : db
