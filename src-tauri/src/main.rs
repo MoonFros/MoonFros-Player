@@ -338,6 +338,131 @@ const UI_LIBRARY_TEST_SCRIPT: &str = r#"
 })();
 "#;
 
+/// Metadata version of the on-screen test: scans a folder from the UI, opens
+/// the Info modal for an anime and a movie, checks the key banner, and saves a
+/// key. Debug-only; see `run_ui_test_if_requested`.
+const UI_META_TEST_SCRIPT: &str = r#"
+(async () => {
+  const inv = window.__TAURI_INTERNALS__.invoke;
+  const log = (m) => inv('ui_test_log', { message: String(m) }).catch(() => {});
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const buttons = () => Array.from(document.querySelectorAll('button'));
+  const click = (text) => {
+    const b = buttons().find((e) => (e.textContent || '').trim() === text);
+    if (!b) return false;
+    b.click();
+    return true;
+  };
+  const text = () => (document.body.innerText || '').replace(/\s+/g, ' ');
+  const setInput = (el, value) => {
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+    setter.call(el, String(value));
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+  };
+  const cardWith = (needle) => {
+    const b = buttons().find((e) => (e.textContent || '').includes(needle));
+    return b ? b.closest('.group') : null;
+  };
+  const clickInfo = (needle) => {
+    const card = cardWith(needle);
+    if (!card) return false;
+    const b = Array.from(card.querySelectorAll('button')).find((e) => (e.textContent || '').trim() === 'Info');
+    if (!b) return false;
+    b.click();
+    return true;
+  };
+  const fails = [];
+  try {
+    let ready = false;
+    for (let i = 0; i < 40 && !ready; i++) {
+      await sleep(250);
+      ready = buttons().some((b) => (b.textContent || '').includes('Add folder'));
+    }
+    log('ready=' + ready);
+    log('banner first-run=' + text().includes('TMDB API key (optional)'));
+    const folder = window.__MF_TEST_FOLDER;
+    if (folder) {
+      const input = document.querySelector('input:not([type]), input[type=text]');
+      if (input) { setInput(input, folder); await sleep(200); }
+      if (!click('Scan folder')) { log('FAIL no Scan folder'); return; }
+      await sleep(2500);
+      const t = text();
+      const i = t.indexOf('scanned');
+      log('ui scan=' + (i >= 0 ? t.slice(i, i + 180) : 'no report text'));
+    }
+    let cards = false;
+    for (let i = 0; i < 30 && !cards; i++) {
+      await sleep(300);
+      cards = !!cardWith('Sousou no Frieren') && !!cardWith('The Matrix');
+    }
+    log('cards=' + cards);
+    if (!cards) { log('FAIL cards missing: ' + text().slice(0, 400)); return; }
+    if (click('Skip')) log('banner skip=ok'); else log('FAIL no Skip');
+    await sleep(300);
+    log('banner hidden=' + !text().includes('TMDB API key (optional)'));
+    if (!clickInfo('Sousou no Frieren')) { log('FAIL no Frieren Info'); return; }
+    let loaded = false;
+    for (let i = 0; i < 60 && !loaded; i++) {
+      await sleep(400);
+      const t2 = text();
+      loaded = t2.includes('score') || t2.includes('returned no') || t2.includes('request failed') || t2.includes('rejected') || t2.includes('not set');
+    }
+    log('anime modal loaded=' + loaded);
+    const modal = text();
+    const titleOk = modal.includes('Frieren: Beyond Journey');
+    const yearOk = modal.includes('2023');
+    const overviewOk = modal.includes('elf mage');
+    let img = null;
+    for (let i = 0; i < 25 && !img; i++) {
+      await sleep(200);
+      img = Array.from(document.querySelectorAll('img')).find((e) => (e.src || '').includes('anilistcdn'));
+    }
+    if (img) {
+      for (let i = 0; i < 25 && !(img.complete && img.naturalWidth > 0); i++) await sleep(200);
+    }
+    log('anime title=' + titleOk + ' year=' + yearOk + ' overview=' + overviewOk + ' poster=' + (!!img) + ' imgLoaded=' + (img ? img.complete && img.naturalWidth > 0 : false) + ' w=' + (img ? img.naturalWidth : 0));
+    if (img) log('poster src=' + img.src.slice(0, 80));
+    const si = modal.indexOf('score');
+    log('anime line=' + (si >= 0 ? modal.slice(Math.max(0, si - 40), si + 40) : 'none'));
+    if (!titleOk || !yearOk || !overviewOk || !img) fails.push('anime content');
+    if (!click('Close')) log('FAIL no modal Close');
+    await sleep(400);
+    log('modal closed=' + !text().includes('elf mage'));
+    if (!clickInfo('The Matrix')) { log('FAIL no Matrix Info'); return; }
+    let gate = '';
+    for (let i = 0; i < 20; i++) {
+      await sleep(250);
+      gate = text();
+      if (gate.includes('TMDB API key is not set')) break;
+    }
+    log('movie gate=' + gate.includes('TMDB API key is not set'));
+    if (!click('Close')) log('FAIL no gate Close');
+    await sleep(300);
+    if (!click('TMDB key')) { log('FAIL no TMDB key button'); return; }
+    await sleep(300);
+    const pass = document.querySelector('input[type=password]');
+    if (!pass) { log('FAIL no key input'); return; }
+    setInput(pass, 'test-key-123');
+    await sleep(200);
+    if (!click('Save key')) { log('FAIL no Save key'); return; }
+    await sleep(600);
+    log('key saved=' + text().includes('TMDB key \u2713'));
+    if (!clickInfo('The Matrix')) { log('FAIL no Matrix Info 2'); return; }
+    let used = '';
+    for (let i = 0; i < 30; i++) {
+      await sleep(300);
+      used = text();
+      if (used.includes('rejected') || used.includes('request failed')) break;
+    }
+    log('key used=' + (used.includes('rejected') || used.includes('request failed')));
+    if (!used.includes('rejected') && !used.includes('request failed')) fails.push('key used');
+    if (fails.length) log('FAIL ' + fails.join(', ')); else log('DONE');
+  } catch (e) {
+    log('ERROR ' + (e && e.message ? e.message : e));
+  }
+})();
+"#;
+
 /// Debug-only on-screen test: injects `UI_TEST_SCRIPT` and waits for it to exit
 /// the app. The script clicks the real React buttons, so it exercises the same
 /// handlers a user does.
@@ -346,7 +471,7 @@ fn run_ui_test_if_requested(app: &tauri::App) {
         return;
     }
     let mode = std::env::var("MOONFROS_UITEST").unwrap_or_default();
-    if mode != "1" && mode != "library" {
+    if mode != "1" && mode != "library" && mode != "meta" {
         return;
     }
     let handle = app.handle().clone();
@@ -363,17 +488,18 @@ fn run_ui_test_if_requested(app: &tauri::App) {
             let _ = window.eval(&format!("window.__MF_TEST_FOLDER = {json};"));
         }
         println!("[uitest] injecting {mode} script");
-        let script = if mode == "library" {
-            UI_LIBRARY_TEST_SCRIPT
-        } else {
-            UI_TEST_SCRIPT
+        let script = match mode.as_str() {
+            "library" => UI_LIBRARY_TEST_SCRIPT,
+            "meta" => UI_META_TEST_SCRIPT,
+            _ => UI_TEST_SCRIPT,
         };
         if let Err(e) = window.eval(script) {
             println!("[uitest] ERROR eval {e}");
             handle.exit(1);
             return;
         }
-        std::thread::sleep(std::time::Duration::from_secs(30));
+        let wait = if mode == "meta" { 90 } else { 30 };
+        std::thread::sleep(std::time::Duration::from_secs(wait));
         println!("[uitest] TIMEOUT");
         let _ = player::player_close(handle.clone()).await;
         handle.exit(2);
