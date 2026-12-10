@@ -9,7 +9,8 @@ plays exactly as it would in mpv.
 
 ## Status
 
-Phase 6 of 7 — search and sort. Search by title, path or tag; sort by title,
+Phase 7 of 7 — posters on cards. Press Info on a card to fetch and save
+metadata; the card then shows the provider poster and title. Search by title, path or tag; sort by title,
 year or recently added. Playback progress, metadata, scanning and browsing from
 earlier phases still work.
 

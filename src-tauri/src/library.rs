@@ -44,6 +44,11 @@ pub struct LibEntry {
     pub folder: String,
     pub tags: Vec<String>,
     pub added_at: String,
+    pub meta_title: Option<String>,
+    pub meta_year: Option<i64>,
+    pub meta_overview: Option<String>,
+    pub meta_poster: Option<String>,
+    pub meta_provider: Option<String>,
     pub position_ms: i64,
     pub duration_ms: i64,
     pub watched: bool,
@@ -313,11 +318,13 @@ pub(crate) fn overview(conn: &Connection) -> Result<LibraryOverview, String> {
                         mi.kind, mi.parsed_year, mi.season, mi.episode,
                         mi.absolute_number, fi.size_bytes, lf.path,
                         mi.created_at,
+                        sh.title, sh.year, sh.overview, sh.poster_path, sh.provider,
                         COALESCE(pp.position_ms, 0), COALESCE(pp.duration_ms, 0),
                         COALESCE(pp.watched, 0)
                  FROM media_items mi
                  JOIN file_identities fi ON fi.media_item_id = mi.id AND fi.missing = 0
                  JOIN library_folders lf ON lf.id = mi.library_folder_id
+                 LEFT JOIN shows sh ON sh.id = mi.show_id
                  LEFT JOIN playback_progress pp ON pp.media_item_id = mi.id
                  ORDER BY mi.parsed_title COLLATE NOCASE, mi.season, mi.episode,
                           fi.relative_path COLLATE NOCASE",
@@ -339,9 +346,14 @@ pub(crate) fn overview(conn: &Connection) -> Result<LibraryOverview, String> {
                     folder: r.get(10)?,
                     tags: Vec::new(),
                     added_at: r.get(11)?,
-                    position_ms: r.get(12)?,
-                    duration_ms: r.get(13)?,
-                    watched: r.get::<_, i64>(14)? != 0,
+                    meta_title: r.get(12)?,
+                    meta_year: r.get(13)?,
+                    meta_overview: r.get(14)?,
+                    meta_poster: r.get(15)?,
+                    meta_provider: r.get(16)?,
+                    position_ms: r.get(17)?,
+                    duration_ms: r.get(18)?,
+                    watched: r.get::<_, i64>(19)? != 0,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -405,6 +417,63 @@ pub(crate) fn save_progress(
              finished_at = COALESCE(playback_progress.finished_at, excluded.finished_at),
              updated_at = datetime('now')",
         params![media_id, position_ms, duration_ms, watched as i64],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+/// Metadata fetched for an item, ready to be stored next to it.
+#[derive(Debug, Clone)]
+pub struct ItemMetadata {
+    pub provider: String,
+    pub provider_id: String,
+    pub title: String,
+    pub year: Option<i64>,
+    pub overview: String,
+    pub poster_url: Option<String>,
+}
+
+/// Stores fetched metadata for the library item that owns `path`.
+/// Returns false when the path is not in the library.
+pub(crate) fn save_metadata(
+    conn: &Connection,
+    path: &str,
+    meta: &ItemMetadata,
+) -> Result<bool, String> {
+    let Some(media_id) = media_item_for_path(conn, path)? else {
+        return Ok(false);
+    };
+    conn.execute(
+        "INSERT INTO shows (title, year, provider, provider_id, overview, poster_path)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(provider, provider_id) WHERE provider_id IS NOT NULL DO UPDATE SET
+             title = excluded.title,
+             year = excluded.year,
+             overview = excluded.overview,
+             poster_path = excluded.poster_path,
+             updated_at = datetime('now')",
+        params![
+            meta.title,
+            meta.year,
+            meta.provider,
+            meta.provider_id,
+            meta.overview,
+            meta.poster_url,
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+    let show_id: i64 = conn
+        .query_row(
+            "SELECT id FROM shows WHERE provider = ?1 AND provider_id = ?2",
+            params![meta.provider, meta.provider_id],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    conn.execute(
+        "UPDATE media_items
+         SET show_id = ?1, updated_at = datetime('now')
+         WHERE id = ?2",
+        params![show_id, media_id],
     )
     .map_err(|e| e.to_string())?;
     Ok(true)
@@ -737,5 +806,68 @@ mod tests {
 
         assert!(!save_progress(&conn, &path, 5_000, 0).unwrap());
         assert_eq!(overview(&conn).unwrap().entries[0].position_ms, 0);
+    }
+
+    fn sample_metadata() -> ItemMetadata {
+        ItemMetadata {
+            provider: "anilist".to_string(),
+            provider_id: "154587".to_string(),
+            title: "Frieren: Beyond Journey's End".to_string(),
+            year: Some(2023),
+            overview: "An elf mage walks a long road.".to_string(),
+            poster_url: Some(
+                "https://s4.anilist.co/file/anilistcdn/media/anime/cover/medium/bx154587.jpg"
+                    .to_string(),
+            ),
+        }
+    }
+
+    #[test]
+    fn metadata_links_a_show_and_appears_on_the_card() {
+        let dir = TempDir::new("meta");
+        touch(dir.path(), "[SubsPlease] Sousou no Frieren - 01 (1080p) [A1B2C3D4].mkv");
+        let mut conn = db();
+        scan(&mut conn, dir.path()).unwrap();
+        let path = overview(&conn).unwrap().entries[0].path.clone();
+
+        assert!(save_metadata(&conn, &path, &sample_metadata()).unwrap());
+        let view = overview(&conn).unwrap();
+        let entry = &view.entries[0];
+        assert_eq!(entry.meta_title.as_deref(), Some("Frieren: Beyond Journey's End"));
+        assert_eq!(entry.meta_year, Some(2023));
+        assert_eq!(entry.meta_provider.as_deref(), Some("anilist"));
+        assert!(entry
+            .meta_poster
+            .as_deref()
+            .unwrap_or("")
+            .contains("bx154587"));
+        assert_eq!(entry.meta_overview.as_deref(), Some("An elf mage walks a long road."));
+    }
+
+    #[test]
+    fn saving_metadata_twice_updates_one_show() {
+        let dir = TempDir::new("meta2");
+        touch(dir.path(), "[SubsPlease] Sousou no Frieren - 01 (1080p) [A1B2C3D4].mkv");
+        let mut conn = db();
+        scan(&mut conn, dir.path()).unwrap();
+        let path = overview(&conn).unwrap().entries[0].path.clone();
+
+        save_metadata(&conn, &path, &sample_metadata()).unwrap();
+        save_metadata(&conn, &path, &sample_metadata()).unwrap();
+        let shows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM shows", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(shows, 1);
+        assert_eq!(overview(&conn).unwrap().entries[0].meta_title.as_deref(), Some("Frieren: Beyond Journey's End"));
+    }
+
+    #[test]
+    fn metadata_for_a_file_not_in_the_library_is_ignored() {
+        let conn = db();
+        assert!(!save_metadata(&conn, r"C:\nowhere\Movie.mkv", &sample_metadata()).unwrap());
+        let shows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM shows", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(shows, 0);
     }
 }

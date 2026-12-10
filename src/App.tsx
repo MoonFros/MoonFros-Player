@@ -33,6 +33,11 @@ type LibEntry = {
   folder: string;
   tags: string[];
   added_at: string;
+  meta_title: string | null;
+  meta_year: number | null;
+  meta_overview: string | null;
+  meta_poster: string | null;
+  meta_provider: string | null;
   position_ms: number;
   duration_ms: number;
   watched: boolean;
@@ -169,8 +174,16 @@ function EntryCard({
         onClick={() => onPlay(entry.path, resume)}
         className="block w-full text-left"
       >
-        <div className="relative flex aspect-video items-center justify-center bg-gradient-to-br from-[#1b2340] to-[#0a0d17]">
-          <span className="text-[10px] uppercase tracking-widest text-white/25 transition group-hover:text-[#a9c4ff]">
+        <div className="relative flex aspect-video items-center justify-center overflow-hidden bg-gradient-to-br from-[#1b2340] to-[#0a0d17]">
+          {entry.meta_poster && (
+            <img
+              src={entry.meta_poster}
+              alt=""
+              className="absolute inset-0 h-full w-full object-cover opacity-70"
+              referrerPolicy="no-referrer"
+            />
+          )}
+          <span className="relative text-[10px] uppercase tracking-widest text-white/80 drop-shadow transition group-hover:text-white">
             {resume > 0
               ? `▶ Resume ${clock(resume)}`
               : entry.watched
@@ -186,11 +199,12 @@ function EntryCard({
         </div>
         <div className="px-3 pt-3">
           <div className="truncate text-sm text-white/85">
-            {entry.title || entry.relative_path}
+            {entry.meta_title ?? entry.title ?? entry.relative_path}
           </div>
           <div className="mt-0.5 flex items-center gap-2 font-mono text-[10px] text-white/40">
-            <span>{meta(entry)}</span>
+            <span>{entry.meta_year ?? meta(entry)}</span>
             <span>{bytes(entry.size_bytes)}</span>
+            {entry.meta_provider && <span>· {entry.meta_provider}</span>}
           </div>
           {entry.tags.length > 0 && (
             <div className="mt-2 flex flex-wrap gap-1">
@@ -313,6 +327,7 @@ function Library({
     setMetaBusy(true);
     try {
       setMeta(await invoke<MetadataResult>("metadata_fetch", { path }));
+      await reload();
     } catch (e) {
       setMetaError(String(e));
     } finally {
@@ -606,8 +621,8 @@ function Library({
           )}
 
           <p className="break-all text-[11px] text-white/25">
-            Phase 6 of 7 — search by title, path or tag; sort by title, year or
-            recently added.{" "}
+            Phase 7 of 7 — posters on cards. Press Info on a card to fetch and
+            save its metadata.{" "}
             {dbError
               ? `database error: ${dbError}`
               : db

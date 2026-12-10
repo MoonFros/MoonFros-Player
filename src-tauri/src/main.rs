@@ -644,6 +644,61 @@ const UI_SEARCH_TEST_SCRIPT: &str = r#"
 })();
 "#;
 
+/// Posters version of the on-screen test: check that a card shows a saved poster.
+const UI_POSTERS_TEST_SCRIPT: &str = r#"
+(async () => {
+  const inv = window.__TAURI_INTERNALS__.invoke;
+  const log = (m) => inv('ui_test_log', { message: String(m) }).catch(() => {});
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const buttons = () => Array.from(document.querySelectorAll('button'));
+  const click = (text) => {
+    const b = buttons().find((e) => (e.textContent || '').trim() === text);
+    if (!b) return false;
+    b.click();
+    return true;
+  };
+  const text = () => (document.body.innerText || '').replace(/\s+/g, ' ');
+  const setInput = (el, value) => {
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+    setter.call(el, String(value));
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+  };
+  const fails = [];
+  try {
+    let ready = false;
+    for (let i = 0; i < 40 && !ready; i++) {
+      await sleep(250);
+      ready = buttons().some((b) => (b.textContent || '').includes('Add folder'));
+    }
+    const folder = window.__MF_TEST_FOLDER;
+    if (folder) {
+      const input = document.querySelector('input:not([type]), input[type=text]');
+      if (input) { setInput(input, folder); await sleep(200); }
+      if (!click('Scan folder')) { log('FAIL no Scan folder'); return; }
+      await sleep(2500);
+    }
+    let cards = false;
+    for (let i = 0; i < 30 && !cards; i++) {
+      await sleep(300);
+      cards = document.querySelectorAll('.group').length > 0;
+    }
+    log('cards=' + document.querySelectorAll('.group').length);
+    if (document.querySelectorAll('.group').length < 1) { log('FAIL no cards'); return; }
+    const posterImgs = Array.from(document.querySelectorAll('.group img')).filter((e) => (e.getAttribute('src') || '').includes('anilistcdn'));
+    log('card poster imgs=' + posterImgs.length);
+    for (let i = 0; i < 40 && posterImgs.some((e) => !(e.complete && e.naturalWidth > 0)); i++) await sleep(250);
+    log('poster widths=' + posterImgs.map((e) => e.naturalWidth).join(','));
+    if (posterImgs.length === 0) fails.push('no poster on card');
+    else if (!posterImgs.some((e) => e.complete && e.naturalWidth > 0)) fails.push('poster image did not load');
+    const titles = Array.from(document.querySelectorAll('.group')).map((e) => (e.querySelector('.truncate')?.textContent || '').trim());
+    log('titles=' + JSON.stringify(titles));
+    if (fails.length) log('FAIL ' + fails.join(', ')); else log('DONE');
+  } catch (e) {
+    log('ERROR ' + (e && e.message ? e.message : e));
+  }
+})();
+"#;
+
 /// Debug-only on-screen test: injects `UI_TEST_SCRIPT` and waits for it to exit
 /// the app. The script clicks the real React buttons, so it exercises the same
 /// handlers a user does.
@@ -652,7 +707,7 @@ fn run_ui_test_if_requested(app: &tauri::App) {
         return;
     }
     let mode = std::env::var("MOONFROS_UITEST").unwrap_or_default();
-    if mode != "1" && mode != "library" && mode != "meta" && mode != "progress" && mode != "search" {
+    if mode != "1" && mode != "library" && mode != "meta" && mode != "progress" && mode != "search" && mode != "posters" {
         return;
     }
     let handle = app.handle().clone();
@@ -674,6 +729,7 @@ fn run_ui_test_if_requested(app: &tauri::App) {
             "meta" => UI_META_TEST_SCRIPT,
             "progress" => UI_PROGRESS_TEST_SCRIPT,
             "search" => UI_SEARCH_TEST_SCRIPT,
+            "posters" => UI_POSTERS_TEST_SCRIPT,
             _ => UI_TEST_SCRIPT,
         };
         if let Err(e) = window.eval(script) {
@@ -683,7 +739,7 @@ fn run_ui_test_if_requested(app: &tauri::App) {
         }
         let wait = if mode == "meta" {
             90
-        } else if mode == "progress" || mode == "search" {
+        } else if mode == "progress" || mode == "search" || mode == "posters" {
             60
         } else {
             30

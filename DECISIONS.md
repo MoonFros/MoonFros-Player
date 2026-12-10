@@ -246,3 +246,25 @@ back door.
 - **Proof.** The `search` on-screen test scans the folder, types “matrix” and
   keeps only the Matrix card, types “zzz” and gets the No matches message, then
   sorts by year and shows Frieren before Matrix. Exit 0.
+
+## D16 — Posters on cards (Phase 7)
+
+- **Reuse `shows`, no new table.** `fetch` upserts a `shows` row on
+  `(provider, provider_id)` and points `media_items.show_id` at it. The library
+  overview joins `shows` and exposes `meta_title`, `meta_year`, `meta_overview`,
+  `meta_poster` and `meta_provider` on `LibEntry`. Schema stays at version 1.
+- **No bulk button.** The per-card Info button is the only fetch action. It
+  saves the match and reloads the overview, so the card updates at once.
+- **`poster_path` holds the provider URL.** A local image cache can fill it
+  later with no schema change.
+- **Network timeout.** Both providers now give up after 20 seconds instead of
+  waiting forever.
+- **Proof.** Three new `library.rs` tests cover save-and-read, a second save
+  updating one show, and an unknown path staying out of the database (18 tests
+  in total). The `posters` on-screen test scans the folder and checks that the
+  card shows the saved poster and the image loads: `card poster imgs=1`,
+  `poster widths=230`, title `Frieren: Beyond Journey's End`, exit 0.
+- **Not proven here:** the live AniList call. On this machine the request now
+  ends in `Network Error: timed out reading response` (curl works), so the
+  on-screen test used a `shows` row written the same way `save_metadata` writes
+  it. The per-card fetch path needs a retry on a normal network.

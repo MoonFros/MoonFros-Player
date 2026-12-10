@@ -59,6 +59,7 @@ impl MetadataProvider for AniList {
             "variables": { "search": query.title }
         });
         let response = ureq::post("https://graphql.anilist.co")
+            .timeout(std::time::Duration::from_secs(20))
             .set("Content-Type", "application/json")
             .set("Accept", "application/json")
             .set("User-Agent", "MoonFros/0.1 (Tentuitive Studios)")
@@ -141,6 +142,7 @@ impl MetadataProvider for Tmdb {
         }
 
         let response = match ureq::get(&url)
+            .timeout(std::time::Duration::from_secs(20))
             .set("Accept", "application/json")
             .set("User-Agent", "MoonFros/0.1 (Tentuitive Studios)")
             .call()
@@ -338,7 +340,7 @@ pub fn fetch(conn: &mut Connection, path: &str) -> Result<MetadataResult, String
         )
     })?;
 
-    Ok(MetadataResult {
+    let result = MetadataResult {
         provider: best.provider.clone(),
         provider_id: best.provider_id.clone(),
         title: best.title.clone(),
@@ -347,7 +349,20 @@ pub fn fetch(conn: &mut Connection, path: &str) -> Result<MetadataResult, String
         poster_url: best.poster_url.clone(),
         score,
         query: title,
-    })
+    };
+    let _ = crate::library::save_metadata(
+        conn,
+        path,
+        &crate::library::ItemMetadata {
+            provider: result.provider.clone(),
+            provider_id: result.provider_id.clone(),
+            title: result.title.clone(),
+            year: result.year,
+            overview: result.overview.clone(),
+            poster_url: result.poster_url.clone(),
+        },
+    );
+    Ok(result)
 }
 
 // ---------------------------------------------------------------------------
