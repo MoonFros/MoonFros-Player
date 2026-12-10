@@ -268,3 +268,12 @@ back door.
   ends in `Network Error: timed out reading response` (curl works), so the
   on-screen test used a `shows` row written the same way `save_metadata` writes
   it. The per-card fetch path needs a retry on a normal network.
+
+## D17 — New plan after Phase 7
+
+- The spec addendum of 10 Dec 2026 replaces the old "Phase 7 of 7" idea with a
+  larger product plan. `ROADMAP.md` splits it into P1–P9, one phase per step.
+- Order: profiles and schema first, then the shell, then pages, then player
+  extras, then onboarding and backup. Every phase keeps the rule: no button
+  that does nothing.
+- Version 1.1 and later items stay out of the roadmap phases.
