@@ -277,3 +277,24 @@ back door.
   extras, then onboarding and backup. Every phase keeps the rule: no button
   that does nothing.
 - Version 1.1 and later items stay out of the roadmap phases.
+
+## D18 — Profiles (P1)
+
+- **Schema v2.** New `profiles` table with one seed row, `Me`. Progress moved to
+  `(profile_id, media_item_id)`; `watch_sessions` gained `profile_id`. The
+  migration rebuilds `playback_progress` and copies old rows to profile 1.
+- **Active profile lives in `settings`.** `active_profile_id`; a missing or
+  deleted id falls back to the oldest profile, so startup cannot break.
+- **History is written.** The player opens a `watch_sessions` row with
+  `history_start` and closes it with `history_end` (end position and seconds).
+- **Close saves before it reloads.** The Close button awaits `progress_save`
+  and `history_end` before leaving the player, so the library reload sees the
+  new position and shows Resume at once.
+- **UI.** A profile select and a New profile button sit in the top bar. A new
+  profile is named `Profile N` and becomes active. Rename and PIN come later.
+- **Proof.** 4 `profiles.rs` tests (default active, create makes active, empty
+  name and unknown id refused, broken stored id falls back), 2 new `db.rs`
+  tests (default row, v1 progress kept on upgrade), 22 library-side tests and
+  217 core tests pass. On-screen `profiles` test: played to 1.93 s, card showed
+  Resume, new profile showed no Resume, switching back showed Resume again,
+  exit 0.

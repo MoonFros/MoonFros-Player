@@ -33,14 +33,21 @@ pub enum DbError {
 }
 
 /// Every migration, in order. Append only.
-pub const MIGRATIONS: &[(u32, &str, &str)] = &[(
-    1,
-    "initial schema",
-    include_str!("../migrations/0001_init.sql"),
-)];
+pub const MIGRATIONS: &[(u32, &str, &str)] = &[
+    (
+        1,
+        "initial schema",
+        include_str!("../migrations/0001_init.sql"),
+    ),
+    (
+        2,
+        "profiles",
+        include_str!("../migrations/0002_profiles.sql"),
+    ),
+];
 
 /// The schema version this build ships with.
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
 /// Opens (creating if needed) the database at `path` and applies the settings we
 /// rely on everywhere: foreign keys enforced, WAL for concurrent reads while the
@@ -128,7 +135,7 @@ mod tests {
     fn migrations_apply_once_and_set_the_version() {
         let mut conn = memory_db();
         let applied = migrate(&mut conn).unwrap();
-        assert_eq!(applied, vec![1]);
+        assert_eq!(applied, vec![1, 2]);
         assert_eq!(schema_version(&conn).unwrap(), SCHEMA_VERSION);
 
         // Running again is a no-op.
@@ -150,6 +157,7 @@ mod tests {
             "media_items",
             "metadata_cache",
             "playback_progress",
+            "profiles",
             "settings",
             "shows",
             "volumes",
@@ -160,6 +168,49 @@ mod tests {
                 "missing table {expected} in {tables:?}"
             );
         }
+    }
+
+    #[test]
+    fn default_profile_exists_after_migration() {
+        let mut conn = memory_db();
+        migrate(&mut conn).unwrap();
+        let name: String = conn
+            .query_row("SELECT name FROM profiles WHERE id = 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(name, "Me");
+    }
+
+    #[test]
+    fn upgrading_v1_keeps_progress_for_the_default_profile() {
+        let mut conn = memory_db();
+        // Apply only the first migration, write progress, then upgrade.
+        let (v1, _, sql) = MIGRATIONS[0];
+        assert_eq!(v1, 1);
+        conn.execute_batch(sql).unwrap();
+        conn.pragma_update(None, "user_version", 1u32).unwrap();
+        conn.execute_batch(
+            "INSERT INTO library_folders (id, path) VALUES (1, 'C:\\Media');
+             INSERT INTO media_items (id, library_folder_id, kind, title)
+                 VALUES (1, 1, 'movie', 'Old');
+             INSERT INTO file_identities
+                 (media_item_id, absolute_path, relative_path, size_bytes, mtime_unix)
+                 VALUES (1, 'C:\\Media\\Old.mkv', 'Old.mkv', 10, 0);
+             INSERT INTO playback_progress
+                 (media_item_id, position_ms, duration_ms)
+                 VALUES (1, 42000, 120000);",
+        )
+        .unwrap();
+
+        let applied = migrate(&mut conn).unwrap();
+        assert_eq!(applied, vec![2]);
+        let row: (i64, i64, i64) = conn
+            .query_row(
+                "SELECT profile_id, position_ms, duration_ms FROM playback_progress",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(row, (1, 42000, 120000));
     }
 
     #[test]

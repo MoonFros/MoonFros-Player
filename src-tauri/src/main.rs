@@ -5,6 +5,7 @@ mod logging;
 mod library;
 mod mpv;
 mod player;
+mod profiles;
 mod providers;
 mod storage;
 
@@ -51,6 +52,11 @@ fn main() {
             library::library_overview,
             library::progress_save,
             library::progress_get,
+            library::history_start,
+            library::history_end,
+            profiles::profiles_list,
+            profiles::profile_create,
+            profiles::profile_set_active,
             providers::metadata_status,
             providers::set_tmdb_key,
             providers::metadata_fetch
@@ -699,6 +705,90 @@ const UI_POSTERS_TEST_SCRIPT: &str = r#"
 })();
 "#;
 
+/// Profiles version of the on-screen test: play as one profile, add a second
+/// profile and check that its progress is separate.
+const UI_PROFILES_TEST_SCRIPT: &str = r#"
+(async () => {
+  const inv = window.__TAURI_INTERNALS__.invoke;
+  const log = (m) => inv('ui_test_log', { message: String(m) }).catch(() => {});
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const buttons = () => Array.from(document.querySelectorAll('button'));
+  const click = (text) => {
+    const b = buttons().find((e) => (e.textContent || '').trim() === text);
+    if (!b) return false;
+    b.click();
+    return true;
+  };
+  const text = () => (document.body.innerText || '').replace(/\s+/g, ' ');
+  const setInput = (el, value) => {
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+    setter.call(el, String(value));
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+  };
+  const setSelect = (el, value) => {
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, 'value').set;
+    setter.call(el, String(value));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+  };
+  const fails = [];
+  try {
+    let ready = false;
+    for (let i = 0; i < 40 && !ready; i++) {
+      await sleep(250);
+      ready = buttons().some((b) => (b.textContent || '').includes('Add folder'));
+    }
+    const folder = window.__MF_TEST_FOLDER;
+    if (folder) {
+      const input = document.querySelector('input:not([type]), input[type=text]');
+      if (input) { setInput(input, folder); await sleep(200); }
+      if (!click('Scan folder')) { log('FAIL no Scan folder'); return; }
+      await sleep(2500);
+    }
+    let cards = false;
+    for (let i = 0; i < 30 && !cards; i++) {
+      await sleep(300);
+      cards = document.querySelectorAll('.group').length > 0;
+    }
+    log('cards=' + document.querySelectorAll('.group').length);
+    if (!cards) { log('FAIL no cards'); return; }
+    const sel = document.querySelector('select');
+    log('profiles=' + (sel ? Array.from(sel.options).map((o) => o.textContent).join('|') : 'none'));
+    const card = Array.from(document.querySelectorAll('.group')).find((c) => (c.textContent || '').includes('Frieren'));
+    if (!card) { log('FAIL no Frieren card'); return; }
+    card.querySelector('button').click();
+    let pos = 0;
+    for (let i = 0; i < 60; i++) {
+      await sleep(300);
+      const s = await inv('player_status').catch(() => null);
+      pos = s && s.position ? s.position : 0;
+      if (pos > 1.8) break;
+    }
+    log('played to ' + pos.toFixed(2) + 's');
+    if (pos < 1.8) { log('FAIL the player did not play'); return; }
+    if (!click('Close')) { log('FAIL no player Close'); return; }
+    await sleep(1800);
+    const resume = /resume/i.test(text());
+    log('resume on profile 1=' + resume);
+    if (!resume) fails.push('no resume after playing');
+    if (!click('New profile')) { log('FAIL no New profile'); return; }
+    await sleep(2200);
+    const sel2 = document.querySelector('select');
+    log('profiles now=' + (sel2 ? Array.from(sel2.options).map((o) => o.textContent).join('|') : 'none'));
+    const leaked = /resume/i.test(text());
+    log('resume on new profile=' + leaked);
+    if (leaked) fails.push('progress leaked into the new profile');
+    if (sel2) setSelect(sel2, sel2.options[0].value);
+    await sleep(2200);
+    const back = /resume/i.test(text());
+    log('resume back on profile 1=' + back);
+    if (!back) fails.push('progress missing after switching back');
+    if (fails.length) log('FAIL ' + fails.join(', ')); else log('DONE');
+  } catch (e) {
+    log('ERROR ' + (e && e.message ? e.message : e));
+  }
+})();
+"#;
+
 /// Debug-only on-screen test: injects `UI_TEST_SCRIPT` and waits for it to exit
 /// the app. The script clicks the real React buttons, so it exercises the same
 /// handlers a user does.
@@ -707,7 +797,7 @@ fn run_ui_test_if_requested(app: &tauri::App) {
         return;
     }
     let mode = std::env::var("MOONFROS_UITEST").unwrap_or_default();
-    if mode != "1" && mode != "library" && mode != "meta" && mode != "progress" && mode != "search" && mode != "posters" {
+    if mode != "1" && mode != "library" && mode != "meta" && mode != "progress" && mode != "search" && mode != "posters" && mode != "profiles" {
         return;
     }
     let handle = app.handle().clone();
@@ -730,6 +820,7 @@ fn run_ui_test_if_requested(app: &tauri::App) {
             "progress" => UI_PROGRESS_TEST_SCRIPT,
             "search" => UI_SEARCH_TEST_SCRIPT,
             "posters" => UI_POSTERS_TEST_SCRIPT,
+            "profiles" => UI_PROFILES_TEST_SCRIPT,
             _ => UI_TEST_SCRIPT,
         };
         if let Err(e) = window.eval(script) {
@@ -739,7 +830,7 @@ fn run_ui_test_if_requested(app: &tauri::App) {
         }
         let wait = if mode == "meta" {
             90
-        } else if mode == "progress" || mode == "search" || mode == "posters" {
+        } else if mode == "progress" || mode == "search" || mode == "posters" || mode == "profiles" {
             60
         } else {
             30

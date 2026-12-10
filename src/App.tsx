@@ -19,6 +19,13 @@ type FolderInfo = {
   files: number;
 };
 
+type Profile = {
+  id: number;
+  name: string;
+  is_kids: boolean;
+  active: boolean;
+};
+
 type LibEntry = {
   id: number;
   path: string;
@@ -259,14 +266,15 @@ function EntrySection({
 }
 
 function Library({
-  onPlay,
   db,
   dbError,
 }: {
-  onPlay: (path: string, startSeconds: number) => void;
   db: DbStatus | null;
   dbError: string | null;
 }) {
+  const [play, setPlay] = useState<{ path: string; start: number } | null>(null);
+  const [profiles, setProfiles] = useState<Profile[]>([]);
+  const [activeProfileId, setActiveProfileId] = useState<number | null>(null);
   const [view, setView] = useState<LibraryOverview | null>(null);
   const [busy, setBusy] = useState(false);
   const [report, setReport] = useState<ScanReport | null>(null);
@@ -292,8 +300,46 @@ function Library({
     }
   }, []);
 
+  const onPlay = useCallback((path: string, start: number) => {
+    setPlay({ path, start });
+  }, []);
+
+  const loadProfiles = useCallback(async () => {
+    try {
+      const list = await invoke<Profile[]>("profiles_list");
+      setProfiles(list);
+      const active = list.find((p) => p.active);
+      if (active) setActiveProfileId(active.id);
+    } catch (e) {
+      setError(String(e));
+    }
+  }, []);
+
+  async function switchProfile(id: number) {
+    try {
+      await invoke("profile_set_active", { id });
+      setActiveProfileId(id);
+      await loadProfiles();
+      await reload();
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+
+  async function newProfile() {
+    const name = `Profile ${profiles.length + 1}`;
+    try {
+      await invoke<Profile>("profile_create", { name });
+      await loadProfiles();
+      await reload();
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+
   useEffect(() => {
     void reload();
+    void loadProfiles();
     invoke<string | null>("demo_media_path")
       .then(setSample)
       .catch(() => setSample(null));
@@ -408,6 +454,19 @@ function Library({
     (e) => e.kind !== "movie" && e.kind !== "episode" && !continuing.has(e.id)
   );
 
+  if (play) {
+    return (
+      <Player
+        path={play.path}
+        start={play.start}
+        onClose={() => {
+          setPlay(null);
+          void reload();
+        }}
+      />
+    );
+  }
+
   return (
     <div className="flex h-full flex-col bg-[#07080f]">
       <header className="flex items-center gap-3 border-b border-white/10 px-6 py-4">
@@ -416,6 +475,24 @@ function Library({
         </h1>
         <span className="text-xs text-white/40">{brand.maker}</span>
         <div className="ml-auto flex items-center gap-2">
+          <select
+            value={activeProfileId ?? ""}
+            onChange={(e) => void switchProfile(Number(e.target.value))}
+            title="Profile"
+            className="rounded-lg border border-white/15 bg-[#0e1120] px-2 py-1.5 text-xs text-white/70 outline-none"
+          >
+            {profiles.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.name}
+              </option>
+            ))}
+          </select>
+          <button
+            onClick={newProfile}
+            className="rounded-lg border border-white/15 px-3 py-1.5 text-xs text-white/70 transition hover:bg-white/5"
+          >
+            New profile
+          </button>
           <button
             onClick={() => setShowKey(true)}
             className="rounded-lg border border-white/15 px-3 py-1.5 text-xs text-white/70 transition hover:bg-white/5"
@@ -621,8 +698,8 @@ function Library({
           )}
 
           <p className="break-all text-[11px] text-white/25">
-            Phase 7 of 7 — posters on cards. Press Info on a card to fetch and
-            save its metadata.{" "}
+            P1 — profiles. Progress and history are saved for the profile in the
+            top bar.{" "}
             {dbError
               ? `database error: ${dbError}`
               : db
@@ -708,6 +785,7 @@ function Player({
   const lastSave = useRef(0);
   const resumed = useRef(false);
   const endedSaved = useRef(false);
+  const session = useRef<number | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -733,6 +811,11 @@ function Player({
             setStatus(s);
             lastStatus.current = s;
             openRef.current = true;
+            invoke<number | null>("history_start", { path })
+              .then((id) => {
+                if (!cancelled) session.current = id;
+              })
+              .catch(() => {});
           }
         })
         .catch((e) => {
@@ -794,6 +877,12 @@ function Player({
           duration: Math.round(last.duration * 1000),
         }).catch(() => {});
       }
+      if (session.current != null) {
+        invoke("history_end", {
+          sessionId: session.current,
+          position: Math.round(((last?.ended ? last.duration : last?.position) || 0) * 1000),
+        }).catch(() => {});
+      }
       invoke("player_close").catch(() => {});
     };
   }, [path, start]);
@@ -808,6 +897,27 @@ function Player({
     } catch (e) {
       setError(String(e));
     }
+  }
+
+  /// Save progress before leaving, so the library reload sees it.
+  async function closePlayer() {
+    const last = lastStatus.current;
+    if (last && last.duration > 1) {
+      const seconds = last.ended ? last.duration : last.position;
+      await invoke("progress_save", {
+        path,
+        position: Math.round(seconds * 1000),
+        duration: Math.round(last.duration * 1000),
+      }).catch(() => {});
+      if (session.current != null) {
+        await invoke("history_end", {
+          sessionId: session.current,
+          position: Math.round(seconds * 1000),
+        }).catch(() => {});
+        session.current = null;
+      }
+    }
+    onClose();
   }
 
   function commitSeek(value: number) {
@@ -898,7 +1008,7 @@ function Player({
             className="w-24 accent-[#7aa2ff]"
           />
           <button
-            onClick={onClose}
+            onClick={() => void closePlayer()}
             className="rounded-lg border border-white/15 px-3 py-1.5 text-xs text-white/70 transition hover:bg-white/5"
           >
             Close
@@ -910,7 +1020,6 @@ function Player({
 }
 
 export default function App() {
-  const [play, setPlay] = useState<{ path: string; start: number } | null>(null);
   const [db, setDb] = useState<DbStatus | null>(null);
   const [dbError, setDbError] = useState<string | null>(null);
 
@@ -920,17 +1029,5 @@ export default function App() {
       .catch((e) => setDbError(String(e)));
   }, []);
 
-  return play ? (
-    <Player
-      path={play.path}
-      start={play.start}
-      onClose={() => setPlay(null)}
-    />
-  ) : (
-    <Library
-      onPlay={(path, start) => setPlay({ path, start })}
-      db={db}
-      dbError={dbError}
-    />
-  );
+  return <Library db={db} dbError={dbError} />;
 }

@@ -325,13 +325,15 @@ pub(crate) fn overview(conn: &Connection) -> Result<LibraryOverview, String> {
                  JOIN file_identities fi ON fi.media_item_id = mi.id AND fi.missing = 0
                  JOIN library_folders lf ON lf.id = mi.library_folder_id
                  LEFT JOIN shows sh ON sh.id = mi.show_id
-                 LEFT JOIN playback_progress pp ON pp.media_item_id = mi.id
+                 LEFT JOIN playback_progress pp
+                        ON pp.media_item_id = mi.id AND pp.profile_id = ?1
                  ORDER BY mi.parsed_title COLLATE NOCASE, mi.season, mi.episode,
                           fi.relative_path COLLATE NOCASE",
             )
             .map_err(|e| e.to_string())?;
+        let active_profile = crate::profiles::active_id(conn)?;
         let rows = stmt
-            .query_map([], |r| {
+            .query_map(params![active_profile], |r| {
                 Ok(LibEntry {
                     id: r.get(0)?,
                     path: r.get(1)?,
@@ -391,6 +393,7 @@ pub(crate) fn media_item_for_path(conn: &Connection, path: &str) -> Result<Optio
 }
 
 /// Saves the play position for a library file. A file is watched at 95%.
+/// Progress belongs to the active profile.
 /// Returns false when the path is not in the library or the duration is zero.
 pub(crate) fn save_progress(
     conn: &Connection,
@@ -404,22 +407,61 @@ pub(crate) fn save_progress(
     let Some(media_id) = media_item_for_path(conn, path)? else {
         return Ok(false);
     };
+    let profile_id = crate::profiles::active_id(conn)?;
     let position_ms = position_ms.clamp(0, duration_ms);
     let watched = position_ms * 20 >= duration_ms * 19;
     conn.execute(
         "INSERT INTO playback_progress
-            (media_item_id, position_ms, duration_ms, watched, finished_at, updated_at)
-         VALUES(?1, ?2, ?3, ?4, CASE WHEN ?4 = 1 THEN datetime('now') END, datetime('now'))
-         ON CONFLICT(media_item_id) DO UPDATE SET
+            (profile_id, media_item_id, position_ms, duration_ms, watched, finished_at, updated_at)
+         VALUES(?1, ?2, ?3, ?4, ?5, CASE WHEN ?5 = 1 THEN datetime('now') END, datetime('now'))
+         ON CONFLICT(profile_id, media_item_id) DO UPDATE SET
              position_ms = excluded.position_ms,
              duration_ms = excluded.duration_ms,
              watched = excluded.watched,
              finished_at = COALESCE(playback_progress.finished_at, excluded.finished_at),
              updated_at = datetime('now')",
-        params![media_id, position_ms, duration_ms, watched as i64],
+        params![profile_id, media_id, position_ms, duration_ms, watched as i64],
     )
     .map_err(|e| e.to_string())?;
     Ok(true)
+}
+
+/// Opens a watch-history row for the active profile. Returns its id, or None
+/// when the file is not in the library.
+pub(crate) fn start_session(conn: &Connection, path: &str) -> Result<Option<i64>, String> {
+    let Some(media_id) = media_item_for_path(conn, path)? else {
+        return Ok(None);
+    };
+    let profile_id = crate::profiles::active_id(conn)?;
+    let start = progress_for_path(conn, path)?
+        .map(|p| p.position_ms)
+        .unwrap_or(0);
+    conn.execute(
+        "INSERT INTO watch_sessions (profile_id, media_item_id, start_position_ms)
+         VALUES(?1, ?2, ?3)",
+        params![profile_id, media_id, start],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(Some(conn.last_insert_rowid()))
+}
+
+/// Closes a watch-history row and records how far it got.
+pub(crate) fn end_session(
+    conn: &Connection,
+    session_id: i64,
+    end_position_ms: i64,
+) -> Result<bool, String> {
+    let changed = conn
+        .execute(
+            "UPDATE watch_sessions
+             SET ended_at = datetime('now'),
+                 end_position_ms = ?1,
+                 seconds_watched = CAST((julianday('now') - julianday(started_at)) * 86400 AS INTEGER)
+             WHERE id = ?2",
+            params![end_position_ms.max(0), session_id],
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(changed > 0)
 }
 
 /// Metadata fetched for an item, ready to be stored next to it.
@@ -486,10 +528,11 @@ pub(crate) fn progress_for_path(
     let Some(media_id) = media_item_for_path(conn, path)? else {
         return Ok(None);
     };
+    let profile_id = crate::profiles::active_id(conn)?;
     conn.query_row(
         "SELECT position_ms, duration_ms, watched
-         FROM playback_progress WHERE media_item_id = ?1",
-        params![media_id],
+         FROM playback_progress WHERE profile_id = ?1 AND media_item_id = ?2",
+        params![profile_id, media_id],
         |r| {
             Ok(Progress {
                 position_ms: r.get(0)?,
@@ -544,6 +587,31 @@ pub fn progress_get(
         .lock()
         .map_err(|_| "database lock was poisoned".to_string())?;
     progress_for_path(&conn, &path)
+}
+
+#[tauri::command]
+pub fn history_start(
+    state: tauri::State<'_, crate::storage::Database>,
+    path: String,
+) -> Result<Option<i64>, String> {
+    let conn = state
+        .conn
+        .lock()
+        .map_err(|_| "database lock was poisoned".to_string())?;
+    start_session(&conn, &path)
+}
+
+#[tauri::command]
+pub fn history_end(
+    state: tauri::State<'_, crate::storage::Database>,
+    session_id: i64,
+    position: i64,
+) -> Result<bool, String> {
+    let conn = state
+        .conn
+        .lock()
+        .map_err(|_| "database lock was poisoned".to_string())?;
+    end_session(&conn, session_id, position)
 }
 
 #[tauri::command]
