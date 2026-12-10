@@ -44,10 +44,15 @@ pub const MIGRATIONS: &[(u32, &str, &str)] = &[
         "profiles",
         include_str!("../migrations/0002_profiles.sql"),
     ),
+    (
+        3,
+        "my list and ratings",
+        include_str!("../migrations/0003_list_ratings.sql"),
+    ),
 ];
 
 /// The schema version this build ships with.
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 
 /// Opens (creating if needed) the database at `path` and applies the settings we
 /// rely on everywhere: foreign keys enforced, WAL for concurrent reads while the
@@ -135,7 +140,7 @@ mod tests {
     fn migrations_apply_once_and_set_the_version() {
         let mut conn = memory_db();
         let applied = migrate(&mut conn).unwrap();
-        assert_eq!(applied, vec![1, 2]);
+        assert_eq!(applied, vec![1, 2, 3]);
         assert_eq!(schema_version(&conn).unwrap(), SCHEMA_VERSION);
 
         // Running again is a no-op.
@@ -155,9 +160,11 @@ mod tests {
             "library_folders",
             "match_overrides",
             "media_items",
+            "my_list",
             "metadata_cache",
             "playback_progress",
             "profiles",
+            "ratings",
             "settings",
             "shows",
             "volumes",
@@ -202,7 +209,7 @@ mod tests {
         .unwrap();
 
         let applied = migrate(&mut conn).unwrap();
-        assert_eq!(applied, vec![2]);
+        assert_eq!(applied, vec![2, 3]);
         let row: (i64, i64, i64) = conn
             .query_row(
                 "SELECT profile_id, position_ms, duration_ms FROM playback_progress",

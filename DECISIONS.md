@@ -369,3 +369,27 @@ back door.
 - **Not looked at on screen.** The Home layout was checked through the DOM, not
   by eye. The page opens behind the Library route for now, so a screenshot of it
   needs a click.
+
+## D22 — History, My List and ratings (P5)
+
+- **Schema v3.** Two per-profile tables: `my_list` (kind `favorite`, ready for
+  `later`) and `ratings` (1 up, -1 down). Both cascade with the profile and the
+  item.
+- **History groups** come from `days_ago`, computed in SQL as the whole days
+  between `started_at` and now, in UTC. Groups: Today, Yesterday, This week,
+  Earlier. Each row has Resume (start at the saved end position) and Remove;
+  Remove deletes only that session, not the progress.
+- **My List** lists saved items for the active profile with poster, thumbs and
+  Remove. The Info panel on a card gets Add to my list, thumbs up and thumbs
+  down, and shows the saved state from the overview.
+- **Ratings and list state ride on `LibEntry`**, so cards, the Info panel and My
+  List all read one source instead of extra round trips.
+- **Proof.** Schema tests updated (v3, the two new tables, the v1 upgrade path),
+  3 new library tests (list toggle, ratings per profile, history remove): 31 app
+  tests and 217 core tests pass; web and app builds 0. On-screen `p5` test exit
+  0: `Today` group with the Frieren row, Remove left `No watch history`, Add to
+  my list then `In my list`, the server list had `rating: 1`, My List showed the
+  item, a new profile had `Nothing saved yet`, and switching back showed it
+  again.
+- **Not checked:** a session from an older day, so Yesterday/This week/Earlier
+  were not seen on screen. The grouping function is covered by the SQL only.

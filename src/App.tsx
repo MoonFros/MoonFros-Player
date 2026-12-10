@@ -46,6 +46,17 @@ type HistoryEntry = {
   ended_at: string | null;
   seconds: number;
   end_position_ms: number;
+  media_item_id: number;
+  days_ago: number;
+};
+
+type ListEntry = {
+  media_item_id: number;
+  path: string;
+  title: string;
+  kind: string;
+  poster: string | null;
+  rating: number | null;
 };
 
 type LibEntry = {
@@ -71,6 +82,8 @@ type LibEntry = {
   duration_ms: number;
   watched: boolean;
   watched_at: string | null;
+  rating: number | null;
+  in_list: boolean;
 };
 
 type SortKey = "title" | "year" | "added" | "runtime" | "last";
@@ -346,6 +359,27 @@ function Library({
     // openInfo is stable enough for this one-shot request.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [infoPath]);
+
+  async function toggleInfoList() {
+    if (!metaPath) return;
+    try {
+      await invoke("my_list_toggle", { path: metaPath });
+      await reload();
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+
+  async function rateInfo(value: number) {
+    if (!metaPath) return;
+    const current = entries.find((e) => e.path === metaPath)?.rating ?? null;
+    try {
+      await invoke("rating_set", { path: metaPath, value: current === value ? 0 : value });
+      await reload();
+    } catch (e) {
+      setError(String(e));
+    }
+  }
 
   async function openInfo(path: string) {
     setMetaPath(path);
@@ -765,7 +799,7 @@ function Library({
           )}
 
           <p className="break-all text-[11px] text-[var(--mf-text-4)]">
-            P3 — Library: tabs, filters, sort and folder management.{" "}
+            P5 — My List, ratings and grouped watch history.{" "}
             {dbError
               ? `database error: ${dbError}`
               : db
@@ -796,6 +830,38 @@ function Library({
             {metaBusy && (
               <p className="mt-3 text-xs text-[var(--mf-text-3)]">Fetching metadata…</p>
             )}
+            {(() => {
+              const item = entries.find((e) => e.path === metaPath);
+              if (!item) return null;
+              return (
+                <div className="mt-3 flex flex-wrap items-center gap-2">
+                  <button
+                    onClick={() => void toggleInfoList()}
+                    className="rounded-lg border border-[var(--mf-line-2)] px-3 py-1.5 text-xs text-[var(--mf-text-2)] transition hover:bg-[var(--mf-hover)]"
+                  >
+                    {item.in_list ? "In my list ✓" : "Add to my list"}
+                  </button>
+                  <button
+                    onClick={() => void rateInfo(1)}
+                    title="Thumbs up"
+                    className={`rounded-lg border px-3 py-1.5 text-xs ${
+                      item.rating === 1 ? "border-[var(--mf-accent)] text-[var(--mf-accent)]" : "border-[var(--mf-line-2)] text-[var(--mf-text-2)]"
+                    }`}
+                  >
+                    👍
+                  </button>
+                  <button
+                    onClick={() => void rateInfo(-1)}
+                    title="Thumbs down"
+                    className={`rounded-lg border px-3 py-1.5 text-xs ${
+                      item.rating === -1 ? "border-[var(--mf-accent)] text-[var(--mf-accent)]" : "border-[var(--mf-line-2)] text-[var(--mf-text-2)]"
+                    }`}
+                  >
+                    👎
+                  </button>
+                </div>
+              );
+            })()}
             {metaError && (
               <p className="mt-3 text-xs text-red-400">{metaError}</p>
             )}
@@ -1327,49 +1393,185 @@ function HomePage({
   );
 }
 
-function HistoryPage({ profileId }: { profileId: number | null }) {
+const HISTORY_GROUPS = ["Today", "Yesterday", "This week", "Earlier"] as const;
+
+function historyGroup(days: number): (typeof HISTORY_GROUPS)[number] {
+  if (days <= 0) return "Today";
+  if (days === 1) return "Yesterday";
+  if (days <= 7) return "This week";
+  return "Earlier";
+}
+
+function HistoryPage({
+  profileId,
+  onPlay,
+}: {
+  profileId: number | null;
+  onPlay: (path: string, start: number) => void;
+}) {
   const [rows, setRows] = useState<HistoryEntry[]>([]);
+  const load = useCallback(async () => {
+    try {
+      setRows(await invoke<HistoryEntry[]>("history_list"));
+    } catch {
+      setRows([]);
+    }
+  }, []);
   useEffect(() => {
-    invoke<HistoryEntry[]>("history_list")
-      .then(setRows)
-      .catch(() => setRows([]));
-  }, [profileId]);
+    void load();
+  }, [load, profileId]);
+
+  async function remove(id: number) {
+    try {
+      await invoke("history_remove", { sessionId: id });
+      await load();
+    } catch {
+      /* keep the row */
+    }
+  }
+
   return (
     <div className="mx-auto max-w-6xl space-y-4">
       <PageTitle
         title="Recently Watched"
-        note="Watch sessions for the active profile, newest first. Grouping and Remove arrive in P5."
+        note="Watch sessions for the active profile, newest first."
       />
       {rows.length === 0 ? (
         <p className="text-sm text-[var(--mf-text-3)]">No watch history for this profile yet.</p>
       ) : (
-        <ul className="space-y-1">
-          {rows.map((r) => (
-            <li
-              key={r.id}
-              className="flex items-center gap-3 rounded-lg border border-[var(--mf-line)] bg-[var(--mf-panel)] px-3 py-2"
-            >
-              <span className="min-w-0 flex-1 truncate text-xs text-[var(--mf-text-2)]">{r.title}</span>
-              <span className="font-mono text-[11px] text-[var(--mf-text-3)]">
-                {clock(r.end_position_ms / 1000)}
-              </span>
-              <span className="text-[11px] text-[var(--mf-text-4)]">{r.started_at}</span>
-            </li>
-          ))}
-        </ul>
+        HISTORY_GROUPS.map((group) => {
+          const items = rows.filter((r) => historyGroup(r.days_ago) === group);
+          if (items.length === 0) return null;
+          return (
+            <section key={group}>
+              <h3 className="text-sm font-semibold text-[var(--mf-text)]">{group}</h3>
+              <ul className="mt-2 space-y-1">
+                {items.map((r) => (
+                  <li
+                    key={r.id}
+                    className="flex flex-wrap items-center gap-3 rounded-lg border border-[var(--mf-line)] bg-[var(--mf-panel)] px-3 py-2"
+                  >
+                    <span className="min-w-0 flex-1 truncate text-xs text-[var(--mf-text-2)]">{r.title}</span>
+                    <span className="font-mono text-[11px] text-[var(--mf-text-3)]">
+                      {clock(r.end_position_ms / 1000)}
+                    </span>
+                    <span className="text-[11px] text-[var(--mf-text-4)]">{r.started_at}</span>
+                    <button
+                      onClick={() => onPlay(r.path, r.end_position_ms / 1000)}
+                      className="rounded-md border border-[var(--mf-line-2)] px-2 py-1 text-[11px] text-[var(--mf-text-2)] transition hover:bg-[var(--mf-hover)]"
+                    >
+                      {r.end_position_ms > 1000 ? "Resume" : "Play"}
+                    </button>
+                    <button
+                      onClick={() => void remove(r.id)}
+                      className="rounded-md border border-[var(--mf-line-2)] px-2 py-1 text-[11px] text-[var(--mf-text-2)] transition hover:bg-[var(--mf-hover)]"
+                    >
+                      Remove
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          );
+        })
       )}
     </div>
   );
 }
 
-function MyListPage() {
+function MyListPage({
+  profileId,
+  onPlay,
+}: {
+  profileId: number | null;
+  onPlay: (path: string, start: number) => void;
+}) {
+  const [rows, setRows] = useState<ListEntry[]>([]);
+  const load = useCallback(async () => {
+    try {
+      setRows(await invoke<ListEntry[]>("my_list_get"));
+    } catch {
+      setRows([]);
+    }
+  }, []);
+  useEffect(() => {
+    void load();
+  }, [load, profileId]);
+
+  async function toggle(path: string) {
+    try {
+      await invoke("my_list_toggle", { path });
+      await load();
+    } catch {
+      /* keep the row */
+    }
+  }
+
+  async function rate(path: string, value: number, current: number | null) {
+    try {
+      await invoke("rating_set", { path, value: current === value ? 0 : value });
+      await load();
+    } catch {
+      /* keep the row */
+    }
+  }
+
   return (
     <div className="mx-auto max-w-6xl space-y-4">
       <PageTitle
         title="My List"
-        note="Saved titles and Watch Later. Saving arrives in P5, so this list is empty for now."
+        note="Saved titles for the active profile. Press Add to my list on any item's Info panel."
       />
-      <p className="text-sm text-[var(--mf-text-3)]">Nothing saved yet.</p>
+      {rows.length === 0 ? (
+        <p className="text-sm text-[var(--mf-text-3)]">Nothing saved yet.</p>
+      ) : (
+        <ul className="space-y-1">
+          {rows.map((r) => (
+            <li
+              key={r.media_item_id}
+              className="flex flex-wrap items-center gap-3 rounded-lg border border-[var(--mf-line)] bg-[var(--mf-panel)] px-3 py-2"
+            >
+              <div className="h-12 w-20 shrink-0 overflow-hidden rounded bg-gradient-to-br from-[#1b2340] to-[#0a0d17]">
+                {r.poster && (
+                  <img src={r.poster} alt="" className="h-full w-full object-cover" referrerPolicy="no-referrer" />
+                )}
+              </div>
+              <span className="min-w-0 flex-1 truncate text-xs text-[var(--mf-text-2)]">{r.title}</span>
+              <button
+                onClick={() => void rate(r.path, 1, r.rating)}
+                title="Thumbs up"
+                className={`rounded-md border px-2 py-1 text-[11px] ${
+                  r.rating === 1 ? "border-[var(--mf-accent)] text-[var(--mf-accent)]" : "border-[var(--mf-line-2)] text-[var(--mf-text-2)]"
+                }`}
+              >
+                👍
+              </button>
+              <button
+                onClick={() => void rate(r.path, -1, r.rating)}
+                title="Thumbs down"
+                className={`rounded-md border px-2 py-1 text-[11px] ${
+                  r.rating === -1 ? "border-[var(--mf-accent)] text-[var(--mf-accent)]" : "border-[var(--mf-line-2)] text-[var(--mf-text-2)]"
+                }`}
+              >
+                👎
+              </button>
+              <button
+                onClick={() => onPlay(r.path, 0)}
+                className="rounded-md border border-[var(--mf-line-2)] px-2 py-1 text-[11px] text-[var(--mf-text-2)] transition hover:bg-[var(--mf-hover)]"
+              >
+                Play
+              </button>
+              <button
+                onClick={() => void toggle(r.path)}
+                title="Remove from my list"
+                className="rounded-md border border-[var(--mf-line-2)] px-2 py-1 text-[11px] text-[var(--mf-text-2)] transition hover:bg-[var(--mf-hover)]"
+              >
+                Remove
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
     </div>
   );
 }
@@ -1699,8 +1901,12 @@ function Shell() {
               onGo={go}
             />
           )}
-          {page === "history" && <HistoryPage profileId={activeId} />}
-          {page === "list" && <MyListPage />}
+          {page === "history" && (
+            <HistoryPage profileId={activeId} onPlay={openPlayer} />
+          )}
+          {page === "list" && (
+            <MyListPage profileId={activeId} onPlay={openPlayer} />
+          )}
           {page === "recap" && <RecapPage profileId={activeId} />}
           {page === "settings" && (
             <SettingsPage look={look} onLook={saveLook} db={db} dbError={error} />

@@ -56,6 +56,10 @@ fn main() {
             library::history_start,
             library::history_end,
             library::history_list,
+            library::history_remove,
+            library::my_list_get,
+            library::my_list_toggle,
+            library::rating_set,
             library::library_folder_remove,
             library::library_cleanup_missing,
             appearance::appearance_get,
@@ -785,6 +789,111 @@ const UI_SHELL_TEST_SCRIPT: &str = r#"
 })();
 "#;
 
+/// P5 on-screen test: grouped history, My List and per-profile ratings.
+const UI_P5_TEST_SCRIPT: &str = r#"
+(async () => {
+  const inv = window.__TAURI_INTERNALS__.invoke;
+  const log = (m) => inv('ui_test_log', { message: String(m) }).catch(() => {});
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const buttons = () => Array.from(document.querySelectorAll('button'));
+  const click = (text) => {
+    const b = buttons().find((e) => (e.textContent || '').trim() === text);
+    if (!b) return false;
+    b.click();
+    return true;
+  };
+  const nav = (label) => {
+    const b = buttons().find((e) => e.getAttribute('title') === label);
+    if (!b) return false;
+    b.click();
+    return true;
+  };
+  const text = () => (document.body.innerText || '').replace(/\s+/g, ' ');
+  const setInput = (el, value) => {
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+    setter.call(el, String(value));
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+  };
+  const fails = [];
+  try {
+    let ready = false;
+    for (let i = 0; i < 40 && !ready; i++) {
+      await sleep(250);
+      ready = buttons().some((b) => (b.textContent || '').includes('Library'));
+    }
+    if (!nav('Library')) { log('FAIL no Library nav'); return; }
+    await sleep(900);
+    const folder = window.__MF_TEST_FOLDER;
+    const input = document.querySelector('input:not([type]), input[type=text]');
+    if (input && folder) { setInput(input, folder); await sleep(200); }
+    if (!click('Scan folder')) { log('FAIL no Scan folder'); return; }
+    await sleep(2500);
+    const card = Array.from(document.querySelectorAll('.group')).find((c) => (c.textContent || '').includes('Frieren'));
+    if (!card) { log('FAIL no Frieren card'); return; }
+    card.querySelector('button').click();
+    let pos = 0;
+    for (let i = 0; i < 60; i++) {
+      await sleep(300);
+      const s = await inv('player_status').catch(() => null);
+      pos = s && s.position ? s.position : 0;
+      if (pos > 1.8) break;
+    }
+    log('played to ' + pos.toFixed(2));
+    if (!click('Close')) { log('FAIL no player Close'); return; }
+    await sleep(1500);
+    if (!nav('Recently Watched')) { log('FAIL no history nav'); return; }
+    await sleep(1200);
+    log('history text=' + text().slice(-260));
+    if (!text().includes('Today')) fails.push('no Today group');
+    if (!text().includes('Frieren')) fails.push('no history row');
+    if (!click('Remove')) { log('FAIL no history Remove'); return; }
+    await sleep(1200);
+    log('history after remove=' + text().slice(-120));
+    if (!text().includes('No watch history')) fails.push('history row was not removed');
+    if (!nav('Library')) { log('FAIL no Library nav 2'); return; }
+    await sleep(900);
+    const frieren = Array.from(document.querySelectorAll('.group')).find((c) => (c.textContent || '').includes('Frieren'));
+    const info = frieren && Array.from(frieren.querySelectorAll('button')).find((b) => (b.textContent || '').trim() === 'Info');
+    if (!info) { log('FAIL no Info button'); return; }
+    info.click();
+    await sleep(900);
+    if (!click('Add to my list')) fails.push('no Add to my list');
+    await sleep(1200);
+    log('list button now=' + (text().includes('In my list') ? 'In my list' : 'missing'));
+    if (!text().includes('In my list')) fails.push('item was not added to the list');
+    const up = buttons().find((b) => b.getAttribute('title') === 'Thumbs up');
+    if (!up) fails.push('no thumbs up in the info panel');
+    else { up.click(); await sleep(1000); }
+    const list = await inv('my_list_get').catch(() => []);
+    log('server list=' + JSON.stringify(list).slice(0, 200));
+    if (!Array.isArray(list) || list.length !== 1) fails.push('server list is not 1 item');
+    else if (list[0].rating !== 1) fails.push('rating was not saved');
+    if (!click('Close')) fails.push('no Close in the info panel');
+    await sleep(600);
+    if (!nav('My List')) { log('FAIL no My List nav'); return; }
+    await sleep(1200);
+    log('my list text=' + text().slice(-200));
+    if (!text().includes('Frieren')) fails.push('My List does not show the item');
+    if (!click('New profile')) fails.push('no New profile');
+    await sleep(1600);
+    log('my list on new profile=' + text().slice(-100));
+    if (text().includes('Frieren')) fails.push('My List leaked into the new profile');
+    const sel = document.querySelector('select[title="Profile"]');
+    if (sel) {
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, 'value').set;
+      setter.call(sel, sel.options[0].value);
+      sel.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+    await sleep(1500);
+    log('my list back=' + text().slice(-100));
+    if (!text().includes('Frieren')) fails.push('My List missing after switching back');
+    if (fails.length) log('FAIL ' + fails.join(', ')); else log('DONE');
+  } catch (e) {
+    log('ERROR ' + (e && e.message ? e.message : e));
+  }
+})();
+"#;
+
 /// Home page version of the on-screen test: hero slides, rows and the settings key.
 const UI_HOME_TEST_SCRIPT: &str = r#"
 (async () => {
@@ -1067,7 +1176,7 @@ fn run_ui_test_if_requested(app: &tauri::App) {
         return;
     }
     let mode = std::env::var("MOONFROS_UITEST").unwrap_or_default();
-    if mode != "1" && mode != "library" && mode != "meta" && mode != "progress" && mode != "search" && mode != "posters" && mode != "profiles" && mode != "shell" && mode != "p3" && mode != "home" {
+    if mode != "1" && mode != "library" && mode != "meta" && mode != "progress" && mode != "search" && mode != "posters" && mode != "profiles" && mode != "shell" && mode != "p3" && mode != "home" && mode != "p5" {
         return;
     }
     let handle = app.handle().clone();
@@ -1094,6 +1203,7 @@ fn run_ui_test_if_requested(app: &tauri::App) {
             "shell" => UI_SHELL_TEST_SCRIPT,
             "p3" => UI_P3_TEST_SCRIPT,
             "home" => UI_HOME_TEST_SCRIPT,
+            "p5" => UI_P5_TEST_SCRIPT,
             _ => UI_TEST_SCRIPT,
         };
         if let Err(e) = window.eval(script) {
@@ -1103,7 +1213,7 @@ fn run_ui_test_if_requested(app: &tauri::App) {
         }
         let wait = if mode == "meta" {
             90
-        } else if mode == "progress" || mode == "search" || mode == "posters" || mode == "profiles" || mode == "shell" || mode == "p3" || mode == "home" {
+        } else if mode == "progress" || mode == "search" || mode == "posters" || mode == "profiles" || mode == "shell" || mode == "p3" || mode == "home" || mode == "p5" {
             60
         } else {
             30

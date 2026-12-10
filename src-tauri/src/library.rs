@@ -55,6 +55,8 @@ pub struct LibEntry {
     pub duration_ms: i64,
     pub watched: bool,
     pub watched_at: Option<String>,
+    pub rating: Option<i64>,
+    pub in_list: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -328,13 +330,19 @@ pub(crate) fn overview(conn: &Connection) -> Result<LibraryOverview, String> {
                         mi.created_at,
                         sh.title, sh.year, sh.overview, sh.poster_path, sh.provider,
                         COALESCE(pp.position_ms, 0), COALESCE(pp.duration_ms, 0),
-                        COALESCE(pp.watched, 0), pp.updated_at
+                        COALESCE(pp.watched, 0), pp.updated_at,
+                        ra.value, ml.id IS NOT NULL
                  FROM media_items mi
                  JOIN file_identities fi ON fi.media_item_id = mi.id AND fi.missing = 0
                  JOIN library_folders lf ON lf.id = mi.library_folder_id
                  LEFT JOIN shows sh ON sh.id = mi.show_id
                  LEFT JOIN playback_progress pp
                         ON pp.media_item_id = mi.id AND pp.profile_id = ?1
+                 LEFT JOIN ratings ra
+                        ON ra.media_item_id = mi.id AND ra.profile_id = ?1
+                 LEFT JOIN my_list ml
+                        ON ml.media_item_id = mi.id AND ml.profile_id = ?1
+                       AND ml.kind = 'favorite'
                  ORDER BY mi.parsed_title COLLATE NOCASE, mi.season, mi.episode,
                           fi.relative_path COLLATE NOCASE",
             )
@@ -365,6 +373,8 @@ pub(crate) fn overview(conn: &Connection) -> Result<LibraryOverview, String> {
                     duration_ms: r.get(18)?,
                     watched: r.get::<_, i64>(19)? != 0,
                     watched_at: r.get(20)?,
+                    rating: r.get(21)?,
+                    in_list: r.get::<_, i64>(22)? != 0,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -607,6 +617,8 @@ pub struct HistoryEntry {
     pub ended_at: Option<String>,
     pub seconds: i64,
     pub end_position_ms: i64,
+    pub media_item_id: i64,
+    pub days_ago: i64,
 }
 
 /// Watch history for the active profile, newest first.
@@ -617,7 +629,9 @@ pub(crate) fn history(conn: &Connection, limit: i64) -> Result<Vec<HistoryEntry>
             "SELECT ws.id,
                     COALESCE(mi.title, mi.parsed_title, fi.relative_path),
                     fi.absolute_path,
-                    ws.started_at, ws.ended_at, ws.seconds_watched, ws.end_position_ms
+                    ws.started_at, ws.ended_at, ws.seconds_watched, ws.end_position_ms,
+                    ws.media_item_id,
+                    CAST(julianday('now') - julianday(date(ws.started_at)) AS INTEGER)
              FROM watch_sessions ws
              JOIN media_items mi ON mi.id = ws.media_item_id
              JOIN file_identities fi ON fi.media_item_id = mi.id AND fi.missing = 0
@@ -636,6 +650,8 @@ pub(crate) fn history(conn: &Connection, limit: i64) -> Result<Vec<HistoryEntry>
                 ended_at: r.get(4)?,
                 seconds: r.get(5)?,
                 end_position_ms: r.get(6)?,
+                media_item_id: r.get(7)?,
+                days_ago: r.get(8)?,
             })
         })
         .map_err(|e| e.to_string())?;
@@ -676,6 +692,167 @@ pub(crate) fn cleanup_missing(conn: &Connection) -> Result<(i64, i64), String> {
         )
         .map_err(|e| e.to_string())? as i64;
     Ok((files, items))
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ListEntry {
+    pub media_item_id: i64,
+    pub path: String,
+    pub title: String,
+    pub kind: String,
+    pub poster: Option<String>,
+    pub rating: Option<i64>,
+}
+
+/// Everything on the active profile's My List.
+pub(crate) fn my_list(conn: &Connection) -> Result<Vec<ListEntry>, String> {
+    let profile_id = crate::profiles::active_id(conn)?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT mi.id, fi.absolute_path,
+                    COALESCE(sh.title, mi.title, mi.parsed_title, fi.relative_path),
+                    mi.kind, sh.poster_path, ra.value
+             FROM my_list ml
+             JOIN media_items mi ON mi.id = ml.media_item_id
+             JOIN file_identities fi ON fi.media_item_id = mi.id AND fi.missing = 0
+             LEFT JOIN shows sh ON sh.id = mi.show_id
+             LEFT JOIN ratings ra
+                    ON ra.media_item_id = mi.id AND ra.profile_id = ml.profile_id
+             WHERE ml.profile_id = ?1 AND ml.kind = 'favorite'
+             ORDER BY ml.created_at DESC",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![profile_id], |r| {
+            Ok(ListEntry {
+                media_item_id: r.get(0)?,
+                path: r.get(1)?,
+                title: r.get(2)?,
+                kind: r.get(3)?,
+                poster: r.get(4)?,
+                rating: r.get(5)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(|e| e.to_string())?);
+    }
+    Ok(out)
+}
+
+/// Adds the item when it is not on the list, removes it when it is.
+/// Returns true when the item is on the list afterwards.
+pub(crate) fn toggle_list(conn: &Connection, path: &str) -> Result<bool, String> {
+    let Some(media_id) = media_item_for_path(conn, path)? else {
+        return Err("that file is not in the library".to_string());
+    };
+    let profile_id = crate::profiles::active_id(conn)?;
+    let removed = conn
+        .execute(
+            "DELETE FROM my_list
+             WHERE profile_id = ?1 AND media_item_id = ?2 AND kind = 'favorite'",
+            params![profile_id, media_id],
+        )
+        .map_err(|e| e.to_string())?;
+    if removed > 0 {
+        return Ok(false);
+    }
+    conn.execute(
+        "INSERT INTO my_list (profile_id, media_item_id, kind) VALUES(?1, ?2, 'favorite')",
+        params![profile_id, media_id],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+/// Sets a thumb rating. value 1 = up, -1 = down, 0 clears it.
+pub(crate) fn set_rating(
+    conn: &Connection,
+    path: &str,
+    value: i64,
+) -> Result<Option<i64>, String> {
+    let Some(media_id) = media_item_for_path(conn, path)? else {
+        return Err("that file is not in the library".to_string());
+    };
+    let profile_id = crate::profiles::active_id(conn)?;
+    if value == 0 {
+        conn.execute(
+            "DELETE FROM ratings WHERE profile_id = ?1 AND media_item_id = ?2",
+            params![profile_id, media_id],
+        )
+        .map_err(|e| e.to_string())?;
+        return Ok(None);
+    }
+    let value = if value > 0 { 1 } else { -1 };
+    conn.execute(
+        "INSERT INTO ratings (profile_id, media_item_id, value) VALUES(?1, ?2, ?3)
+         ON CONFLICT(profile_id, media_item_id) DO UPDATE SET
+             value = excluded.value, updated_at = datetime('now')",
+        params![profile_id, media_id, value],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(Some(value))
+}
+
+/// Deletes one watch-history row for the active profile.
+pub(crate) fn remove_history(conn: &Connection, session_id: i64) -> Result<bool, String> {
+    let profile_id = crate::profiles::active_id(conn)?;
+    let changed = conn
+        .execute(
+            "DELETE FROM watch_sessions WHERE id = ?1 AND profile_id = ?2",
+            params![session_id, profile_id],
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(changed > 0)
+}
+
+#[tauri::command]
+pub fn history_remove(
+    state: tauri::State<'_, crate::storage::Database>,
+    session_id: i64,
+) -> Result<bool, String> {
+    let conn = state
+        .conn
+        .lock()
+        .map_err(|_| "database lock was poisoned".to_string())?;
+    remove_history(&conn, session_id)
+}
+
+#[tauri::command]
+pub fn my_list_get(
+    state: tauri::State<'_, crate::storage::Database>,
+) -> Result<Vec<ListEntry>, String> {
+    let conn = state
+        .conn
+        .lock()
+        .map_err(|_| "database lock was poisoned".to_string())?;
+    my_list(&conn)
+}
+
+#[tauri::command]
+pub fn my_list_toggle(
+    state: tauri::State<'_, crate::storage::Database>,
+    path: String,
+) -> Result<bool, String> {
+    let conn = state
+        .conn
+        .lock()
+        .map_err(|_| "database lock was poisoned".to_string())?;
+    toggle_list(&conn, &path)
+}
+
+#[tauri::command]
+pub fn rating_set(
+    state: tauri::State<'_, crate::storage::Database>,
+    path: String,
+    value: i64,
+) -> Result<Option<i64>, String> {
+    let conn = state
+        .conn
+        .lock()
+        .map_err(|_| "database lock was poisoned".to_string())?;
+    set_rating(&conn, &path, value)
 }
 
 #[tauri::command]
@@ -1110,6 +1287,62 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM file_identities", [], |r| r.get(0))
             .unwrap();
         assert_eq!(left, 0);
+    }
+
+    #[test]
+    fn my_list_adds_and_removes_one_item() {
+        let dir = TempDir::new("list");
+        touch(dir.path(), "The.Matrix.1999.1080p.BluRay.x264-GROUP.mkv");
+        let mut conn = db();
+        scan(&mut conn, dir.path()).unwrap();
+        let path = overview(&conn).unwrap().entries[0].path.clone();
+
+        assert!(toggle_list(&conn, &path).unwrap());
+        let list = my_list(&conn).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].title, "The Matrix");
+        assert!(overview(&conn).unwrap().entries[0].in_list);
+
+        assert!(!toggle_list(&conn, &path).unwrap());
+        assert!(my_list(&conn).unwrap().is_empty());
+    }
+
+    #[test]
+    fn ratings_belong_to_the_active_profile() {
+        let dir = TempDir::new("rating");
+        touch(dir.path(), "The.Matrix.1999.1080p.BluRay.x264-GROUP.mkv");
+        let mut conn = db();
+        scan(&mut conn, dir.path()).unwrap();
+        let path = overview(&conn).unwrap().entries[0].path.clone();
+
+        assert_eq!(set_rating(&conn, &path, 1).unwrap(), Some(1));
+        assert_eq!(overview(&conn).unwrap().entries[0].rating, Some(1));
+
+        let kid = crate::profiles::create(&conn, "Kid").unwrap();
+        assert_eq!(overview(&conn).unwrap().entries[0].rating, None);
+        assert_eq!(set_rating(&conn, &path, -1).unwrap(), Some(-1));
+
+        crate::profiles::set_active(&conn, 1).unwrap();
+        assert_eq!(overview(&conn).unwrap().entries[0].rating, Some(1));
+        crate::profiles::set_active(&conn, kid.id).unwrap();
+        assert_eq!(overview(&conn).unwrap().entries[0].rating, Some(-1));
+
+        assert_eq!(set_rating(&conn, &path, 0).unwrap(), None);
+    }
+
+    #[test]
+    fn history_rows_can_be_removed() {
+        let dir = TempDir::new("history_remove");
+        touch(dir.path(), "The.Matrix.1999.1080p.BluRay.x264-GROUP.mkv");
+        let mut conn = db();
+        scan(&mut conn, dir.path()).unwrap();
+        let path = overview(&conn).unwrap().entries[0].path.clone();
+
+        let id = start_session(&conn, &path).unwrap().unwrap();
+        assert_eq!(history(&conn, 10).unwrap().len(), 1);
+        assert!(remove_history(&conn, id).unwrap());
+        assert!(history(&conn, 10).unwrap().is_empty());
+        assert!(!remove_history(&conn, id).unwrap());
     }
 
     #[test]
