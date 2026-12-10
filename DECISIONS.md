@@ -298,3 +298,24 @@ back door.
   217 core tests pass. On-screen `profiles` test: played to 1.93 s, card showed
   Resume, new profile showed no Resume, switching back showed Resume again,
   exit 0.
+
+## D19 — Shell, routes and theme (P2)
+
+- **No router library.** Routes are the URL hash (`#/home`, `#/library`,
+  `#/history`, `#/list`, `#/recap`, `#/settings`). A `hashchange` listener keeps
+  the page in sync, so back and forward work and there is no new dependency.
+- **Pages:** Home (counts and Continue watching), Library (the old screen),
+  Recently Watched and Recap (both from `watch_sessions`), My List (empty until
+  P5), Settings. No page has a button that does nothing.
+- **Theme is data.** `appearance_theme` (`dark`, `light`, `system`) and
+  `appearance_accent` (`#rrggbb`) live in `settings`. The document gets
+  `data-theme` and two CSS variables; every surface uses the tokens in
+  `styles.css`. Five accent presets.
+- **System theme** follows `prefers-color-scheme` and listens for changes.
+- **Sidebar** collapses to icons; the profile select and New profile button
+  moved from the library header to the top bar.
+- **Proof.** 3 `appearance.rs` tests (defaults, round trip, bad values), 25 app
+  tests and 217 core tests pass, web build 0. On-screen `shell` test: all six
+  routes opened with titles, theme flipped from `rgb(7, 8, 15)` to
+  `rgb(242, 245, 250)` with `data-theme=light`, accent became `#a78bfa` and was
+  stored. Screenshots in both light and dark looked right.

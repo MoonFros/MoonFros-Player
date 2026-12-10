@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app_paths;
+mod appearance;
 mod logging;
 mod library;
 mod mpv;
@@ -54,6 +55,9 @@ fn main() {
             library::progress_get,
             library::history_start,
             library::history_end,
+            library::history_list,
+            appearance::appearance_get,
+            appearance::appearance_set,
             profiles::profiles_list,
             profiles::profile_create,
             profiles::profile_set_active,
@@ -705,6 +709,80 @@ const UI_POSTERS_TEST_SCRIPT: &str = r#"
 })();
 "#;
 
+/// Shell version of the on-screen test: every route opens, and the theme and
+/// accent change the painted colors and persist.
+const UI_SHELL_TEST_SCRIPT: &str = r#"
+(async () => {
+  const inv = window.__TAURI_INTERNALS__.invoke;
+  const log = (m) => inv('ui_test_log', { message: String(m) }).catch(() => {});
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const buttons = () => Array.from(document.querySelectorAll('button'));
+  const click = (text) => {
+    const b = buttons().find((e) => (e.textContent || '').trim() === text);
+    if (!b) return false;
+    b.click();
+    return true;
+  };
+  const nav = (label) => {
+    const b = buttons().find((e) => e.getAttribute('title') === label) ||
+      buttons().find((e) => (e.textContent || '').includes(label));
+    if (!b) return false;
+    b.click();
+    return true;
+  };
+  const fails = [];
+  try {
+    let ready = false;
+    for (let i = 0; i < 40 && !ready; i++) {
+      await sleep(250);
+      ready = buttons().some((b) => (b.textContent || '').includes('Library'));
+    }
+    const labels = ['Home', 'Library', 'Recently Watched', 'My List', 'Recap', 'Settings'];
+    const missing = labels.filter((l) => !buttons().some((b) => b.getAttribute('title') === l));
+    log('sidebar=' + labels.join('|'));
+    log('hash first=' + window.location.hash);
+    if (missing.length) fails.push('missing nav: ' + missing.join(','));
+    for (const label of labels) {
+      if (!nav(label)) { fails.push('no nav ' + label); continue; }
+      await sleep(500);
+      log(label + ' hash=' + window.location.hash + ' title=' + (document.querySelector('h1')?.textContent || ''));
+      if (!window.location.hash.includes(label.toLowerCase().split(' ')[0])) {
+        log('note: hash for ' + label + ' is ' + window.location.hash);
+      }
+    }
+    if (!nav('Settings')) { log('FAIL no Settings'); return; }
+    await sleep(600);
+    const before = getComputedStyle(document.body).backgroundColor;
+    const themeSelect = document.querySelector('select[title="Theme"]');
+    if (!themeSelect) { log('FAIL no theme select'); return; }
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, 'value').set;
+    setter.call(themeSelect, 'light');
+    themeSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    await sleep(900);
+    const after = getComputedStyle(document.body).backgroundColor;
+    const attr = document.documentElement.dataset.theme;
+    log('theme before=' + before + ' after=' + after + ' attr=' + attr);
+    if (attr !== 'light') fails.push('theme attr not light');
+    if (before === after) fails.push('background did not change');
+    const accentBtns = buttons().filter((b) => (b.getAttribute('title') || '').startsWith('Accent'));
+    const accentBtn = accentBtns[1] || accentBtns[0];
+    if (accentBtn) {
+      accentBtn.click();
+      await sleep(700);
+    } else {
+      fails.push('no accent button');
+    }
+    const accent = getComputedStyle(document.documentElement).getPropertyValue('--mf-accent').trim();
+    const stored = await inv('appearance_get').catch((e) => 'ERR');
+    log('accent=' + accent + ' stored=' + JSON.stringify(stored));
+    if (!accent || accent !== '#a78bfa') fails.push('accent did not change');
+    if (fails.length) log('FAIL ' + fails.join(', ')); else log('DONE');
+  } catch (e) {
+    log('ERROR ' + (e && e.message ? e.message : e));
+  }
+})();
+"#;
+
 /// Profiles version of the on-screen test: play as one profile, add a second
 /// profile and check that its progress is separate.
 const UI_PROFILES_TEST_SCRIPT: &str = r#"
@@ -797,7 +875,7 @@ fn run_ui_test_if_requested(app: &tauri::App) {
         return;
     }
     let mode = std::env::var("MOONFROS_UITEST").unwrap_or_default();
-    if mode != "1" && mode != "library" && mode != "meta" && mode != "progress" && mode != "search" && mode != "posters" && mode != "profiles" {
+    if mode != "1" && mode != "library" && mode != "meta" && mode != "progress" && mode != "search" && mode != "posters" && mode != "profiles" && mode != "shell" {
         return;
     }
     let handle = app.handle().clone();
@@ -821,6 +899,7 @@ fn run_ui_test_if_requested(app: &tauri::App) {
             "search" => UI_SEARCH_TEST_SCRIPT,
             "posters" => UI_POSTERS_TEST_SCRIPT,
             "profiles" => UI_PROFILES_TEST_SCRIPT,
+            "shell" => UI_SHELL_TEST_SCRIPT,
             _ => UI_TEST_SCRIPT,
         };
         if let Err(e) = window.eval(script) {
@@ -830,7 +909,7 @@ fn run_ui_test_if_requested(app: &tauri::App) {
         }
         let wait = if mode == "meta" {
             90
-        } else if mode == "progress" || mode == "search" || mode == "posters" || mode == "profiles" {
+        } else if mode == "progress" || mode == "search" || mode == "posters" || mode == "profiles" || mode == "shell" {
             60
         } else {
             30

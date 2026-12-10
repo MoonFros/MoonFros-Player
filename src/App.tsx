@@ -26,6 +26,22 @@ type Profile = {
   active: boolean;
 };
 
+type Page = "home" | "library" | "history" | "list" | "recap" | "settings";
+
+type Theme = "dark" | "light" | "system";
+
+type Appearance = { theme: Theme; accent: string };
+
+type HistoryEntry = {
+  id: number;
+  title: string;
+  path: string;
+  started_at: string;
+  ended_at: string | null;
+  seconds: number;
+  end_position_ms: number;
+};
+
 type LibEntry = {
   id: number;
   path: string;
@@ -127,7 +143,7 @@ function clock(sec: number): string {
 
 function Badge({ children }: { children: string }) {
   return (
-    <span className="rounded-md border border-white/10 bg-white/5 px-2 py-0.5 text-[10px] uppercase tracking-wide text-white/55">
+    <span className="rounded-md border border-[var(--mf-line)] bg-[var(--mf-hover)] px-2 py-0.5 text-[10px] uppercase tracking-wide text-[var(--mf-text-3)]">
       {children}
     </span>
   );
@@ -135,8 +151,8 @@ function Badge({ children }: { children: string }) {
 
 function Stat({ label, value }: { label: string; value: number }) {
   return (
-    <span className="rounded-lg border border-white/10 bg-[#0e1120] px-3 py-1.5 text-[11px] text-white/45">
-      <span className="text-white/80">{value}</span> {label}
+    <span className="rounded-lg border border-[var(--mf-line)] bg-[var(--mf-panel)] px-3 py-1.5 text-[11px] text-[var(--mf-text-3)]">
+      <span className="text-[var(--mf-text)]">{value}</span> {label}
     </span>
   );
 }
@@ -174,7 +190,7 @@ function EntryCard({
     : 0;
   return (
     <div
-      className="group overflow-hidden rounded-xl border border-white/10 bg-[#0e1120] transition hover:border-[#7aa2ff]/60"
+      className="group overflow-hidden rounded-xl border border-[var(--mf-line)] bg-[var(--mf-panel)] transition hover:border-[var(--mf-accent)]/60"
       title={entry.path}
     >
       <button
@@ -190,7 +206,7 @@ function EntryCard({
               referrerPolicy="no-referrer"
             />
           )}
-          <span className="relative text-[10px] uppercase tracking-widest text-white/80 drop-shadow transition group-hover:text-white">
+          <span className="relative text-[10px] uppercase tracking-widest text-[var(--mf-text)] drop-shadow transition group-hover:text-white">
             {resume > 0
               ? `▶ Resume ${clock(resume)}`
               : entry.watched
@@ -199,16 +215,16 @@ function EntryCard({
           </span>
           {percent > 0 && !entry.watched && (
             <div
-              className="absolute bottom-0 left-0 h-1 bg-[#7aa2ff]"
+              className="absolute bottom-0 left-0 h-1 bg-[var(--mf-accent)]"
               style={{ width: `${percent}%` }}
             />
           )}
         </div>
         <div className="px-3 pt-3">
-          <div className="truncate text-sm text-white/85">
+          <div className="truncate text-sm text-[var(--mf-text)]">
             {entry.meta_title ?? entry.title ?? entry.relative_path}
           </div>
-          <div className="mt-0.5 flex items-center gap-2 font-mono text-[10px] text-white/40">
+          <div className="mt-0.5 flex items-center gap-2 font-mono text-[10px] text-[var(--mf-text-3)]">
             <span>{entry.meta_year ?? meta(entry)}</span>
             <span>{bytes(entry.size_bytes)}</span>
             {entry.meta_provider && <span>· {entry.meta_provider}</span>}
@@ -225,7 +241,7 @@ function EntryCard({
       <div className="flex justify-end px-3 pb-2 pt-1">
         <button
           onClick={() => onInfo(entry.path)}
-          className="rounded-md border border-white/15 px-2 py-1 text-[10px] text-white/55 transition hover:bg-white/5"
+          className="rounded-md border border-[var(--mf-line-2)] px-2 py-1 text-[10px] text-[var(--mf-text-3)] transition hover:bg-[var(--mf-hover)]"
         >
           Info
         </button>
@@ -248,8 +264,8 @@ function EntrySection({
   if (entries.length === 0) return null;
   return (
     <section>
-      <h2 className="text-sm font-semibold text-white/80">
-        {title} <span className="ml-1 text-white/30">{entries.length}</span>
+      <h2 className="text-sm font-semibold text-[var(--mf-text)]">
+        {title} <span className="ml-1 text-[var(--mf-text-4)]">{entries.length}</span>
       </h2>
       <div className="mt-2 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4">
         {entries.map((entry) => (
@@ -268,13 +284,13 @@ function EntrySection({
 function Library({
   db,
   dbError,
+  profileId,
 }: {
   db: DbStatus | null;
   dbError: string | null;
+  profileId: number | null;
 }) {
   const [play, setPlay] = useState<{ path: string; start: number } | null>(null);
-  const [profiles, setProfiles] = useState<Profile[]>([]);
-  const [activeProfileId, setActiveProfileId] = useState<number | null>(null);
   const [view, setView] = useState<LibraryOverview | null>(null);
   const [busy, setBusy] = useState(false);
   const [report, setReport] = useState<ScanReport | null>(null);
@@ -304,42 +320,8 @@ function Library({
     setPlay({ path, start });
   }, []);
 
-  const loadProfiles = useCallback(async () => {
-    try {
-      const list = await invoke<Profile[]>("profiles_list");
-      setProfiles(list);
-      const active = list.find((p) => p.active);
-      if (active) setActiveProfileId(active.id);
-    } catch (e) {
-      setError(String(e));
-    }
-  }, []);
-
-  async function switchProfile(id: number) {
-    try {
-      await invoke("profile_set_active", { id });
-      setActiveProfileId(id);
-      await loadProfiles();
-      await reload();
-    } catch (e) {
-      setError(String(e));
-    }
-  }
-
-  async function newProfile() {
-    const name = `Profile ${profiles.length + 1}`;
-    try {
-      await invoke<Profile>("profile_create", { name });
-      await loadProfiles();
-      await reload();
-    } catch (e) {
-      setError(String(e));
-    }
-  }
-
   useEffect(() => {
     void reload();
-    void loadProfiles();
     invoke<string | null>("demo_media_path")
       .then(setSample)
       .catch(() => setSample(null));
@@ -349,7 +331,7 @@ function Library({
         setShowKey(!s.tmdb_key_set);
       })
       .catch(() => {});
-  }, [reload]);
+  }, [reload, profileId]);
 
   async function saveKey() {
     setKeyBusy(true);
@@ -468,69 +450,43 @@ function Library({
   }
 
   return (
-    <div className="flex h-full flex-col bg-[#07080f]">
-      <header className="flex items-center gap-3 border-b border-white/10 px-6 py-4">
-        <h1 className="text-lg font-semibold tracking-tight text-[#dfeaff]">
-          {brand.name}
-        </h1>
-        <span className="text-xs text-white/40">{brand.maker}</span>
-        <div className="ml-auto flex items-center gap-2">
-          <select
-            value={activeProfileId ?? ""}
-            onChange={(e) => void switchProfile(Number(e.target.value))}
-            title="Profile"
-            className="rounded-lg border border-white/15 bg-[#0e1120] px-2 py-1.5 text-xs text-white/70 outline-none"
-          >
-            {profiles.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.name}
-              </option>
-            ))}
-          </select>
-          <button
-            onClick={newProfile}
-            className="rounded-lg border border-white/15 px-3 py-1.5 text-xs text-white/70 transition hover:bg-white/5"
-          >
-            New profile
-          </button>
+    <div className="mx-auto max-w-6xl space-y-5">
+          <div className="flex flex-wrap items-center gap-2">
           <button
             onClick={() => setShowKey(true)}
-            className="rounded-lg border border-white/15 px-3 py-1.5 text-xs text-white/70 transition hover:bg-white/5"
+            className="rounded-lg border border-[var(--mf-line-2)] px-3 py-1.5 text-xs text-[var(--mf-text-2)] transition hover:bg-[var(--mf-hover)]"
           >
             TMDB key{tmdbSet ? " ✓" : ""}
           </button>
           <button
             onClick={addFolder}
-            className="rounded-lg bg-[#7aa2ff] px-3 py-1.5 text-xs font-medium text-[#07080f] transition hover:bg-[#a9c4ff]"
+            className="rounded-lg bg-[var(--mf-accent)] px-3 py-1.5 text-xs font-medium text-[var(--mf-accent-ink)] transition hover:bg-[var(--mf-accent-2)]"
           >
             Add folder…
           </button>
           <button
             onClick={rescanAll}
             disabled={busy || !view || view.folders.length === 0}
-            className="rounded-lg border border-white/15 px-3 py-1.5 text-xs text-white/70 transition hover:bg-white/5 disabled:cursor-not-allowed disabled:opacity-40"
+            className="rounded-lg border border-[var(--mf-line-2)] px-3 py-1.5 text-xs text-[var(--mf-text-2)] transition hover:bg-[var(--mf-hover)] disabled:cursor-not-allowed disabled:opacity-40"
           >
             Rescan all
           </button>
           {sample && (
             <button
               onClick={() => onPlay(sample, 0)}
-              className="rounded-lg border border-white/15 px-3 py-1.5 text-xs text-white/70 transition hover:bg-white/5"
+              className="rounded-lg border border-[var(--mf-line-2)] px-3 py-1.5 text-xs text-[var(--mf-text-2)] transition hover:bg-[var(--mf-hover)]"
             >
               Play sample clip
             </button>
           )}
         </div>
-      </header>
 
-      <main className="flex-1 overflow-auto px-6 py-5">
-        <div className="mx-auto max-w-6xl space-y-5">
           {showKey && (
-            <section className="rounded-xl border border-[#7aa2ff]/30 bg-[#101833] p-4">
-              <h2 className="text-sm font-semibold text-white/80">
+            <section className="rounded-xl border border-[var(--mf-line-2)] bg-[var(--mf-panel-2)] p-4">
+              <h2 className="text-sm font-semibold text-[var(--mf-text)]">
                 TMDB API key (optional)
               </h2>
-              <p className="mt-1 text-xs leading-relaxed text-white/45">
+              <p className="mt-1 text-xs leading-relaxed text-[var(--mf-text-3)]">
                 Anime uses AniList and needs no key. Movies use TMDB. The key is
                 saved in your local database, never in the project files.
               </p>
@@ -540,18 +496,18 @@ function Library({
                   value={keyInput}
                   onChange={(e) => setKeyInput(e.target.value)}
                   placeholder="Paste your TMDB v3 API key"
-                  className="min-w-0 flex-1 rounded-lg border border-white/10 bg-black/30 px-3 py-2 font-mono text-xs text-white/70 outline-none focus:border-[#7aa2ff]"
+                  className="min-w-0 flex-1 rounded-lg border border-[var(--mf-line)] bg-[var(--mf-input)] px-3 py-2 font-mono text-xs text-[var(--mf-text-2)] outline-none focus:border-[var(--mf-accent)]"
                 />
                 <button
                   onClick={saveKey}
                   disabled={keyBusy || !keyInput.trim()}
-                  className="rounded-lg bg-[#7aa2ff] px-3 py-2 text-xs font-medium text-[#07080f] transition hover:bg-[#a9c4ff] disabled:cursor-not-allowed disabled:opacity-40"
+                  className="rounded-lg bg-[var(--mf-accent)] px-3 py-2 text-xs font-medium text-[var(--mf-accent-ink)] transition hover:bg-[var(--mf-accent-2)] disabled:cursor-not-allowed disabled:opacity-40"
                 >
                   {keyBusy ? "Saving…" : "Save key"}
                 </button>
                 <button
                   onClick={() => setShowKey(false)}
-                  className="rounded-lg border border-white/15 px-3 py-2 text-xs text-white/70 transition hover:bg-white/5"
+                  className="rounded-lg border border-[var(--mf-line-2)] px-3 py-2 text-xs text-[var(--mf-text-2)] transition hover:bg-[var(--mf-hover)]"
                 >
                   Skip
                 </button>
@@ -559,32 +515,32 @@ function Library({
             </section>
           )}
 
-          <section className="rounded-xl border border-white/10 bg-[#0e1120] p-4">
+          <section className="rounded-xl border border-[var(--mf-line)] bg-[var(--mf-panel)] p-4">
             <div className="flex flex-wrap gap-2">
               <input
                 value={pathInput}
                 onChange={(e) => setPathInput(e.target.value)}
                 placeholder="Folder path (or a single video file path)"
-                className="min-w-0 flex-1 rounded-lg border border-white/10 bg-black/30 px-3 py-2 font-mono text-xs text-white/70 outline-none focus:border-[#7aa2ff]"
+                className="min-w-0 flex-1 rounded-lg border border-[var(--mf-line)] bg-[var(--mf-input)] px-3 py-2 font-mono text-xs text-[var(--mf-text-2)] outline-none focus:border-[var(--mf-accent)]"
               />
               <button
                 onClick={() => scan(pathInput)}
                 disabled={busy}
-                className="rounded-lg border border-white/15 px-3 py-2 text-xs text-white/70 transition hover:bg-white/5 disabled:cursor-not-allowed disabled:opacity-40"
+                className="rounded-lg border border-[var(--mf-line-2)] px-3 py-2 text-xs text-[var(--mf-text-2)] transition hover:bg-[var(--mf-hover)] disabled:cursor-not-allowed disabled:opacity-40"
               >
                 {busy ? "Scanning…" : "Scan folder"}
               </button>
               <button
                 onClick={() => pathInput.trim() && onPlay(pathInput.trim(), 0)}
                 disabled={!pathInput.trim()}
-                className="rounded-lg border border-white/15 px-3 py-2 text-xs text-white/70 transition hover:bg-white/5 disabled:cursor-not-allowed disabled:opacity-40"
+                className="rounded-lg border border-[var(--mf-line-2)] px-3 py-2 text-xs text-[var(--mf-text-2)] transition hover:bg-[var(--mf-hover)] disabled:cursor-not-allowed disabled:opacity-40"
               >
                 Play file
               </button>
             </div>
             {error && <p className="mt-2 text-xs text-red-400">{error}</p>}
             {report && (
-              <p className="mt-2 break-all font-mono text-[11px] text-white/45">
+              <p className="mt-2 break-all font-mono text-[11px] text-[var(--mf-text-3)]">
                 scanned {report.folder}: {report.files_seen} files ·{" "}
                 {report.added} added · {report.updated} updated ·{" "}
                 {report.missing} missing · {report.errors.length} errors ·{" "}
@@ -607,22 +563,22 @@ function Library({
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
                 placeholder="Search title, path or tag"
-                className="min-w-0 flex-1 rounded-lg border border-white/10 bg-black/30 px-3 py-2 text-xs text-white/70 outline-none focus:border-[#7aa2ff]"
+                className="min-w-0 flex-1 rounded-lg border border-[var(--mf-line)] bg-[var(--mf-input)] px-3 py-2 text-xs text-[var(--mf-text-2)] outline-none focus:border-[var(--mf-accent)]"
               />
-              <label className="text-[11px] text-white/40" htmlFor="sort">
+              <label className="text-[11px] text-[var(--mf-text-3)]" htmlFor="sort">
                 Sort
               </label>
               <select
                 id="sort"
                 value={sort}
                 onChange={(e) => setSort(e.target.value as SortKey)}
-                className="rounded-lg border border-white/10 bg-[#0e1120] px-2 py-2 text-xs text-white/70 outline-none focus:border-[#7aa2ff]"
+                className="rounded-lg border border-[var(--mf-line)] bg-[var(--mf-panel)] px-2 py-2 text-xs text-[var(--mf-text-2)] outline-none focus:border-[var(--mf-accent)]"
               >
                 <option value="title">Title</option>
                 <option value="year">Year (newest)</option>
                 <option value="added">Recently added</option>
               </select>
-              <span className="text-[11px] text-white/35">
+              <span className="text-[11px] text-[var(--mf-text-4)]">
                 {sorted.length} shown
               </span>
             </div>
@@ -630,23 +586,23 @@ function Library({
 
           {view && view.folders.length > 0 && (
             <section>
-              <h2 className="text-sm font-semibold text-white/80">Folders</h2>
+              <h2 className="text-sm font-semibold text-[var(--mf-text)]">Folders</h2>
               <ul className="mt-2 space-y-1">
                 {view.folders.map((folder) => (
                   <li
                     key={folder.id}
-                    className="flex items-center gap-3 rounded-lg border border-white/10 bg-[#0e1120] px-3 py-2"
+                    className="flex items-center gap-3 rounded-lg border border-[var(--mf-line)] bg-[var(--mf-panel)] px-3 py-2"
                   >
-                    <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-white/55">
+                    <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-[var(--mf-text-3)]">
                       {folder.path}
                     </span>
-                    <span className="text-[11px] text-white/35">
+                    <span className="text-[11px] text-[var(--mf-text-4)]">
                       {folder.files} files
                     </span>
                     <button
                       onClick={() => scan(folder.path)}
                       disabled={busy}
-                      className="rounded-md border border-white/15 px-2 py-1 text-[11px] text-white/60 transition hover:bg-white/5 disabled:opacity-40"
+                      className="rounded-md border border-[var(--mf-line-2)] px-2 py-1 text-[11px] text-[var(--mf-text-2)] transition hover:bg-[var(--mf-hover)] disabled:opacity-40"
                     >
                       Rescan
                     </button>
@@ -657,16 +613,16 @@ function Library({
           )}
 
           {entries.length === 0 ? (
-            <section className="rounded-xl border border-dashed border-white/15 bg-[#0b0e18] p-8 text-center">
-              <p className="text-sm text-white/60">No files in the library yet.</p>
-              <p className="mt-1 text-xs text-white/35">
+            <section className="rounded-xl border border-dashed border-[var(--mf-line-2)] bg-[var(--mf-panel-2)] p-8 text-center">
+              <p className="text-sm text-[var(--mf-text-2)]">No files in the library yet.</p>
+              <p className="mt-1 text-xs text-[var(--mf-text-4)]">
                 Press “Add folder…” and pick a folder of video files.
               </p>
             </section>
           ) : (
             <>
               {sorted.length === 0 && (
-                <p className="text-sm text-white/50">
+                <p className="text-sm text-[var(--mf-text-3)]">
                   No matches for “{query}”.
                 </p>
               )}
@@ -697,7 +653,7 @@ function Library({
             </>
           )}
 
-          <p className="break-all text-[11px] text-white/25">
+          <p className="break-all text-[11px] text-[var(--mf-text-4)]">
             P1 — profiles. Progress and history are saved for the profile in the
             top bar.{" "}
             {dbError
@@ -706,8 +662,6 @@ function Library({
                 ? `db: ${db.path} · schema v${db.schema_version}`
                 : ""}
           </p>
-        </div>
-      </main>
 
       {metaPath && (
         <div
@@ -715,22 +669,22 @@ function Library({
           onClick={() => setMetaPath(null)}
         >
           <div
-            className="max-h-full w-full max-w-2xl overflow-auto rounded-xl border border-white/15 bg-[#0e1120] p-5"
+            className="max-h-full w-full max-w-2xl overflow-auto rounded-xl border border-[var(--mf-line-2)] bg-[var(--mf-panel)] p-5"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-start gap-2">
-              <h2 className="text-base font-semibold text-white/85">
+              <h2 className="text-base font-semibold text-[var(--mf-text)]">
                 {meta?.title ?? "Metadata"}
               </h2>
               <button
                 onClick={() => setMetaPath(null)}
-                className="ml-auto rounded-lg border border-white/15 px-3 py-1.5 text-xs text-white/70 transition hover:bg-white/5"
+                className="ml-auto rounded-lg border border-[var(--mf-line-2)] px-3 py-1.5 text-xs text-[var(--mf-text-2)] transition hover:bg-[var(--mf-hover)]"
               >
                 Close
               </button>
             </div>
             {metaBusy && (
-              <p className="mt-3 text-xs text-white/40">Fetching metadata…</p>
+              <p className="mt-3 text-xs text-[var(--mf-text-3)]">Fetching metadata…</p>
             )}
             {metaError && (
               <p className="mt-3 text-xs text-red-400">{metaError}</p>
@@ -746,14 +700,14 @@ function Library({
                   />
                 )}
                 <div className="min-w-0 flex-1">
-                  <div className="font-mono text-[11px] text-white/40">
+                  <div className="font-mono text-[11px] text-[var(--mf-text-3)]">
                     {meta.provider} · {meta.year ?? "?"} · score{" "}
                     {(meta.score * 100).toFixed(0)}%
                   </div>
-                  <p className="mt-2 whitespace-pre-line text-xs leading-relaxed text-white/55">
+                  <p className="mt-2 whitespace-pre-line text-xs leading-relaxed text-[var(--mf-text-3)]">
                     {meta.overview || "No overview."}
                   </p>
-                  <p className="mt-3 truncate font-mono text-[10px] text-white/25">
+                  <p className="mt-3 truncate font-mono text-[10px] text-[var(--mf-text-4)]">
                     {metaPath}
                   </p>
                 </div>
@@ -939,9 +893,9 @@ function Player({
       {/* libmpv paints into a native child window placed over this rectangle. */}
       <div ref={surfaceRef} className="relative min-h-0 flex-1 bg-black" />
 
-      <div className="border-t border-white/10 bg-[#0b0e18] px-4 py-3">
+      <div className="border-t border-[var(--mf-line)] bg-[var(--mf-panel-2)] px-4 py-3">
         <div className="flex items-center gap-2">
-          <div className="truncate text-sm font-medium text-white/85">
+          <div className="truncate text-sm font-medium text-[var(--mf-text)]">
             {status?.title || "Loading…"}
           </div>
           <div className="ml-2 flex flex-wrap gap-1">
@@ -949,7 +903,7 @@ function Player({
               <Badge key={t}>{t}</Badge>
             ))}
           </div>
-          <div className="ml-auto flex items-center gap-3 font-mono text-[11px] text-white/40">
+          <div className="ml-auto flex items-center gap-3 font-mono text-[11px] text-[var(--mf-text-3)]">
             {status && status.width > 0 && (
               <span>
                 {status.width}×{status.height}
@@ -971,11 +925,11 @@ function Player({
         <div className="mt-2 flex items-center gap-3">
           <button
             onClick={togglePause}
-            className="w-16 rounded-lg bg-[#7aa2ff] px-3 py-1.5 text-xs font-medium text-[#07080f] transition hover:bg-[#a9c4ff]"
+            className="w-16 rounded-lg bg-[var(--mf-accent)] px-3 py-1.5 text-xs font-medium text-[var(--mf-accent-ink)] transition hover:bg-[var(--mf-accent-2)]"
           >
             {status?.paused ? "Play" : "Pause"}
           </button>
-          <span className="w-14 text-right font-mono text-[11px] text-white/50">
+          <span className="w-14 text-right font-mono text-[11px] text-[var(--mf-text-3)]">
             {clock(position)}
           </span>
           <input
@@ -992,12 +946,12 @@ function Player({
             onPointerUp={(e) =>
               commitSeek(Number((e.target as HTMLInputElement).value))
             }
-            className="h-1 flex-1 cursor-pointer appearance-none rounded bg-white/15 accent-[#7aa2ff]"
+            className="h-1 flex-1 cursor-pointer appearance-none rounded bg-white/15 accent-[var(--mf-accent)]"
           />
-          <span className="w-14 font-mono text-[11px] text-white/50">
+          <span className="w-14 font-mono text-[11px] text-[var(--mf-text-3)]">
             {clock(duration)}
           </span>
-          <span className="text-[11px] text-white/40">vol</span>
+          <span className="text-[11px] text-[var(--mf-text-3)]">vol</span>
           <input
             type="range"
             min={0}
@@ -1005,11 +959,11 @@ function Player({
             step={1}
             value={Math.round(status?.volume ?? 0)}
             onChange={(e) => changeVolume(Number(e.target.value))}
-            className="w-24 accent-[#7aa2ff]"
+            className="w-24 accent-[var(--mf-accent)]"
           />
           <button
             onClick={() => void closePlayer()}
-            className="rounded-lg border border-white/15 px-3 py-1.5 text-xs text-white/70 transition hover:bg-white/5"
+            className="rounded-lg border border-[var(--mf-line-2)] px-3 py-1.5 text-xs text-[var(--mf-text-2)] transition hover:bg-[var(--mf-hover)]"
           >
             Close
           </button>
@@ -1019,15 +973,398 @@ function Player({
   );
 }
 
-export default function App() {
-  const [db, setDb] = useState<DbStatus | null>(null);
-  const [dbError, setDbError] = useState<string | null>(null);
+const PAGES: { id: Page; label: string; glyph: string }[] = [
+  { id: "home", label: "Home", glyph: "⌂" },
+  { id: "library", label: "Library", glyph: "▦" },
+  { id: "history", label: "Recently Watched", glyph: "◷" },
+  { id: "list", label: "My List", glyph: "♥" },
+  { id: "recap", label: "Recap", glyph: "▤" },
+  { id: "settings", label: "Settings", glyph: "⚙" },
+];
 
+const ACCENTS: { name: string; color: string; hover: string }[] = [
+  { name: "Blue", color: "#7aa2ff", hover: "#a9c4ff" },
+  { name: "Violet", color: "#a78bfa", hover: "#c4b5fd" },
+  { name: "Green", color: "#34d399", hover: "#6ee7b7" },
+  { name: "Amber", color: "#f59e0b", hover: "#fbbf24" },
+  { name: "Rose", color: "#fb7185", hover: "#fda4af" },
+];
+
+function readPage(): Page {
+  const raw = window.location.hash.replace(/^#\/?/, "");
+  return (PAGES.find((p) => p.id === raw)?.id ?? "library") as Page;
+}
+
+/// Writes the look onto the document as data-theme plus two CSS variables.
+function paintLook(look: Appearance) {
+  const media = window.matchMedia?.("(prefers-color-scheme: light)");
+  const theme =
+    look.theme === "system"
+      ? media && media.matches
+        ? "light"
+        : "dark"
+      : look.theme;
+  document.documentElement.dataset.theme = theme;
+  const preset = ACCENTS.find((a) => a.color === look.accent) ?? ACCENTS[0];
+  document.documentElement.style.setProperty("--mf-accent", preset.color);
+  document.documentElement.style.setProperty("--mf-accent-2", preset.hover);
+}
+
+function PageTitle({ title, note }: { title: string; note: string }) {
+  return (
+    <div>
+      <h2 className="text-lg font-semibold">{title}</h2>
+      <p className="mt-1 text-xs text-[var(--mf-text-3)]">{note}</p>
+    </div>
+  );
+}
+
+function HomePage({
+  profileId,
+  onGo,
+}: {
+  profileId: number | null;
+  onGo: (page: Page) => void;
+}) {
+  const [view, setView] = useState<LibraryOverview | null>(null);
   useEffect(() => {
-    invoke<DbStatus>("db_status")
-      .then(setDb)
-      .catch((e) => setDbError(String(e)));
+    invoke<LibraryOverview>("library_overview")
+      .then(setView)
+      .catch(() => setView(null));
+  }, [profileId]);
+  const entries = view?.entries ?? [];
+  const resume = entries.filter((e) => resumeAt(e) > 0);
+  return (
+    <div className="mx-auto max-w-6xl space-y-5">
+      <div>
+        <h2 className="text-2xl font-semibold">Home</h2>
+        <p className="mt-1 text-xs text-[var(--mf-text-3)]">
+          A short look at your library. The hero slideshow and rows arrive in P4.
+        </p>
+      </div>
+      <div className="flex flex-wrap gap-2">
+        <Stat label="folders" value={view?.folders.length ?? 0} />
+        <Stat label="files" value={view?.files ?? 0} />
+        <Stat label="movies" value={view?.movies ?? 0} />
+        <Stat label="episodes" value={view?.episodes ?? 0} />
+      </div>
+      <section className="rounded-xl border border-[var(--mf-line)] bg-[var(--mf-panel)] p-4">
+        <h3 className="text-sm font-semibold text-[var(--mf-text)]">Continue watching</h3>
+        {resume.length === 0 ? (
+          <p className="mt-2 text-xs text-[var(--mf-text-3)]">Nothing to resume.</p>
+        ) : (
+          <ul className="mt-2 space-y-1">
+            {resume.map((e) => (
+              <li key={e.id} className="flex items-center gap-3 text-xs text-[var(--mf-text-2)]">
+                <span className="min-w-0 flex-1 truncate">{e.title}</span>
+                <span className="font-mono text-[var(--mf-text-3)]">{clock(resumeAt(e))}</span>
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+      <button
+        onClick={() => onGo("library")}
+        className="rounded-lg bg-[var(--mf-accent)] px-4 py-2 text-xs font-medium text-[var(--mf-accent-ink)]"
+      >
+        Open Library
+      </button>
+    </div>
+  );
+}
+
+function HistoryPage({ profileId }: { profileId: number | null }) {
+  const [rows, setRows] = useState<HistoryEntry[]>([]);
+  useEffect(() => {
+    invoke<HistoryEntry[]>("history_list")
+      .then(setRows)
+      .catch(() => setRows([]));
+  }, [profileId]);
+  return (
+    <div className="mx-auto max-w-6xl space-y-4">
+      <PageTitle
+        title="Recently Watched"
+        note="Watch sessions for the active profile, newest first. Grouping and Remove arrive in P5."
+      />
+      {rows.length === 0 ? (
+        <p className="text-sm text-[var(--mf-text-3)]">No watch history for this profile yet.</p>
+      ) : (
+        <ul className="space-y-1">
+          {rows.map((r) => (
+            <li
+              key={r.id}
+              className="flex items-center gap-3 rounded-lg border border-[var(--mf-line)] bg-[var(--mf-panel)] px-3 py-2"
+            >
+              <span className="min-w-0 flex-1 truncate text-xs text-[var(--mf-text-2)]">{r.title}</span>
+              <span className="font-mono text-[11px] text-[var(--mf-text-3)]">
+                {clock(r.end_position_ms / 1000)}
+              </span>
+              <span className="text-[11px] text-[var(--mf-text-4)]">{r.started_at}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+function MyListPage() {
+  return (
+    <div className="mx-auto max-w-6xl space-y-4">
+      <PageTitle
+        title="My List"
+        note="Saved titles and Watch Later. Saving arrives in P5, so this list is empty for now."
+      />
+      <p className="text-sm text-[var(--mf-text-3)]">Nothing saved yet.</p>
+    </div>
+  );
+}
+
+function RecapPage({ profileId }: { profileId: number | null }) {
+  const [rows, setRows] = useState<HistoryEntry[]>([]);
+  useEffect(() => {
+    invoke<HistoryEntry[]>("history_list")
+      .then(setRows)
+      .catch(() => setRows([]));
+  }, [profileId]);
+  const seconds = rows.reduce((sum, r) => sum + Math.max(0, r.seconds), 0);
+  const minutes = Math.round(seconds / 60);
+  return (
+    <div className="mx-auto max-w-6xl space-y-4">
+      <PageTitle title="Recap" note="Watch time for the active profile, from its sessions." />
+      <div className="flex flex-wrap gap-2">
+        <Stat label="sessions" value={rows.length} />
+        <Stat label="minutes watched" value={minutes} />
+        <Stat label="titles" value={new Set(rows.map((r) => r.path)).size} />
+      </div>
+    </div>
+  );
+}
+
+function SettingsPage({
+  look,
+  onLook,
+  db,
+  dbError,
+}: {
+  look: Appearance;
+  onLook: (next: Appearance) => void;
+  db: DbStatus | null;
+  dbError: string | null;
+}) {
+  return (
+    <div className="mx-auto max-w-6xl space-y-4">
+      <PageTitle
+        title="Settings"
+        note="Theme and accent are saved in the database. More settings arrive in later phases."
+      />
+      <section className="rounded-xl border border-[var(--mf-line)] bg-[var(--mf-panel)] p-4">
+        <h3 className="text-sm font-semibold text-[var(--mf-text)]">Look</h3>
+        <div className="mt-3 flex flex-wrap items-center gap-3">
+          <label className="text-xs text-[var(--mf-text-3)]" htmlFor="theme">
+            Theme
+          </label>
+          <select
+            id="theme"
+            title="Theme"
+            value={look.theme}
+            onChange={(e) => onLook({ ...look, theme: e.target.value as Theme })}
+            className="rounded-lg border border-[var(--mf-line)] bg-[var(--mf-panel-2)] px-2 py-1.5 text-xs text-[var(--mf-text-2)] outline-none"
+          >
+            <option value="dark">Dark</option>
+            <option value="light">Light</option>
+            <option value="system">Follow Windows</option>
+          </select>
+        </div>
+        <div className="mt-4 flex flex-wrap items-center gap-2">
+          <span className="text-xs text-[var(--mf-text-3)]">Accent</span>
+          {ACCENTS.map((a) => (
+            <button
+              key={a.name}
+              title={`Accent ${a.name}`}
+              onClick={() => onLook({ ...look, accent: a.color })}
+              className={`h-7 w-7 rounded-full border-2 transition ${
+                look.accent === a.color ? "border-white/80" : "border-transparent"
+              }`}
+              style={{ background: a.color }}
+            />
+          ))}
+        </div>
+      </section>
+      <section className="rounded-xl border border-[var(--mf-line)] bg-[var(--mf-panel)] p-4">
+        <h3 className="text-sm font-semibold text-[var(--mf-text)]">Storage</h3>
+        <p className="mt-2 break-all font-mono text-[11px] text-[var(--mf-text-3)]">
+          {dbError ? `database error: ${dbError}` : db ? `${db.path} · schema v${db.schema_version}` : "no database yet"}
+        </p>
+      </section>
+    </div>
+  );
+}
+
+function Shell() {
+  const [page, setPage] = useState<Page>(readPage);
+  const [collapsed, setCollapsed] = useState(false);
+  const [look, setLook] = useState<Appearance>({ theme: "dark", accent: "#7aa2ff" });
+  const [profiles, setProfiles] = useState<Profile[]>([]);
+  const [activeId, setActiveId] = useState<number | null>(null);
+  const [db, setDb] = useState<DbStatus | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const loadProfiles = useCallback(async () => {
+    try {
+      const list = await invoke<Profile[]>("profiles_list");
+      setProfiles(list);
+      const active = list.find((p) => p.active);
+      if (active) setActiveId(active.id);
+    } catch (e) {
+      setError(String(e));
+    }
   }, []);
 
-  return <Library db={db} dbError={dbError} />;
+  useEffect(() => {
+    const onHash = () => setPage(readPage());
+    window.addEventListener("hashchange", onHash);
+    invoke<DbStatus>("db_status")
+      .then(setDb)
+      .catch((e) => setError(String(e)));
+    invoke<Appearance>("appearance_get")
+      .then((l) => {
+        setLook(l);
+        paintLook(l);
+      })
+      .catch(() => {});
+    void loadProfiles();
+    return () => window.removeEventListener("hashchange", onHash);
+  }, [loadProfiles]);
+
+  useEffect(() => {
+    if (look.theme !== "system") return;
+    const media = window.matchMedia("(prefers-color-scheme: light)");
+    const onChange = () => paintLook(look);
+    media.addEventListener("change", onChange);
+    return () => media.removeEventListener("change", onChange);
+  }, [look]);
+
+  function go(next: Page) {
+    window.location.hash = `#/${next}`;
+    setPage(next);
+  }
+
+  async function saveLook(next: Appearance) {
+    setLook(next);
+    paintLook(next);
+    try {
+      setLook(await invoke<Appearance>("appearance_set", { theme: next.theme, accent: next.accent }));
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+
+  async function switchProfile(id: number) {
+    try {
+      await invoke("profile_set_active", { id });
+      setActiveId(id);
+      await loadProfiles();
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+
+  async function newProfile() {
+    try {
+      await invoke<Profile>("profile_create", { name: `Profile ${profiles.length + 1}` });
+      await loadProfiles();
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+
+  const current = PAGES.find((p) => p.id === page) ?? PAGES[1];
+
+  return (
+    <div className="flex h-full bg-[var(--mf-bg)] text-[var(--mf-text)]">
+      <aside
+        className={`flex shrink-0 flex-col border-r border-[var(--mf-line)] bg-[var(--mf-panel)] py-4 transition-[width] ${
+          collapsed ? "w-16" : "w-56"
+        }`}
+      >
+        <div className="px-4">
+          <div className="truncate text-base font-semibold">
+            {collapsed ? "M" : brand.name}
+          </div>
+          {!collapsed && (
+            <div className="mt-0.5 truncate text-[11px] text-[var(--mf-text-3)]">{brand.maker}</div>
+          )}
+        </div>
+        <nav className="mt-5 flex flex-col gap-1 px-2">
+          {PAGES.map((p) => (
+            <button
+              key={p.id}
+              onClick={() => go(p.id)}
+              title={p.label}
+              className={`flex items-center gap-3 rounded-lg px-3 py-2 text-left text-sm transition ${
+                page === p.id
+                  ? "bg-[var(--mf-hover)] text-white/90"
+                  : "text-[var(--mf-text-3)] hover:bg-[var(--mf-hover)] hover:text-[var(--mf-text)]"
+              }`}
+            >
+              <span className="w-4 text-center text-[var(--mf-accent)]">{p.glyph}</span>
+              {!collapsed && <span className="truncate">{p.label}</span>}
+            </button>
+          ))}
+        </nav>
+        <button
+          onClick={() => setCollapsed(!collapsed)}
+          className="mx-2 mt-auto rounded-lg px-3 py-2 text-left text-xs text-[var(--mf-text-3)] transition hover:bg-[var(--mf-hover)]"
+        >
+          {collapsed ? "»" : "« Collapse"}
+        </button>
+      </aside>
+
+      <div className="flex min-w-0 flex-1 flex-col">
+        <header className="flex items-center gap-3 border-b border-[var(--mf-line)] px-6 py-3">
+          <h1 className="text-sm font-semibold">{current.label}</h1>
+          <div className="ml-auto flex items-center gap-2">
+            <select
+              value={activeId ?? ""}
+              onChange={(e) => void switchProfile(Number(e.target.value))}
+              title="Profile"
+              className="rounded-lg border border-[var(--mf-line-2)] bg-[var(--mf-panel-2)] px-2 py-1.5 text-xs text-[var(--mf-text-2)] outline-none"
+            >
+              {profiles.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                </option>
+              ))}
+            </select>
+            <button
+              onClick={newProfile}
+              className="rounded-lg border border-[var(--mf-line-2)] px-3 py-1.5 text-xs text-[var(--mf-text-2)] transition hover:bg-[var(--mf-hover)]"
+            >
+              New profile
+            </button>
+          </div>
+        </header>
+        {error && (
+          <p className="px-6 pt-3 text-xs text-red-400">{error}</p>
+        )}
+        <main className="flex-1 overflow-auto px-6 py-5">
+          {page === "library" && (
+            <Library db={db} dbError={error} profileId={activeId} />
+          )}
+          {page === "home" && <HomePage profileId={activeId} onGo={go} />}
+          {page === "history" && <HistoryPage profileId={activeId} />}
+          {page === "list" && <MyListPage />}
+          {page === "recap" && <RecapPage profileId={activeId} />}
+          {page === "settings" && (
+            <SettingsPage look={look} onLook={saveLook} db={db} dbError={error} />
+          )}
+        </main>
+      </div>
+    </div>
+  );
+}
+
+export default function App() {
+  return <Shell />;
 }

@@ -1,7 +1,49 @@
 @import "tailwindcss";
 
+/*
+ * Design tokens. Every surface and text color comes from these, so a theme is
+ * a set of values and needs no component changes.
+ */
 :root {
   color-scheme: dark;
+
+  --mf-bg: #07080f;
+  --mf-panel: #0e1120;
+  --mf-panel-2: #0b0e18;
+  --mf-input: rgba(0, 0, 0, 0.3);
+
+  --mf-text: #dfeaff;
+  --mf-text-2: rgba(255, 255, 255, 0.7);
+  --mf-text-3: rgba(255, 255, 255, 0.45);
+  --mf-text-4: rgba(255, 255, 255, 0.28);
+
+  --mf-line: rgba(255, 255, 255, 0.1);
+  --mf-line-2: rgba(255, 255, 255, 0.15);
+  --mf-hover: rgba(255, 255, 255, 0.05);
+
+  --mf-accent: #7aa2ff;
+  --mf-accent-2: #a9c4ff;
+  --mf-accent-ink: #07080f;
+}
+
+[data-theme="light"] {
+  color-scheme: light;
+
+  --mf-bg: #f2f5fa;
+  --mf-panel: #ffffff;
+  --mf-panel-2: #e9eef7;
+  --mf-input: rgba(15, 23, 42, 0.05);
+
+  --mf-text: #0f172a;
+  --mf-text-2: #334155;
+  --mf-text-3: #5a6b85;
+  --mf-text-4: #8190a8;
+
+  --mf-line: rgba(15, 23, 42, 0.1);
+  --mf-line-2: rgba(15, 23, 42, 0.18);
+  --mf-hover: rgba(15, 23, 42, 0.05);
+
+  --mf-accent-ink: #0b1020;
 }
 
 html,
@@ -12,8 +54,8 @@ body,
 }
 
 body {
-  background: #07080f;
-  color: #e8ecf7;
+  background: var(--mf-bg);
+  color: var(--mf-text);
   font-family: "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif;
   overflow: hidden;
   /* Desktop app: no text drag-select or rubber-band scroll. */

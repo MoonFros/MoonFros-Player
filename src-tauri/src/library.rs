@@ -589,6 +589,65 @@ pub fn progress_get(
     progress_for_path(&conn, &path)
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct HistoryEntry {
+    pub id: i64,
+    pub title: String,
+    pub path: String,
+    pub started_at: String,
+    pub ended_at: Option<String>,
+    pub seconds: i64,
+    pub end_position_ms: i64,
+}
+
+/// Watch history for the active profile, newest first.
+pub(crate) fn history(conn: &Connection, limit: i64) -> Result<Vec<HistoryEntry>, String> {
+    let profile_id = crate::profiles::active_id(conn)?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT ws.id,
+                    COALESCE(mi.title, mi.parsed_title, fi.relative_path),
+                    fi.absolute_path,
+                    ws.started_at, ws.ended_at, ws.seconds_watched, ws.end_position_ms
+             FROM watch_sessions ws
+             JOIN media_items mi ON mi.id = ws.media_item_id
+             JOIN file_identities fi ON fi.media_item_id = mi.id AND fi.missing = 0
+             WHERE ws.profile_id = ?1
+             ORDER BY ws.started_at DESC
+             LIMIT ?2",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![profile_id, limit], |r| {
+            Ok(HistoryEntry {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                path: r.get(2)?,
+                started_at: r.get(3)?,
+                ended_at: r.get(4)?,
+                seconds: r.get(5)?,
+                end_position_ms: r.get(6)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(|e| e.to_string())?);
+    }
+    Ok(out)
+}
+
+#[tauri::command]
+pub fn history_list(
+    state: tauri::State<'_, crate::storage::Database>,
+) -> Result<Vec<HistoryEntry>, String> {
+    let conn = state
+        .conn
+        .lock()
+        .map_err(|_| "database lock was poisoned".to_string())?;
+    history(&conn, 200)
+}
+
 #[tauri::command]
 pub fn history_start(
     state: tauri::State<'_, crate::storage::Database>,

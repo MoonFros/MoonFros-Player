@@ -9,10 +9,11 @@ plays exactly as it would in mpv.
 
 ## Status
 
-P1 of the new roadmap — profiles. Each profile keeps its own progress and
-watch history; files and metadata are shared. Pick a profile in the top bar, or
-press New profile. Posters, search, sort, metadata, scanning and browsing from
-earlier phases still work.
+P2 of the new roadmap — the app shell. A collapsible sidebar holds Home,
+Library, Recently Watched, My List, Recap and Settings, each with its own
+route. Dark, light and follow-Windows themes and five accent colors are saved
+in the database and applied through design tokens. Profiles, posters, search,
+sort, metadata, scanning and browsing still work.
 
 ## Requirements to build
 
