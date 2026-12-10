@@ -56,6 +56,8 @@ fn main() {
             library::history_start,
             library::history_end,
             library::history_list,
+            library::library_folder_remove,
+            library::library_cleanup_missing,
             appearance::appearance_get,
             appearance::appearance_set,
             profiles::profiles_list,
@@ -783,6 +785,105 @@ const UI_SHELL_TEST_SCRIPT: &str = r#"
 })();
 "#;
 
+/// Library page version of the on-screen test: tabs, filters and folder tools.
+const UI_P3_TEST_SCRIPT: &str = r#"
+(async () => {
+  const inv = window.__TAURI_INTERNALS__.invoke;
+  const log = (m) => inv('ui_test_log', { message: String(m) }).catch(() => {});
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const buttons = () => Array.from(document.querySelectorAll('button'));
+  const click = (text) => {
+    const b = buttons().find((e) => (e.textContent || '').trim() === text);
+    if (!b) return false;
+    b.click();
+    return true;
+  };
+  const clickTitle = (text) => {
+    const b = buttons().find((e) => (e.getAttribute('title') || '').startsWith(text));
+    if (!b) return false;
+    b.click();
+    return true;
+  };
+  const text = () => (document.body.innerText || '').replace(/\s+/g, ' ');
+  const setInput = (el, value) => {
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+    setter.call(el, String(value));
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+  };
+  const setSelect = (title, value) => {
+    const el = document.querySelector(`select[title="${title}"]`);
+    if (!el) return false;
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, 'value').set;
+    setter.call(el, String(value));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+    return true;
+  };
+  const cards = () => document.querySelectorAll('.group').length;
+  const fails = [];
+  try {
+    let ready = false;
+    for (let i = 0; i < 40 && !ready; i++) {
+      await sleep(250);
+      ready = buttons().some((b) => (b.textContent || '').includes('Add folder'));
+    }
+    const folder = window.__MF_TEST_FOLDER;
+    if (folder) {
+      const input = document.querySelector('input:not([type]), input[type=text]');
+      if (input) { setInput(input, folder); await sleep(200); }
+      if (!click('Scan folder')) { log('FAIL no Scan folder'); return; }
+      await sleep(2500);
+    }
+    let seen = 0;
+    for (let i = 0; i < 30 && !seen; i++) {
+      await sleep(300);
+      seen = cards();
+    }
+    log('cards after scan=' + seen);
+    if (seen !== 2) fails.push('expected 2 cards, got ' + seen);
+    log('tabs=' + buttons().filter((b) => (b.getAttribute('title') || '').startsWith('Tab ')).map((b) => b.textContent.trim()).join('|'));
+    if (!clickTitle('Tab Movies')) fails.push('no Movies tab');
+    await sleep(600);
+    log('movies cards=' + cards());
+    if (cards() !== 1) fails.push('Movies tab shows ' + cards());
+    if (!clickTitle('Tab Anime')) fails.push('no Anime tab');
+    await sleep(600);
+    log('anime cards=' + cards() + ' text=' + text().slice(-180));
+    if (cards() !== 1) fails.push('Anime tab shows ' + cards());
+    if (!clickTitle('Tab Needs review')) fails.push('no review tab');
+    await sleep(500);
+    log('review cards=' + cards());
+    if (!clickTitle('Tab All')) fails.push('no All tab');
+    await sleep(500);
+    if (!setSelect('Resolution filter', '2160p')) fails.push('no resolution filter');
+    await sleep(700);
+    log('4k filter cards=' + cards() + ' shown line=' + (text().match(/[0-9]+ shown/) || ['none'])[0]);
+    if (cards() !== 0) fails.push('4K filter should hide all cards');
+    setSelect('Resolution filter', 'all');
+    await sleep(600);
+    if (!setSelect('Watched filter', 'unwatched')) fails.push('no watched filter');
+    await sleep(600);
+    log('unwatched cards=' + cards());
+    setSelect('Watched filter', 'all');
+    await sleep(500);
+    if (!click('Remove')) { log('FAIL no Remove button'); return; }
+    await sleep(400);
+    if (!click('Cancel')) fails.push('no Cancel after Remove');
+    await sleep(400);
+    if (cards() < 1) fails.push('Cancel removed the cards');
+    log('cards after cancel=' + cards());
+    if (!click('Remove')) { log('FAIL no Remove button 2'); return; }
+    await sleep(300);
+    if (!click('Confirm remove')) { log('FAIL no Confirm remove'); return; }
+    await sleep(1500);
+    log('folders after remove=' + (text().includes('Manage folders') ? 'panel' : 'none') + ' cards=' + cards());
+    if (cards() !== 0) fails.push('folder remove left ' + cards() + ' cards');
+    if (fails.length) log('FAIL ' + fails.join(', ')); else log('DONE');
+  } catch (e) {
+    log('ERROR ' + (e && e.message ? e.message : e));
+  }
+})();
+"#;
+
 /// Profiles version of the on-screen test: play as one profile, add a second
 /// profile and check that its progress is separate.
 const UI_PROFILES_TEST_SCRIPT: &str = r#"
@@ -875,7 +976,7 @@ fn run_ui_test_if_requested(app: &tauri::App) {
         return;
     }
     let mode = std::env::var("MOONFROS_UITEST").unwrap_or_default();
-    if mode != "1" && mode != "library" && mode != "meta" && mode != "progress" && mode != "search" && mode != "posters" && mode != "profiles" && mode != "shell" {
+    if mode != "1" && mode != "library" && mode != "meta" && mode != "progress" && mode != "search" && mode != "posters" && mode != "profiles" && mode != "shell" && mode != "p3" {
         return;
     }
     let handle = app.handle().clone();
@@ -900,6 +1001,7 @@ fn run_ui_test_if_requested(app: &tauri::App) {
             "posters" => UI_POSTERS_TEST_SCRIPT,
             "profiles" => UI_PROFILES_TEST_SCRIPT,
             "shell" => UI_SHELL_TEST_SCRIPT,
+            "p3" => UI_P3_TEST_SCRIPT,
             _ => UI_TEST_SCRIPT,
         };
         if let Err(e) = window.eval(script) {
@@ -909,7 +1011,7 @@ fn run_ui_test_if_requested(app: &tauri::App) {
         }
         let wait = if mode == "meta" {
             90
-        } else if mode == "progress" || mode == "search" || mode == "posters" || mode == "profiles" || mode == "shell" {
+        } else if mode == "progress" || mode == "search" || mode == "posters" || mode == "profiles" || mode == "shell" || mode == "p3" {
             60
         } else {
             30

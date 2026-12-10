@@ -13,10 +13,16 @@ type ScanReport = {
   duration_ms: number;
 };
 
+type CleanupReport = { files: number; items: number };
+
+type LibraryTab = "all" | "movies" | "series" | "anime" | "review";
+
 type FolderInfo = {
   id: number;
   path: string;
   files: number;
+  missing: number;
+  online: boolean;
 };
 
 type Profile = {
@@ -64,9 +70,10 @@ type LibEntry = {
   position_ms: number;
   duration_ms: number;
   watched: boolean;
+  watched_at: string | null;
 };
 
-type SortKey = "title" | "year" | "added";
+type SortKey = "title" | "year" | "added" | "runtime" | "last";
 
 type LibraryOverview = {
   folders: FolderInfo[];
@@ -307,6 +314,12 @@ function Library({
   const [metaBusy, setMetaBusy] = useState(false);
   const [query, setQuery] = useState("");
   const [sort, setSort] = useState<SortKey>("title");
+  const [tab, setTab] = useState<LibraryTab>("all");
+  const [watchFilter, setWatchFilter] = useState<"all" | "watched" | "unwatched">("all");
+  const [resFilter, setResFilter] = useState("all");
+  const [yearFilter, setYearFilter] = useState("all");
+  const [pendingRemove, setPendingRemove] = useState<string | null>(null);
+  const [cleanup, setCleanup] = useState<CleanupReport | null>(null);
 
   const reload = useCallback(async () => {
     try {
@@ -400,6 +413,25 @@ function Library({
     }
   }
 
+  async function removeFolder(path: string) {
+    try {
+      await invoke("library_folder_remove", { path });
+      setPendingRemove(null);
+      await reload();
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+
+  async function runCleanup() {
+    try {
+      setCleanup(await invoke<CleanupReport>("library_cleanup_missing"));
+      await reload();
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+
   async function rescanAll() {
     if (!view) return;
     for (const folder of view.folders) {
@@ -414,16 +446,55 @@ function Library({
     const hay = `${e.title} ${e.relative_path} ${e.tags.join(" ")} ${e.year ?? ""}`.toLowerCase();
     return tokens.every((t) => hay.includes(t));
   };
-  const sorted = entries.filter(matches).sort((a, b) => {
-    if (sort === "year") {
-      const ay = a.year ?? 0;
-      const by = b.year ?? 0;
-      if (ay !== by) return by - ay;
-    } else if (sort === "added") {
-      if (a.added_at !== b.added_at) return b.added_at.localeCompare(a.added_at);
-    }
-    return a.title.localeCompare(b.title, undefined, { sensitivity: "base" });
-  });
+  const resolutionOf = (e: LibEntry): string => {
+    const tag = e.tags
+      .map((t) => t.toLowerCase())
+      .find((t) => ["2160p", "4k", "1080p", "720p", "480p"].includes(t));
+    if (!tag) return "other";
+    return tag === "4k" ? "2160p" : tag;
+  };
+  const isAnime = (e: LibEntry) => e.tags.some((t) => t.toLowerCase() === "anime");
+  const inTab = (e: LibEntry) =>
+    tab === "movies" ? e.kind === "movie"
+      : tab === "series" ? e.kind === "episode"
+        : tab === "anime" ? isAnime(e)
+          : tab === "review" ? !e.meta_title
+            : true;
+  const searched = entries.filter(matches);
+  const tabCount = (t: LibraryTab) =>
+    searched.filter((e) =>
+      t === "movies" ? e.kind === "movie"
+        : t === "series" ? e.kind === "episode"
+          : t === "anime" ? isAnime(e)
+            : t === "review" ? !e.meta_title
+              : true
+    ).length;
+  const years = [
+    ...new Set(entries.map((e) => e.year).filter((y): y is number => y != null)),
+  ].sort((a, b) => b - a);
+  const sorted = searched
+    .filter((e) => inTab(e))
+    .filter((e) =>
+      watchFilter === "all" ? true : watchFilter === "watched" ? e.watched : !e.watched
+    )
+    .filter((e) => resFilter === "all" || resolutionOf(e) === resFilter)
+    .filter((e) => yearFilter === "all" || String(e.year ?? "") === yearFilter)
+    .sort((a, b) => {
+      if (sort === "year") {
+        const ay = a.year ?? 0;
+        const by = b.year ?? 0;
+        if (ay !== by) return by - ay;
+      } else if (sort === "added") {
+        if (a.added_at !== b.added_at) return b.added_at.localeCompare(a.added_at);
+      } else if (sort === "runtime") {
+        if (a.duration_ms !== b.duration_ms) return b.duration_ms - a.duration_ms;
+      } else if (sort === "last") {
+        const ax = a.watched_at ?? "";
+        const bx = b.watched_at ?? "";
+        if (ax !== bx) return bx.localeCompare(ax);
+      }
+      return a.title.localeCompare(b.title, undefined, { sensitivity: "base" });
+    });
   const continueWatching = sorted.filter((e) => resumeAt(e) > 0);
   const continuing = new Set(continueWatching.map((e) => e.id));
   const movies = sorted.filter(
@@ -559,6 +630,67 @@ function Library({
 
           {entries.length > 0 && (
             <div className="flex flex-wrap items-center gap-2">
+              {(Object.keys(TAB_LABELS) as LibraryTab[]).map((t) => (
+                <button
+                  key={t}
+                  onClick={() => setTab(t)}
+                  title={`Tab ${TAB_LABELS[t]}`}
+                  className={`rounded-lg border px-3 py-1.5 text-xs transition ${
+                    tab === t
+                      ? "border-[var(--mf-accent)] text-[var(--mf-accent)]"
+                      : "border-[var(--mf-line-2)] text-[var(--mf-text-2)] hover:bg-[var(--mf-hover)]"
+                  }`}
+                >
+                  {TAB_LABELS[t]}{" "}
+                  <span className="text-[var(--mf-text-4)]">{tabCount(t)}</span>
+                </button>
+              ))}
+            </div>
+          )}
+
+          {entries.length > 0 && (
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                title="Watched filter"
+                value={watchFilter}
+                onChange={(e) => setWatchFilter(e.target.value as "all" | "watched" | "unwatched")}
+                className="rounded-lg border border-[var(--mf-line)] bg-[var(--mf-panel)] px-2 py-2 text-xs text-[var(--mf-text-2)] outline-none"
+              >
+                <option value="all">Watched: all</option>
+                <option value="unwatched">Unwatched</option>
+                <option value="watched">Watched</option>
+              </select>
+              <select
+                title="Resolution filter"
+                value={resFilter}
+                onChange={(e) => setResFilter(e.target.value)}
+                className="rounded-lg border border-[var(--mf-line)] bg-[var(--mf-panel)] px-2 py-2 text-xs text-[var(--mf-text-2)] outline-none"
+              >
+                <option value="all">Any resolution</option>
+                <option value="2160p">4K</option>
+                <option value="1080p">1080p</option>
+                <option value="720p">720p</option>
+                <option value="480p">480p</option>
+                <option value="other">Unknown</option>
+              </select>
+              <select
+                title="Year filter"
+                value={yearFilter}
+                onChange={(e) => setYearFilter(e.target.value)}
+                className="rounded-lg border border-[var(--mf-line)] bg-[var(--mf-panel)] px-2 py-2 text-xs text-[var(--mf-text-2)] outline-none"
+              >
+                <option value="all">Any year</option>
+                {years.map((y) => (
+                  <option key={y} value={String(y)}>
+                    {y}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
+          {entries.length > 0 && (
+            <div className="flex flex-wrap items-center gap-2">
               <input
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
@@ -577,6 +709,8 @@ function Library({
                 <option value="title">Title</option>
                 <option value="year">Year (newest)</option>
                 <option value="added">Recently added</option>
+                <option value="last">Last watched</option>
+                <option value="runtime">Runtime</option>
               </select>
               <span className="text-[11px] text-[var(--mf-text-4)]">
                 {sorted.length} shown
@@ -586,18 +720,39 @@ function Library({
 
           {view && view.folders.length > 0 && (
             <section>
-              <h2 className="text-sm font-semibold text-[var(--mf-text)]">Folders</h2>
+              <div className="flex items-center gap-2">
+                <h2 className="text-sm font-semibold text-[var(--mf-text)]">Manage folders</h2>
+                <button
+                  onClick={runCleanup}
+                  title="Clean up missing"
+                  className="ml-auto rounded-md border border-[var(--mf-line-2)] px-2 py-1 text-[11px] text-[var(--mf-text-2)] transition hover:bg-[var(--mf-hover)]"
+                >
+                  Clean up missing
+                </button>
+              </div>
+              {cleanup && (
+                <p className="mt-2 text-[11px] text-[var(--mf-text-3)]">
+                  Removed {cleanup.files} missing files and {cleanup.items} empty items.
+                </p>
+              )}
               <ul className="mt-2 space-y-1">
                 {view.folders.map((folder) => (
                   <li
                     key={folder.id}
-                    className="flex items-center gap-3 rounded-lg border border-[var(--mf-line)] bg-[var(--mf-panel)] px-3 py-2"
+                    className="flex flex-wrap items-center gap-3 rounded-lg border border-[var(--mf-line)] bg-[var(--mf-panel)] px-3 py-2"
                   >
+                    <span
+                      title={folder.online ? "Online" : "Offline"}
+                      className={`h-2 w-2 shrink-0 rounded-full ${
+                        folder.online ? "bg-emerald-400" : "bg-red-400"
+                      }`}
+                    />
                     <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-[var(--mf-text-3)]">
                       {folder.path}
                     </span>
                     <span className="text-[11px] text-[var(--mf-text-4)]">
-                      {folder.files} files
+                      {folder.online ? "Online" : "Offline"} · {folder.files} files
+                      {folder.missing > 0 ? ` · ${folder.missing} missing` : ""}
                     </span>
                     <button
                       onClick={() => scan(folder.path)}
@@ -606,6 +761,29 @@ function Library({
                     >
                       Rescan
                     </button>
+                    {pendingRemove === folder.path ? (
+                      <>
+                        <button
+                          onClick={() => void removeFolder(folder.path)}
+                          className="rounded-md border border-red-400/60 px-2 py-1 text-[11px] text-red-400"
+                        >
+                          Confirm remove
+                        </button>
+                        <button
+                          onClick={() => setPendingRemove(null)}
+                          className="rounded-md border border-[var(--mf-line-2)] px-2 py-1 text-[11px] text-[var(--mf-text-2)]"
+                        >
+                          Cancel
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        onClick={() => setPendingRemove(folder.path)}
+                        className="rounded-md border border-[var(--mf-line-2)] px-2 py-1 text-[11px] text-[var(--mf-text-2)] transition hover:bg-[var(--mf-hover)]"
+                      >
+                        Remove
+                      </button>
+                    )}
                   </li>
                 ))}
               </ul>
@@ -654,8 +832,7 @@ function Library({
           )}
 
           <p className="break-all text-[11px] text-[var(--mf-text-4)]">
-            P1 — profiles. Progress and history are saved for the profile in the
-            top bar.{" "}
+            P3 — Library: tabs, filters, sort and folder management.{" "}
             {dbError
               ? `database error: ${dbError}`
               : db
@@ -981,6 +1158,14 @@ const PAGES: { id: Page; label: string; glyph: string }[] = [
   { id: "recap", label: "Recap", glyph: "▤" },
   { id: "settings", label: "Settings", glyph: "⚙" },
 ];
+
+const TAB_LABELS: Record<LibraryTab, string> = {
+  all: "All",
+  movies: "Movies",
+  series: "Series",
+  anime: "Anime",
+  review: "Needs review",
+};
 
 const ACCENTS: { name: string; color: string; hover: string }[] = [
   { name: "Blue", color: "#7aa2ff", hover: "#a9c4ff" },

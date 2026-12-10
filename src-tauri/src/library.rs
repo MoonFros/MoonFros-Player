@@ -27,6 +27,8 @@ pub struct FolderInfo {
     pub id: i64,
     pub path: String,
     pub files: i64,
+    pub missing: i64,
+    pub online: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -52,6 +54,7 @@ pub struct LibEntry {
     pub position_ms: i64,
     pub duration_ms: i64,
     pub watched: bool,
+    pub watched_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -287,20 +290,25 @@ pub(crate) fn overview(conn: &Connection) -> Result<LibraryOverview, String> {
     {
         let mut stmt = conn
             .prepare(
-                "SELECT lf.id, lf.path, COUNT(fi.id)
+                "SELECT lf.id, lf.path,
+                        COUNT(CASE WHEN fi.missing = 0 THEN 1 END),
+                        COUNT(CASE WHEN fi.missing = 1 THEN 1 END)
                  FROM library_folders lf
                  LEFT JOIN media_items mi ON mi.library_folder_id = lf.id
-                 LEFT JOIN file_identities fi ON fi.media_item_id = mi.id AND fi.missing = 0
+                 LEFT JOIN file_identities fi ON fi.media_item_id = mi.id
                  GROUP BY lf.id
                  ORDER BY lf.path COLLATE NOCASE",
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map([], |r| {
+                let path: String = r.get(1)?;
                 Ok(FolderInfo {
                     id: r.get(0)?,
-                    path: r.get(1)?,
+                    online: std::path::Path::new(&path).exists(),
+                    path,
                     files: r.get(2)?,
+                    missing: r.get(3)?,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -320,7 +328,7 @@ pub(crate) fn overview(conn: &Connection) -> Result<LibraryOverview, String> {
                         mi.created_at,
                         sh.title, sh.year, sh.overview, sh.poster_path, sh.provider,
                         COALESCE(pp.position_ms, 0), COALESCE(pp.duration_ms, 0),
-                        COALESCE(pp.watched, 0)
+                        COALESCE(pp.watched, 0), pp.updated_at
                  FROM media_items mi
                  JOIN file_identities fi ON fi.media_item_id = mi.id AND fi.missing = 0
                  JOIN library_folders lf ON lf.id = mi.library_folder_id
@@ -356,6 +364,7 @@ pub(crate) fn overview(conn: &Connection) -> Result<LibraryOverview, String> {
                     position_ms: r.get(17)?,
                     duration_ms: r.get(18)?,
                     watched: r.get::<_, i64>(19)? != 0,
+                    watched_at: r.get(20)?,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -635,6 +644,68 @@ pub(crate) fn history(conn: &Connection, limit: i64) -> Result<Vec<HistoryEntry>
         out.push(row.map_err(|e| e.to_string())?);
     }
     Ok(out)
+}
+
+/// Removes a library folder and everything scanned from it.
+pub(crate) fn remove_folder(conn: &Connection, path: &str) -> Result<bool, String> {
+    let changed = conn
+        .execute("DELETE FROM library_folders WHERE path = ?1", params![path])
+        .map_err(|e| e.to_string())?;
+    if changed > 0 {
+        // Rows without a folder cannot be shown; drop them too.
+        conn.execute(
+            "DELETE FROM media_items WHERE library_folder_id IS NULL",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(changed > 0)
+}
+
+/// Deletes file rows marked missing, then any item left without a file.
+/// Returns (files removed, items removed).
+pub(crate) fn cleanup_missing(conn: &Connection) -> Result<(i64, i64), String> {
+    let files = conn
+        .execute("DELETE FROM file_identities WHERE missing = 1", [])
+        .map_err(|e| e.to_string())? as i64;
+    let items = conn
+        .execute(
+            "DELETE FROM media_items
+             WHERE NOT EXISTS (SELECT 1 FROM file_identities fi WHERE fi.media_item_id = media_items.id)",
+            [],
+        )
+        .map_err(|e| e.to_string())? as i64;
+    Ok((files, items))
+}
+
+#[tauri::command]
+pub fn library_folder_remove(
+    state: tauri::State<'_, crate::storage::Database>,
+    path: String,
+) -> Result<bool, String> {
+    let conn = state
+        .conn
+        .lock()
+        .map_err(|_| "database lock was poisoned".to_string())?;
+    remove_folder(&conn, &path)
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CleanupReport {
+    pub files: i64,
+    pub items: i64,
+}
+
+#[tauri::command]
+pub fn library_cleanup_missing(
+    state: tauri::State<'_, crate::storage::Database>,
+) -> Result<CleanupReport, String> {
+    let conn = state
+        .conn
+        .lock()
+        .map_err(|_| "database lock was poisoned".to_string())?;
+    let (files, items) = cleanup_missing(&conn)?;
+    Ok(CleanupReport { files, items })
 }
 
 #[tauri::command]
@@ -986,6 +1057,59 @@ mod tests {
             .unwrap();
         assert_eq!(shows, 1);
         assert_eq!(overview(&conn).unwrap().entries[0].meta_title.as_deref(), Some("Frieren: Beyond Journey's End"));
+    }
+
+    #[test]
+    fn folders_report_online_state_and_missing_files() {
+        let dir = TempDir::new("folder_state");
+        touch(dir.path(), "The.Matrix.1999.1080p.BluRay.x264-GROUP.mkv");
+        let mut conn = db();
+        scan(&mut conn, dir.path()).unwrap();
+        let folder = overview(&conn).unwrap().folders.remove(0);
+        assert!(folder.online);
+        assert_eq!(folder.files, 1);
+        assert_eq!(folder.missing, 0);
+
+        conn.execute("UPDATE file_identities SET missing = 1", [])
+            .unwrap();
+        let folder = overview(&conn).unwrap().folders.remove(0);
+        assert_eq!(folder.files, 0);
+        assert_eq!(folder.missing, 1);
+    }
+
+    #[test]
+    fn removing_a_folder_removes_its_items() {
+        let dir = TempDir::new("folder_remove");
+        touch(dir.path(), "The.Matrix.1999.1080p.BluRay.x264-GROUP.mkv");
+        let mut conn = db();
+        scan(&mut conn, dir.path()).unwrap();
+        let path = clean_string(&dir.path().display().to_string());
+
+        assert!(remove_folder(&conn, &path).unwrap());
+        assert!(!remove_folder(&conn, &path).unwrap());
+        assert!(overview(&conn).unwrap().entries.is_empty());
+        let items: i64 = conn
+            .query_row("SELECT COUNT(*) FROM media_items", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(items, 0);
+    }
+
+    #[test]
+    fn cleanup_drops_missing_files_and_empty_items() {
+        let dir = TempDir::new("cleanup");
+        touch(dir.path(), "The.Matrix.1999.1080p.BluRay.x264-GROUP.mkv");
+        let mut conn = db();
+        scan(&mut conn, dir.path()).unwrap();
+        conn.execute("UPDATE file_identities SET missing = 1", [])
+            .unwrap();
+
+        let (files, items) = cleanup_missing(&conn).unwrap();
+        assert_eq!(files, 1);
+        assert_eq!(items, 1);
+        let left: i64 = conn
+            .query_row("SELECT COUNT(*) FROM file_identities", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 0);
     }
 
     #[test]

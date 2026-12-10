@@ -9,11 +9,11 @@ plays exactly as it would in mpv.
 
 ## Status
 
-P2 of the new roadmap — the app shell. A collapsible sidebar holds Home,
-Library, Recently Watched, My List, Recap and Settings, each with its own
-route. Dark, light and follow-Windows themes and five accent colors are saved
-in the database and applied through design tokens. Profiles, posters, search,
-sort, metadata, scanning and browsing still work.
+P3 of the new roadmap — the Library page. Sub-tabs for All, Movies, Series,
+Anime and Needs review; filters for watched, resolution and year; sort by
+title, year, date added, last watched or runtime. Manage folders shows whether
+each drive is online, rescans, removes a folder and cleans up missing files.
+The shell, themes, profiles, posters and search from earlier phases still work.
 
 ## Requirements to build
 

@@ -319,3 +319,30 @@ back door.
   routes opened with titles, theme flipped from `rgb(7, 8, 15)` to
   `rgb(242, 245, 250)` with `data-theme=light`, accent became `#a78bfa` and was
   stored. Screenshots in both light and dark looked right.
+- **Regression check after P2.** The old on-screen tests were run again:
+  `search` DONE, `profiles` DONE, `posters` DONE (with a seeded `shows` row),
+  and `library` DONE when it ran against a folder that had been scanned — that
+  test never scanned on its own, so an empty data dir fails it.
+
+## D20 — Library page (P3)
+
+- **Tabs:** All, Movies, Series, Anime, Needs review, each with a count.
+  Series means `kind = episode`; Anime means the `anime` tag from the file name;
+  Needs review means no saved metadata yet.
+- **Filters:** watched or unwatched, resolution from the file name tags
+  (4K/1080p/720p/480p/unknown), and a year list built from the library.
+- **Sort:** title, year, recently added, last watched (`playback_progress.updated_at`)
+  and runtime (`duration_ms`). Runtime is only known after a file has played;
+  unknown runtimes sort last.
+- **No rating sort yet.** There is no rating column and the providers do not
+  write one. It goes in with P5 ratings instead of showing a control that
+  cannot sort.
+- **Manage folders:** each folder shows Online or Offline (from the path),
+  file and missing counts, Rescan, and Remove. Remove asks for a second click
+  (Confirm remove / Cancel), because a Windows dialog cannot be clicked by the
+  test. Clean up missing deletes missing file rows and items left with no file.
+- **Proof.** 3 new tests (folder state and missing counts, folder remove removes
+  items, cleanup drops missing files and empty items): 28 app tests pass, web
+  and app builds 0. On-screen `p3` test exit 0: tabs `All 2|Movies 1|Series 1|
+  Anime 1|Needs review 2`, Movies showed 1 card, Anime 1, 4K filter showed
+  `0 shown`, Cancel kept 2 cards, and Confirm remove left 0 cards.
