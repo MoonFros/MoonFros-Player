@@ -785,6 +785,97 @@ const UI_SHELL_TEST_SCRIPT: &str = r#"
 })();
 "#;
 
+/// Home page version of the on-screen test: hero slides, rows and the settings key.
+const UI_HOME_TEST_SCRIPT: &str = r#"
+(async () => {
+  const inv = window.__TAURI_INTERNALS__.invoke;
+  const log = (m) => inv('ui_test_log', { message: String(m) }).catch(() => {});
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const buttons = () => Array.from(document.querySelectorAll('button'));
+  const click = (text) => {
+    const b = buttons().find((e) => (e.textContent || '').trim() === text);
+    if (!b) return false;
+    b.click();
+    return true;
+  };
+  const nav = (label) => {
+    const b = buttons().find((e) => e.getAttribute('title') === label);
+    if (!b) return false;
+    b.click();
+    return true;
+  };
+  const text = () => (document.body.innerText || '').replace(/\s+/g, ' ');
+  const setInput = (el, value) => {
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+    setter.call(el, String(value));
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+  };
+  const fails = [];
+  try {
+    let ready = false;
+    for (let i = 0; i < 40 && !ready; i++) {
+      await sleep(250);
+      ready = buttons().some((b) => (b.textContent || '').includes('Library'));
+    }
+    if (!nav('Library')) { log('FAIL no Library nav'); return; }
+    await sleep(900);
+    const folder = window.__MF_TEST_FOLDER;
+    const input = document.querySelector('input:not([type]), input[type=text]');
+    if (input && folder) { setInput(input, folder); await sleep(200); }
+    if (!click('Scan folder')) { log('FAIL no Scan folder'); return; }
+    await sleep(2500);
+    if (!nav('Home')) { log('FAIL no Home nav'); return; }
+    await sleep(1500);
+    const hero = document.querySelector('section[title="Hero"]');
+    log('hero=' + (hero ? hero.innerText.replace(/\s+/g, ' ').slice(0, 160) : 'none'));
+    if (!hero) fails.push('no hero');
+    const slideBtns = buttons().filter((b) => (b.getAttribute('title') || '').startsWith('Slide '));
+    log('slides=' + slideBtns.length);
+    if (slideBtns.length < 2) fails.push('fewer than 2 slides');
+    if (slideBtns[1]) {
+      slideBtns[1].click();
+      await sleep(600);
+      const hero2 = document.querySelector('section[title="Hero"]');
+      const t2 = hero2 ? hero2.innerText.replace(/\s+/g, ' ') : '';
+      log('hero after slide 2=' + t2.slice(0, 120));
+      if (!/pick 2 of/i.test(t2)) fails.push('slide 2 did not show');
+    }
+    if (!click('Play')) { log('FAIL no hero Play'); return; }
+    await sleep(2500);
+    const st = await inv('player_status').catch(() => null);
+    log('player open=' + (st && st.open) + ' title=' + (st && st.title));
+    if (!st || !st.open) fails.push('hero Play did not open the player');
+    if (!click('Close')) { log('FAIL no player Close'); return; }
+    await sleep(2000);
+    log('rows=' + ['Continue watching', 'Recently added', 'Movies', 'Episodes'].filter((h) => text().includes(h)).join('|'));
+    if (!text().includes('Recently added')) fails.push('no Recently added row');
+    if (!text().includes('Movies')) fails.push('no Movies row');
+    if (!nav('Settings')) { log('FAIL no Settings nav'); return; }
+    await sleep(900);
+    const keyInput = document.querySelector('input[title="TMDB key"]');
+    log('settings key field=' + !!keyInput);
+    if (!keyInput) fails.push('no API key field in Settings');
+    if (keyInput) {
+      setInput(keyInput, 'test-key-456');
+      await sleep(300);
+      if (!click('Save key')) fails.push('no Save key button');
+      await sleep(1200);
+      log('settings text=' + text().slice(-160));
+      const status = await inv('metadata_status').catch(() => null);
+      log('key saved=' + (status && status.tmdb_key_set));
+      if (!status || !status.tmdb_key_set) fails.push('key was not saved');
+    }
+    if (!nav('Library')) { log('FAIL no Library nav 2'); return; }
+    await sleep(800);
+    log('library has key banner=' + text().includes('TMDB API key'));
+    if (text().includes('TMDB API key')) fails.push('key form still on the Library page');
+    if (fails.length) log('FAIL ' + fails.join(', ')); else log('DONE');
+  } catch (e) {
+    log('ERROR ' + (e && e.message ? e.message : e));
+  }
+})();
+"#;
+
 /// Library page version of the on-screen test: tabs, filters and folder tools.
 const UI_P3_TEST_SCRIPT: &str = r#"
 (async () => {
@@ -976,7 +1067,7 @@ fn run_ui_test_if_requested(app: &tauri::App) {
         return;
     }
     let mode = std::env::var("MOONFROS_UITEST").unwrap_or_default();
-    if mode != "1" && mode != "library" && mode != "meta" && mode != "progress" && mode != "search" && mode != "posters" && mode != "profiles" && mode != "shell" && mode != "p3" {
+    if mode != "1" && mode != "library" && mode != "meta" && mode != "progress" && mode != "search" && mode != "posters" && mode != "profiles" && mode != "shell" && mode != "p3" && mode != "home" {
         return;
     }
     let handle = app.handle().clone();
@@ -1002,6 +1093,7 @@ fn run_ui_test_if_requested(app: &tauri::App) {
             "profiles" => UI_PROFILES_TEST_SCRIPT,
             "shell" => UI_SHELL_TEST_SCRIPT,
             "p3" => UI_P3_TEST_SCRIPT,
+            "home" => UI_HOME_TEST_SCRIPT,
             _ => UI_TEST_SCRIPT,
         };
         if let Err(e) = window.eval(script) {
@@ -1011,7 +1103,7 @@ fn run_ui_test_if_requested(app: &tauri::App) {
         }
         let wait = if mode == "meta" {
             90
-        } else if mode == "progress" || mode == "search" || mode == "posters" || mode == "profiles" || mode == "shell" || mode == "p3" {
+        } else if mode == "progress" || mode == "search" || mode == "posters" || mode == "profiles" || mode == "shell" || mode == "p3" || mode == "home" {
             60
         } else {
             30

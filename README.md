@@ -9,11 +9,11 @@ plays exactly as it would in mpv.
 
 ## Status
 
-P3 of the new roadmap — the Library page. Sub-tabs for All, Movies, Series,
-Anime and Needs review; filters for watched, resolution and year; sort by
-title, year, date added, last watched or runtime. Manage folders shows whether
-each drive is online, rescans, removes a folder and cleans up missing files.
-The shell, themes, profiles, posters and search from earlier phases still work.
+P4 of the new roadmap — the Home page. A hero slideshow picks random titles on
+every launch (poster, title, year, runtime, synopsis, Play, More info, slide
+dots, pauses on hover) above rows for Continue watching, Recently added,
+Movies and Episodes. The TMDB key now lives in Settings → Metadata. The library
+tabs, filters, folder tools, themes and profiles from earlier phases still work.
 
 ## Requirements to build
 

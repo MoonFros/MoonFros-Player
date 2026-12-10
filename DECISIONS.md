@@ -346,3 +346,26 @@ back door.
   and app builds 0. On-screen `p3` test exit 0: tabs `All 2|Movies 1|Series 1|
   Anime 1|Needs review 2`, Movies showed 1 card, Anime 1, 4K filter showed
   `0 shown`, Cancel kept 2 cards, and Confirm remove left 0 cards.
+
+## D21 — Home page (P4)
+
+- **Hero** picks up to five entries at random when Home mounts (so every
+  launch reshuffles), shows poster, title, year, runtime and synopsis, and has
+  Play, More info and slide dots. It advances every 8 seconds and pauses while
+  the mouse is over it. Without a saved poster it falls back to a gradient.
+- **Rows:** Continue watching, Recently added, Movies, Episodes. Genres and
+  Top 10 need data the app does not have yet, so they are not shown.
+- **Player lives in the shell now.** Any page can start playback; closing it
+  bumps a counter that makes the Library reload, so Resume is fresh.
+- **More info on Home** moves to the Library page and opens the metadata modal
+  for that item (`pendingInfo` prop).
+- **The TMDB key moved to Settings → Metadata.** The Library page no longer
+  shows a key banner or a key button. The form saves the key and reports it.
+- **Proof.** Web and app builds 0, 28 tests still pass. On-screen `home` test,
+  exit 0: `PICK 1 OF 3 Sousou no Frieren`, 3 slides, slide 2 showed
+  `PICK 2 OF 3 Second Show`, Play opened the player (`open=true`), rows read
+  `Continue watching|Recently added|Movies|Episodes`, the Settings key field
+  saved (`key saved=true`) and the Library no longer had the key banner.
+- **Not looked at on screen.** The Home layout was checked through the DOM, not
+  by eye. The page opens behind the Library route for now, so a screenshot of it
+  needs a click.

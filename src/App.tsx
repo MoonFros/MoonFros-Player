@@ -292,22 +292,25 @@ function Library({
   db,
   dbError,
   profileId,
+  onPlay,
+  playVersion,
+  infoPath,
+  onInfoHandled,
 }: {
   db: DbStatus | null;
   dbError: string | null;
   profileId: number | null;
+  onPlay: (path: string, startSeconds: number) => void;
+  playVersion: number;
+  infoPath: string | null;
+  onInfoHandled: () => void;
 }) {
-  const [play, setPlay] = useState<{ path: string; start: number } | null>(null);
   const [view, setView] = useState<LibraryOverview | null>(null);
   const [busy, setBusy] = useState(false);
   const [report, setReport] = useState<ScanReport | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [pathInput, setPathInput] = useState("");
   const [sample, setSample] = useState<string | null>(null);
-  const [tmdbSet, setTmdbSet] = useState(false);
-  const [showKey, setShowKey] = useState(false);
-  const [keyInput, setKeyInput] = useState("");
-  const [keyBusy, setKeyBusy] = useState(false);
   const [metaPath, setMetaPath] = useState<string | null>(null);
   const [meta, setMeta] = useState<MetadataResult | null>(null);
   const [metaError, setMetaError] = useState<string | null>(null);
@@ -329,37 +332,20 @@ function Library({
     }
   }, []);
 
-  const onPlay = useCallback((path: string, start: number) => {
-    setPlay({ path, start });
-  }, []);
-
   useEffect(() => {
     void reload();
     invoke<string | null>("demo_media_path")
       .then(setSample)
       .catch(() => setSample(null));
-    invoke<MetadataStatus>("metadata_status")
-      .then((s) => {
-        setTmdbSet(s.tmdb_key_set);
-        setShowKey(!s.tmdb_key_set);
-      })
-      .catch(() => {});
-  }, [reload, profileId]);
+  }, [reload, profileId, playVersion]);
 
-  async function saveKey() {
-    setKeyBusy(true);
-    try {
-      await invoke("set_tmdb_key", { key: keyInput });
-      setTmdbSet(true);
-      setShowKey(false);
-      setKeyInput("");
-      setError(null);
-    } catch (e) {
-      setError(String(e));
-    } finally {
-      setKeyBusy(false);
-    }
-  }
+  useEffect(() => {
+    if (!infoPath) return;
+    void openInfo(infoPath);
+    onInfoHandled();
+    // openInfo is stable enough for this one-shot request.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [infoPath]);
 
   async function openInfo(path: string) {
     setMetaPath(path);
@@ -507,28 +493,9 @@ function Library({
     (e) => e.kind !== "movie" && e.kind !== "episode" && !continuing.has(e.id)
   );
 
-  if (play) {
-    return (
-      <Player
-        path={play.path}
-        start={play.start}
-        onClose={() => {
-          setPlay(null);
-          void reload();
-        }}
-      />
-    );
-  }
-
   return (
     <div className="mx-auto max-w-6xl space-y-5">
           <div className="flex flex-wrap items-center gap-2">
-          <button
-            onClick={() => setShowKey(true)}
-            className="rounded-lg border border-[var(--mf-line-2)] px-3 py-1.5 text-xs text-[var(--mf-text-2)] transition hover:bg-[var(--mf-hover)]"
-          >
-            TMDB key{tmdbSet ? " ✓" : ""}
-          </button>
           <button
             onClick={addFolder}
             className="rounded-lg bg-[var(--mf-accent)] px-3 py-1.5 text-xs font-medium text-[var(--mf-accent-ink)] transition hover:bg-[var(--mf-accent-2)]"
@@ -551,40 +518,6 @@ function Library({
             </button>
           )}
         </div>
-
-          {showKey && (
-            <section className="rounded-xl border border-[var(--mf-line-2)] bg-[var(--mf-panel-2)] p-4">
-              <h2 className="text-sm font-semibold text-[var(--mf-text)]">
-                TMDB API key (optional)
-              </h2>
-              <p className="mt-1 text-xs leading-relaxed text-[var(--mf-text-3)]">
-                Anime uses AniList and needs no key. Movies use TMDB. The key is
-                saved in your local database, never in the project files.
-              </p>
-              <div className="mt-2 flex gap-2">
-                <input
-                  type="password"
-                  value={keyInput}
-                  onChange={(e) => setKeyInput(e.target.value)}
-                  placeholder="Paste your TMDB v3 API key"
-                  className="min-w-0 flex-1 rounded-lg border border-[var(--mf-line)] bg-[var(--mf-input)] px-3 py-2 font-mono text-xs text-[var(--mf-text-2)] outline-none focus:border-[var(--mf-accent)]"
-                />
-                <button
-                  onClick={saveKey}
-                  disabled={keyBusy || !keyInput.trim()}
-                  className="rounded-lg bg-[var(--mf-accent)] px-3 py-2 text-xs font-medium text-[var(--mf-accent-ink)] transition hover:bg-[var(--mf-accent-2)] disabled:cursor-not-allowed disabled:opacity-40"
-                >
-                  {keyBusy ? "Saving…" : "Save key"}
-                </button>
-                <button
-                  onClick={() => setShowKey(false)}
-                  className="rounded-lg border border-[var(--mf-line-2)] px-3 py-2 text-xs text-[var(--mf-text-2)] transition hover:bg-[var(--mf-hover)]"
-                >
-                  Skip
-                </button>
-              </div>
-            </section>
-          )}
 
           <section className="rounded-xl border border-[var(--mf-line)] bg-[var(--mf-panel)] p-4">
             <div className="flex flex-wrap gap-2">
@@ -1204,56 +1137,192 @@ function PageTitle({ title, note }: { title: string; note: string }) {
   );
 }
 
+function shuffle<T>(items: T[]): T[] {
+  const out = items.slice();
+  for (let i = out.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [out[i], out[j]] = [out[j], out[i]];
+  }
+  return out;
+}
+
+function HomeRow({
+  title,
+  entries,
+  onPlay,
+}: {
+  title: string;
+  entries: LibEntry[];
+  onPlay: (path: string, start: number) => void;
+}) {
+  if (entries.length === 0) return null;
+  return (
+    <section>
+      <h3 className="text-sm font-semibold text-[var(--mf-text)]">{title}</h3>
+      <div className="mt-2 flex gap-3 overflow-x-auto pb-2">
+        {entries.map((e) => (
+          <button
+            key={e.id}
+            onClick={() => onPlay(e.path, resumeAt(e))}
+            className="w-44 shrink-0 overflow-hidden rounded-lg border border-[var(--mf-line)] bg-[var(--mf-panel)] text-left transition hover:border-[var(--mf-accent)]/60"
+          >
+            <div className="relative flex aspect-video items-center justify-center overflow-hidden bg-gradient-to-br from-[#1b2340] to-[#0a0d17]">
+              {e.meta_poster ? (
+                <img
+                  src={e.meta_poster}
+                  alt=""
+                  className="absolute inset-0 h-full w-full object-cover opacity-80"
+                  referrerPolicy="no-referrer"
+                />
+              ) : (
+                <span className="text-lg text-white/25">
+                  {(e.meta_title ?? e.title ?? "?").slice(0, 1).toUpperCase()}
+                </span>
+              )}
+              {resumeAt(e) > 0 && (
+                <div className="absolute bottom-0 left-0 h-1 bg-[var(--mf-accent)]" style={{ width: `${Math.min(100, (e.position_ms / Math.max(1, e.duration_ms)) * 100)}%` }} />
+              )}
+            </div>
+            <div className="truncate p-2 text-xs text-[var(--mf-text-2)]">
+              {e.meta_title ?? e.title ?? e.relative_path}
+            </div>
+          </button>
+        ))}
+      </div>
+    </section>
+  );
+}
+
 function HomePage({
   profileId,
+  onPlay,
+  onInfo,
   onGo,
 }: {
   profileId: number | null;
+  onPlay: (path: string, start: number) => void;
+  onInfo: (path: string) => void;
   onGo: (page: Page) => void;
 }) {
   const [view, setView] = useState<LibraryOverview | null>(null);
+  const [picks, setPicks] = useState<LibEntry[]>([]);
+  const [slide, setSlide] = useState(0);
+  const [paused, setPaused] = useState(false);
+
   useEffect(() => {
     invoke<LibraryOverview>("library_overview")
-      .then(setView)
+      .then((v) => {
+        setView(v);
+        setPicks(shuffle(v.entries).slice(0, 5));
+        setSlide(0);
+      })
       .catch(() => setView(null));
   }, [profileId]);
+
+  const count = picks.length;
+  useEffect(() => {
+    if (paused || count < 2) return;
+    const id = window.setInterval(() => setSlide((s) => (s + 1) % count), 8000);
+    return () => window.clearInterval(id);
+  }, [paused, count]);
+
   const entries = view?.entries ?? [];
+  const hero = picks[slide] ?? null;
   const resume = entries.filter((e) => resumeAt(e) > 0);
-  return (
-    <div className="mx-auto max-w-6xl space-y-5">
-      <div>
+  const recent = entries
+    .slice()
+    .sort((a, b) => b.added_at.localeCompare(a.added_at))
+    .slice(0, 12);
+  const movies = entries.filter((e) => e.kind === "movie");
+  const episodes = entries.filter((e) => e.kind === "episode");
+
+  if (entries.length === 0) {
+    return (
+      <div className="mx-auto max-w-6xl space-y-4">
         <h2 className="text-2xl font-semibold">Home</h2>
-        <p className="mt-1 text-xs text-[var(--mf-text-3)]">
-          A short look at your library. The hero slideshow and rows arrive in P4.
-        </p>
+        <p className="text-sm text-[var(--mf-text-3)]">Your library is empty.</p>
+        <button
+          onClick={() => onGo("library")}
+          className="rounded-lg bg-[var(--mf-accent)] px-4 py-2 text-xs font-medium text-[var(--mf-accent-ink)]"
+        >
+          Open Library
+        </button>
       </div>
-      <div className="flex flex-wrap gap-2">
-        <Stat label="folders" value={view?.folders.length ?? 0} />
-        <Stat label="files" value={view?.files ?? 0} />
-        <Stat label="movies" value={view?.movies ?? 0} />
-        <Stat label="episodes" value={view?.episodes ?? 0} />
-      </div>
-      <section className="rounded-xl border border-[var(--mf-line)] bg-[var(--mf-panel)] p-4">
-        <h3 className="text-sm font-semibold text-[var(--mf-text)]">Continue watching</h3>
-        {resume.length === 0 ? (
-          <p className="mt-2 text-xs text-[var(--mf-text-3)]">Nothing to resume.</p>
-        ) : (
-          <ul className="mt-2 space-y-1">
-            {resume.map((e) => (
-              <li key={e.id} className="flex items-center gap-3 text-xs text-[var(--mf-text-2)]">
-                <span className="min-w-0 flex-1 truncate">{e.title}</span>
-                <span className="font-mono text-[var(--mf-text-3)]">{clock(resumeAt(e))}</span>
-              </li>
-            ))}
-          </ul>
-        )}
-      </section>
-      <button
-        onClick={() => onGo("library")}
-        className="rounded-lg bg-[var(--mf-accent)] px-4 py-2 text-xs font-medium text-[var(--mf-accent-ink)]"
-      >
-        Open Library
-      </button>
+    );
+  }
+
+  return (
+    <div className="mx-auto max-w-6xl space-y-6">
+      {hero && (
+        <section
+          title="Hero"
+          onMouseEnter={() => setPaused(true)}
+          onMouseLeave={() => setPaused(false)}
+          className="relative overflow-hidden rounded-xl border border-[var(--mf-line)] bg-[var(--mf-panel)]"
+        >
+          <div className="relative flex min-h-[240px] items-end">
+            {hero.meta_poster ? (
+              <img
+                src={hero.meta_poster}
+                alt=""
+                className="absolute inset-0 h-full w-full object-cover opacity-40"
+                referrerPolicy="no-referrer"
+              />
+            ) : (
+              <div className="absolute inset-0 bg-gradient-to-br from-[#1b2340] to-[#0a0d17]" />
+            )}
+            <div className="relative w-full bg-gradient-to-t from-black/70 to-transparent p-6">
+              <div className="font-mono text-[11px] uppercase tracking-widest text-white/50">
+                Pick {slide + 1} of {count}
+              </div>
+              <h2 className="mt-1 max-w-xl text-2xl font-semibold text-white">
+                {hero.meta_title ?? hero.title ?? hero.relative_path}
+              </h2>
+              <p className="mt-1 text-xs text-white/60">
+                {[hero.meta_year ?? hero.year, hero.duration_ms > 0 ? clock(hero.duration_ms / 1000) : null, hero.meta_provider]
+                  .filter(Boolean)
+                  .join(" · ")}
+              </p>
+              {hero.meta_overview && (
+                <p className="mt-2 max-w-xl text-xs leading-relaxed text-white/55">
+                  {hero.meta_overview.length > 220 ? `${hero.meta_overview.slice(0, 220)}…` : hero.meta_overview}
+                </p>
+              )}
+              <div className="mt-4 flex flex-wrap gap-2">
+                <button
+                  onClick={() => onPlay(hero.path, resumeAt(hero))}
+                  className="rounded-lg bg-[var(--mf-accent)] px-4 py-2 text-xs font-medium text-[var(--mf-accent-ink)] transition hover:bg-[var(--mf-accent-2)]"
+                >
+                  Play
+                </button>
+                <button
+                  onClick={() => onInfo(hero.path)}
+                  className="rounded-lg border border-white/25 px-4 py-2 text-xs text-white/80 transition hover:bg-white/10"
+                >
+                  More info
+                </button>
+              </div>
+              {count > 1 && (
+                <div className="mt-4 flex gap-1.5">
+                  {picks.map((p, i) => (
+                    <button
+                      key={p.id}
+                      title={`Slide ${i + 1}`}
+                      onClick={() => setSlide(i)}
+                      className={`h-1.5 w-6 rounded-full transition ${i === slide ? "bg-[var(--mf-accent)]" : "bg-white/25"}`}
+                    />
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        </section>
+      )}
+
+      <HomeRow title="Continue watching" entries={resume} onPlay={onPlay} />
+      <HomeRow title="Recently added" entries={recent} onPlay={onPlay} />
+      <HomeRow title="Movies" entries={movies} onPlay={onPlay} />
+      <HomeRow title="Episodes" entries={episodes} onPlay={onPlay} />
     </div>
   );
 }
@@ -1337,6 +1406,32 @@ function SettingsPage({
   db: DbStatus | null;
   dbError: string | null;
 }) {
+  const [tmdbSet, setTmdbSet] = useState(false);
+  const [keyInput, setKeyInput] = useState("");
+  const [keyBusy, setKeyBusy] = useState(false);
+  const [keyMsg, setKeyMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    invoke<MetadataStatus>("metadata_status")
+      .then((s) => setTmdbSet(s.tmdb_key_set))
+      .catch(() => {});
+  }, []);
+
+  async function saveKey() {
+    setKeyBusy(true);
+    setKeyMsg(null);
+    try {
+      await invoke("set_tmdb_key", { key: keyInput });
+      setTmdbSet(true);
+      setKeyInput("");
+      setKeyMsg("Key saved.");
+    } catch (e) {
+      setKeyMsg(String(e));
+    } finally {
+      setKeyBusy(false);
+    }
+  }
+
   return (
     <div className="mx-auto max-w-6xl space-y-4">
       <PageTitle
@@ -1377,6 +1472,34 @@ function SettingsPage({
         </div>
       </section>
       <section className="rounded-xl border border-[var(--mf-line)] bg-[var(--mf-panel)] p-4">
+        <h3 className="text-sm font-semibold text-[var(--mf-text)]">Metadata</h3>
+        <p className="mt-2 text-xs leading-relaxed text-[var(--mf-text-3)]">
+          Anime uses AniList and needs no key. Movies use TMDB. The key is saved
+          in your local database, never in the project files.
+        </p>
+        <div className="mt-3 flex flex-wrap gap-2">
+          <input
+            type="password"
+            title="TMDB key"
+            value={keyInput}
+            onChange={(e) => setKeyInput(e.target.value)}
+            placeholder={tmdbSet ? "A key is saved; paste a new one to replace it" : "Paste your TMDB v3 API key"}
+            className="min-w-0 flex-1 rounded-lg border border-[var(--mf-line)] bg-[var(--mf-input)] px-3 py-2 font-mono text-xs text-[var(--mf-text-2)] outline-none focus:border-[var(--mf-accent)]"
+          />
+          <button
+            onClick={() => void saveKey()}
+            disabled={keyBusy || !keyInput.trim()}
+            className="rounded-lg bg-[var(--mf-accent)] px-3 py-2 text-xs font-medium text-[var(--mf-accent-ink)] transition hover:bg-[var(--mf-accent-2)] disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            {keyBusy ? "Saving…" : "Save key"}
+          </button>
+        </div>
+        <p className="mt-2 text-[11px] text-[var(--mf-text-4)]">
+          {keyMsg ?? (tmdbSet ? "A TMDB key is set." : "No TMDB key yet. Anime matching still works.")}
+        </p>
+      </section>
+
+      <section className="rounded-xl border border-[var(--mf-line)] bg-[var(--mf-panel)] p-4">
         <h3 className="text-sm font-semibold text-[var(--mf-text)]">Storage</h3>
         <p className="mt-2 break-all font-mono text-[11px] text-[var(--mf-text-3)]">
           {dbError ? `database error: ${dbError}` : db ? `${db.path} · schema v${db.schema_version}` : "no database yet"}
@@ -1394,6 +1517,13 @@ function Shell() {
   const [activeId, setActiveId] = useState<number | null>(null);
   const [db, setDb] = useState<DbStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [play, setPlay] = useState<{ path: string; start: number } | null>(null);
+  const [playCount, setPlayCount] = useState(0);
+  const [pendingInfo, setPendingInfo] = useState<string | null>(null);
+
+  const openPlayer = useCallback((path: string, start: number) => {
+    setPlay({ path, start });
+  }, []);
 
   const loadProfiles = useCallback(async () => {
     try {
@@ -1466,6 +1596,19 @@ function Shell() {
 
   const current = PAGES.find((p) => p.id === page) ?? PAGES[1];
 
+  if (play) {
+    return (
+      <Player
+        path={play.path}
+        start={play.start}
+        onClose={() => {
+          setPlay(null);
+          setPlayCount((n) => n + 1);
+        }}
+      />
+    );
+  }
+
   return (
     <div className="flex h-full bg-[var(--mf-bg)] text-[var(--mf-text)]">
       <aside
@@ -1535,9 +1678,27 @@ function Shell() {
         )}
         <main className="flex-1 overflow-auto px-6 py-5">
           {page === "library" && (
-            <Library db={db} dbError={error} profileId={activeId} />
+            <Library
+              db={db}
+              dbError={error}
+              profileId={activeId}
+              onPlay={openPlayer}
+              playVersion={playCount}
+              infoPath={pendingInfo}
+              onInfoHandled={() => setPendingInfo(null)}
+            />
           )}
-          {page === "home" && <HomePage profileId={activeId} onGo={go} />}
+          {page === "home" && (
+            <HomePage
+              profileId={activeId}
+              onPlay={openPlayer}
+              onInfo={(path) => {
+                setPendingInfo(path);
+                go("library");
+              }}
+              onGo={go}
+            />
+          )}
           {page === "history" && <HistoryPage profileId={activeId} />}
           {page === "list" && <MyListPage />}
           {page === "recap" && <RecapPage profileId={activeId} />}
