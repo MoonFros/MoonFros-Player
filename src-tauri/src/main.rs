@@ -46,6 +46,10 @@ fn main() {
             player::player_seek,
             player::player_set_volume,
             player::player_set_rect,
+            player::player_skip,
+            player::player_track_select,
+            player::player_track_memory,
+            library::next_episode_get,
             player::parse_media,
             player::demo_media_path,
             player::ui_test_log,
@@ -790,6 +794,118 @@ const UI_SHELL_TEST_SCRIPT: &str = r#"
 })();
 "#;
 
+/// P7 on-screen test: chapter skips, track memory, next episode and badges.
+const UI_P7_TEST_SCRIPT: &str = r#"
+(async () => {
+  const inv = window.__TAURI_INTERNALS__.invoke;
+  const log = (m) => inv('ui_test_log', { message: String(m) }).catch(() => {});
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const buttons = () => Array.from(document.querySelectorAll('button'));
+  const click = (text) => {
+    const b = buttons().find((e) => (e.textContent || '').trim() === text);
+    if (!b) return false;
+    b.click();
+    return true;
+  };
+  const nav = (label) => {
+    const b = buttons().find((e) => e.getAttribute('title') === label);
+    if (!b) return false;
+    b.click();
+    return true;
+  };
+  const text = () => (document.body.innerText || '').replace(/\s+/g, ' ');
+  const setInput = (el, value) => {
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+    setter.call(el, String(value));
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+  };
+  const fails = [];
+  try {
+    let ready = false;
+    for (let i = 0; i < 120 && !ready; i++) {
+      await sleep(250);
+      ready = nav('Library');
+    }
+    if (!ready) { log('FAIL no Library nav'); return; }
+    await sleep(1200);
+    const folder = window.__MF_TEST_FOLDER;
+    const input = document.querySelector('input:not([type]), input[type=text]');
+    if (input && folder) { setInput(input, folder); await sleep(200); }
+    let scanned = false;
+    for (let i = 0; i < 20 && !scanned; i++) { scanned = click('Scan folder'); await sleep(300); }
+    if (!scanned) { log('FAIL no Scan folder'); return; }
+    await sleep(3000);
+    const page = text();
+    log('badges=' + ((page.match(/1080p/g) || []).length) + ' cards');
+    if (!page.includes('1080p')) fails.push('no quality badge on the cards');
+    const first = Array.from(document.querySelectorAll('.group')).find((c) => (c.getAttribute('title') || '').includes('- 01'));
+    if (!first) { log('FAIL no episode 01 card'); return; }
+    first.querySelector('button').click();
+    let st = null;
+    for (let i = 0; i < 60; i++) {
+      await sleep(300);
+      st = await inv('player_status').catch(() => null);
+      if (st && st.duration > 1) break;
+    }
+    if (!st) { log('FAIL no player status'); return; }
+    log('open: intro=' + JSON.stringify(st.intro) + ' credits=' + JSON.stringify(st.credits));
+    log('open: quality=' + JSON.stringify(st.quality) + ' audio=' + JSON.stringify(st.audio.map((t) => t.lang + (t.selected ? '*' : ''))));
+    if (!st.intro) fails.push('no intro chapter found');
+    if (!st.credits) fails.push('no credits chapter found');
+    if (st.audio.length !== 2) fails.push('expected 2 audio tracks');
+    if (!st.quality.includes('1080p')) fails.push('player has no 1080p badge');
+    let skipped = false;
+    for (let i = 0; i < 20 && !skipped; i++) { skipped = click('Skip Intro'); await sleep(300); }
+    if (!skipped) fails.push('no Skip Intro button');
+    await sleep(900);
+    st = await inv('player_status');
+    log('after skip intro position=' + st.position.toFixed(2) + ' intro ends at ' + (st.intro ? st.intro.end : '?'));
+    if (skipped && st.position < 1.7) fails.push('skip intro did not move past 2s');
+
+    // Switch to the Japanese track, which the app should remember for this show.
+    const audio = document.querySelector('select[title="Audio track"]');
+    if (!audio) fails.push('no audio picker');
+    else {
+      const jpn = Array.from(audio.options).find((o) => o.textContent.toUpperCase().startsWith('JPN'));
+      if (!jpn) fails.push('no JPN audio option');
+      else {
+        const setter = Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, 'value').set;
+        setter.call(audio, jpn.value);
+        audio.dispatchEvent(new Event('change', { bubbles: true }));
+        await sleep(900);
+        st = await inv('player_status');
+        const sel = st.audio.find((t) => t.selected) || {};
+        log('selected audio=' + sel.lang);
+        if (sel.lang !== 'jpn') fails.push('audio switch did not take');
+      }
+    }
+
+    let overlay = '';
+    for (let i = 0; i < 40; i++) {
+      await sleep(400);
+      if (text().includes('Up next')) { overlay = text(); break; }
+    }
+    log('overlay=' + overlay.slice(-220));
+    if (!overlay) fails.push('no next episode overlay after the file ended');
+    if (overlay && !overlay.includes('Watch credits')) fails.push('overlay has no Watch credits');
+    if (overlay && !overlay.includes('Cancel')) fails.push('overlay has no Cancel');
+    if (!click('Play next')) fails.push('no Play next button');
+    await sleep(2500);
+    st = await inv('player_status');
+    log('next file=' + st.path);
+    if (!st.path.includes('- 02')) fails.push('the next episode did not open');
+    const selLang = (st.audio.find((t) => t.selected) || {}).lang;
+    log('memory audio on next file=' + selLang);
+    if (selLang !== 'jpn') fails.push('track memory was not applied to the next episode');
+    if (!click('Close')) fails.push('no Close button');
+    await sleep(800);
+    if (fails.length) log('FAIL ' + fails.join(', ')); else log('DONE');
+  } catch (e) {
+    log('ERROR ' + (e && e.message ? e.message : e));
+  }
+})();
+"#;
+
 /// P6 on-screen test: Recap month and year totals match the sessions in the DB.
 const UI_P6_TEST_SCRIPT: &str = r#"
 (async () => {
@@ -869,7 +985,8 @@ const UI_P6_TEST_SCRIPT: &str = r#"
     log('recap page=' + page.slice(-420));
     if (!page.includes('By year')) fails.push('no year section');
     if (!page.includes('By month')) fails.push('no month section');
-    if (!page.includes(history.length + ' sessions total')) fails.push('page session count is wrong');
+    if (!page.includes('total watch time')) fails.push('no total watch time pill');
+    if (!page.includes(history.length + ' sessions')) fails.push('page session count is wrong');
     const months = ['January','February','March','April','May','June','July','August','September','October','November','December'];
     const now = new Date();
     const monthName = months[now.getMonth()] + ' ' + now.getFullYear();
@@ -1269,7 +1386,7 @@ fn run_ui_test_if_requested(app: &tauri::App) {
         return;
     }
     let mode = std::env::var("MOONFROS_UITEST").unwrap_or_default();
-    if mode != "1" && mode != "library" && mode != "meta" && mode != "progress" && mode != "search" && mode != "posters" && mode != "profiles" && mode != "shell" && mode != "p3" && mode != "home" && mode != "p5" && mode != "p6" {
+    if mode != "1" && mode != "library" && mode != "meta" && mode != "progress" && mode != "search" && mode != "posters" && mode != "profiles" && mode != "shell" && mode != "p3" && mode != "home" && mode != "p5" && mode != "p6" && mode != "p7" {
         return;
     }
     let handle = app.handle().clone();
@@ -1298,6 +1415,7 @@ fn run_ui_test_if_requested(app: &tauri::App) {
             "home" => UI_HOME_TEST_SCRIPT,
             "p5" => UI_P5_TEST_SCRIPT,
             "p6" => UI_P6_TEST_SCRIPT,
+            "p7" => UI_P7_TEST_SCRIPT,
             _ => UI_TEST_SCRIPT,
         };
         if let Err(e) = window.eval(script) {
@@ -1307,7 +1425,7 @@ fn run_ui_test_if_requested(app: &tauri::App) {
         }
         let wait = if mode == "meta" {
             90
-        } else if mode == "progress" || mode == "search" || mode == "posters" || mode == "profiles" || mode == "shell" || mode == "p3" || mode == "home" || mode == "p5" || mode == "p6" {
+        } else if mode == "progress" || mode == "search" || mode == "posters" || mode == "profiles" || mode == "shell" || mode == "p3" || mode == "home" || mode == "p5" || mode == "p6" || mode == "p7" {
             60
         } else {
             30

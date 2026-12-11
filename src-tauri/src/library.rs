@@ -57,6 +57,39 @@ pub struct LibEntry {
     pub watched_at: Option<String>,
     pub rating: Option<i64>,
     pub in_list: bool,
+    /// Short quality labels for the card: 4K, 1080p, 720p, HDR, Dual Audio.
+    pub quality: Vec<String>,
+    pub width: i64,
+    pub height: i64,
+}
+
+/// Human-readable quality labels from a file's size and filename.
+pub fn quality_badges(width: i64, height: i64, tags: &[String], audio_tracks: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let has = |needle: &str| tags.iter().any(|t| t.eq_ignore_ascii_case(needle));
+    if width >= 3800 || height >= 2000 {
+        out.push("4K".to_string());
+    } else if width >= 1900 || height >= 1060 {
+        out.push("1080p".to_string());
+    } else if width >= 1260 || height >= 700 {
+        out.push("720p".to_string());
+    } else if width == 0 && height == 0 {
+        // No probe data yet: fall back to the resolution tag in the filename.
+        if has("2160p") || has("4K") {
+            out.push("4K".to_string());
+        } else if has("1080p") {
+            out.push("1080p".to_string());
+        } else if has("720p") {
+            out.push("720p".to_string());
+        }
+    }
+    if has("HDR") || has("HDR10") || has("DV") {
+        out.push("HDR".to_string());
+    }
+    if audio_tracks > 1 || has("Dual Audio") {
+        out.push("Dual Audio".to_string());
+    }
+    out
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -331,7 +364,8 @@ pub(crate) fn overview(conn: &Connection) -> Result<LibraryOverview, String> {
                         sh.title, sh.year, sh.overview, sh.poster_path, sh.provider,
                         COALESCE(pp.position_ms, 0), COALESCE(pp.duration_ms, 0),
                         COALESCE(pp.watched, 0), pp.updated_at,
-                        ra.value, ml.id IS NOT NULL
+                        ra.value, ml.id IS NOT NULL,
+                        COALESCE(fi.width, 0), COALESCE(fi.height, 0)
                  FROM media_items mi
                  JOIN file_identities fi ON fi.media_item_id = mi.id AND fi.missing = 0
                  JOIN library_folders lf ON lf.id = mi.library_folder_id
@@ -375,12 +409,16 @@ pub(crate) fn overview(conn: &Connection) -> Result<LibraryOverview, String> {
                     watched_at: r.get(20)?,
                     rating: r.get(21)?,
                     in_list: r.get::<_, i64>(22)? != 0,
+                    quality: Vec::new(),
+                    width: r.get::<_, i64>(23)?,
+                    height: r.get::<_, i64>(24)?,
                 })
             })
             .map_err(|e| e.to_string())?;
         for row in rows {
             let mut entry = row.map_err(|e| e.to_string())?;
             entry.tags = moonfros_core::parse_path(&entry.path).tags();
+            entry.quality = quality_badges(entry.width, entry.height, &entry.tags, 0);
             entries.push(entry);
         }
     }
@@ -692,6 +730,71 @@ pub(crate) fn cleanup_missing(conn: &Connection) -> Result<(i64, i64), String> {
         )
         .map_err(|e| e.to_string())? as i64;
     Ok((files, items))
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct NextEpisode {
+    pub path: String,
+    pub title: String,
+    pub season: i64,
+    pub episode: i64,
+}
+
+/// The next episode of the show that `path` belongs to, if one is in the library.
+pub(crate) fn next_episode(conn: &Connection, path: &str) -> Result<Option<NextEpisode>, String> {
+    let entries = overview(conn)?.entries;
+    let Some(cur) = entries.iter().find(|e| e.path == path) else {
+        return Ok(None);
+    };
+    if cur.kind != "episode" {
+        return Ok(None);
+    }
+    // Anime files often have no season; treat those as season 0 and fall back
+    // to the absolute episode number.
+    let number_of = |e: &LibEntry| -> (i64, i64) {
+        let season = e.season.unwrap_or(0);
+        let episode = e.episode.or(e.absolute).unwrap_or(0);
+        (season, episode)
+    };
+    let current = number_of(cur);
+    if current.1 == 0 {
+        return Ok(None);
+    }
+    let mut best: Option<&LibEntry> = None;
+    for e in &entries {
+        if e.path == path || e.kind != "episode" || e.title != cur.title {
+            continue;
+        }
+        let key = number_of(e);
+        if key.1 == 0 || key <= current {
+            continue;
+        }
+        let better = match best {
+            None => true,
+            Some(b) => key < number_of(b),
+        };
+        if better {
+            best = Some(e);
+        }
+    }
+    Ok(best.map(|e| NextEpisode {
+        path: e.path.clone(),
+        title: e.meta_title.clone().unwrap_or_else(|| e.title.clone()),
+                    season: e.season.unwrap_or(0),
+            episode: e.episode.or(e.absolute).unwrap_or(0),
+    }))
+}
+
+#[tauri::command]
+pub fn next_episode_get(
+    state: tauri::State<'_, crate::storage::Database>,
+    path: String,
+) -> Result<Option<NextEpisode>, String> {
+    let conn = state
+        .conn
+        .lock()
+        .map_err(|_| "database lock was poisoned".to_string())?;
+    next_episode(&conn, &path)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1403,6 +1506,40 @@ mod tests {
         assert_eq!(overview(&conn).unwrap().entries[0].rating, Some(-1));
 
         assert_eq!(set_rating(&conn, &path, 0).unwrap(), None);
+    }
+
+    #[test]
+    fn next_episode_follows_the_season_order() {
+        let dir = TempDir::new("next_ep");
+        touch(dir.path(), "[SubsPlease] Sousou no Frieren - 01 (1080p).mkv");
+        touch(dir.path(), "[SubsPlease] Sousou no Frieren - 02 (1080p).mkv");
+        touch(dir.path(), "[SubsPlease] Sousou no Frieren - 03 (1080p).mkv");
+        touch(dir.path(), "The.Matrix.1999.1080p.BluRay.x264-GROUP.mkv");
+        let mut conn = db();
+        scan(&mut conn, dir.path()).unwrap();
+        let entries = overview(&conn).unwrap().entries;
+        let ep1 = entries.iter().find(|e| e.title.contains("Frieren") && e.episode == Some(1)).unwrap();
+        let ep3 = entries.iter().find(|e| e.title.contains("Frieren") && e.episode == Some(3)).unwrap();
+        let movie = entries.iter().find(|e| e.kind == "movie").unwrap();
+
+        let next = next_episode(&conn, &ep1.path).unwrap().expect("a next episode");
+        assert_eq!(next.episode, 2);
+        assert!(next.path.contains("- 02"));
+        assert!(next_episode(&conn, &ep3.path).unwrap().is_none());
+        assert!(next_episode(&conn, &movie.path).unwrap().is_none());
+    }
+
+    #[test]
+    fn quality_badges_read_size_and_tags() {
+        let tags = vec!["1080p".to_string(), "HDR".to_string(), "Dual Audio".to_string()];
+        assert_eq!(quality_badges(1920, 1080, &tags, 1), vec!["1080p", "HDR", "Dual Audio"]);
+        assert_eq!(quality_badges(3840, 2160, &[], 2), vec!["4K", "Dual Audio"]);
+        assert_eq!(quality_badges(1280, 720, &[], 1), vec!["720p"]);
+        assert_eq!(
+            quality_badges(0, 0, &["2160p".to_string()], 1),
+            vec!["4K"]
+        );
+        assert!(quality_badges(0, 0, &[], 1).is_empty());
     }
 
     #[test]

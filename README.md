@@ -9,11 +9,12 @@ plays exactly as it would in mpv.
 
 ## Status
 
-P6 of the new roadmap — the Recap page. It shows watch time for the active
-profile: total time, sessions and titles, then bars per year and per month.
-The numbers come from the same session table as Recently Watched. My List,
-ratings, grouped history, the Home page, library tabs, settings key, themes and
-profiles from earlier phases still work.
+P7 of the new roadmap — player extras. The player reads chapter markers to show
+Skip Intro and Skip Credits, remembers the audio and subtitle language per show,
+counts down to the next episode with Watch credits and Cancel, and shows quality
+badges (4K, 1080p, 720p, HDR, Dual Audio) on cards and in the player. The Recap
+page, My List, ratings, grouped history, the Home page, library tabs, settings
+key, themes and profiles from earlier phases still work.
 
 ## Requirements to build
 

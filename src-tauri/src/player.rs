@@ -45,6 +45,35 @@ pub struct PlayerStatus {
     pub dropped: i64,
     /// Human-readable badges derived from the Phase 1 filename parser.
     pub tags: Vec<String>,
+    /// 4K / 1080p / 720p / HDR / Dual Audio, from the video size, tracks and name.
+    pub quality: Vec<String>,
+    pub chapters: Vec<Chapter>,
+    /// Intro and credits ranges found from chapter titles.
+    pub intro: Option<TimeRange>,
+    pub credits: Option<TimeRange>,
+    pub audio: Vec<Track>,
+    pub subtitle: Vec<Track>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Chapter {
+    pub index: i64,
+    pub title: String,
+    pub start: f64,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct TimeRange {
+    pub start: f64,
+    pub end: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Track {
+    pub id: i64,
+    pub lang: String,
+    pub title: String,
+    pub selected: bool,
 }
 
 impl Default for PlayerStatus {
@@ -69,8 +98,91 @@ impl Default for PlayerStatus {
             hwdec: String::new(),
             dropped: 0,
             tags: Vec::new(),
+            quality: Vec::new(),
+            chapters: Vec::new(),
+            intro: None,
+            credits: None,
+            audio: Vec::new(),
+            subtitle: Vec::new(),
         }
     }
+}
+
+fn all_chapters(api: &MpvApi, mpv: mpv::MpvHandle) -> Vec<Chapter> {
+    let count = api.get_i64(mpv, "chapter-list/count").unwrap_or(0);
+    let mut out = Vec::new();
+    for index in 0..count {
+        let Some(start) = api.get_f64(mpv, &format!("chapter-list/{index}/time")) else {
+            continue;
+        };
+        out.push(Chapter {
+            index,
+            title: api
+                .get_string(mpv, &format!("chapter-list/{index}/title"))
+                .unwrap_or_default(),
+            start,
+        });
+    }
+    out
+}
+
+fn tracks_of(api: &MpvApi, mpv: mpv::MpvHandle, kind: &str) -> Vec<Track> {
+    let count = api.get_i64(mpv, "track-list/count").unwrap_or(0);
+    let mut out = Vec::new();
+    for index in 0..count {
+        if api
+            .get_string(mpv, &format!("track-list/{index}/type"))
+            .as_deref()
+            != Some(kind)
+        {
+            continue;
+        }
+        out.push(Track {
+            id: api
+                .get_i64(mpv, &format!("track-list/{index}/id"))
+                .unwrap_or(0),
+            lang: api
+                .get_string(mpv, &format!("track-list/{index}/lang"))
+                .unwrap_or_default(),
+            title: api
+                .get_string(mpv, &format!("track-list/{index}/title"))
+                .unwrap_or_default(),
+            selected: api
+                .get_string(mpv, &format!("track-list/{index}/selected"))
+                .map(|v| v == "yes")
+                .unwrap_or(false),
+        });
+    }
+    out
+}
+
+fn title_matches(title: &str, words: &[&str]) -> bool {
+    let lower = title.to_lowercase();
+    words.iter().any(|w| lower.trim().starts_with(w))
+}
+
+/// Finds the intro and credits chapters and turns them into skip ranges.
+fn find_ranges(chapters: &[Chapter], duration: f64) -> (Option<TimeRange>, Option<TimeRange>) {
+    let end_of = |i: usize| -> f64 {
+        chapters
+            .get(i + 1)
+            .map(|c| c.start)
+            .unwrap_or(duration)
+            .max(chapters[i].start + 1.0)
+    };
+    let mut intro = None;
+    let mut credits = None;
+    for (i, c) in chapters.iter().enumerate() {
+        if intro.is_none() && title_matches(&c.title, &["intro", "opening", "op", "opening"]) {
+            intro = Some(TimeRange { start: c.start, end: end_of(i) });
+        }
+        if credits.is_none()
+            && title_matches(&c.title, &["credits", "ending", "outro", "ed "])
+        {
+            credits = Some(TimeRange { start: c.start, end: duration.max(c.start) });
+        }
+    }
+    (intro, credits)
 }
 
 /// The Phase 1 parser output, flattened for JSON.
@@ -140,7 +252,7 @@ fn status_for(session: &Session) -> PlayerStatus {
         parsed.title.clone()
     };
 
-    PlayerStatus {
+    let mut status = PlayerStatus {
         open: true,
         path: session.path.clone(),
         title,
@@ -165,8 +277,35 @@ fn status_for(session: &Session) -> PlayerStatus {
         audio_codec: api.get_string(mpv, "audio-codec").unwrap_or_default(),
         hwdec: api.get_string(mpv, "hwdec-current").unwrap_or_default(),
         dropped: api.get_i64(mpv, "frame-drop-count").unwrap_or(0),
-        tags: tags_for(&session.path),
-    }
+        tags: {
+            let tags = tags_for(&session.path);
+            tags
+        },
+        quality: Vec::new(),
+        chapters: Vec::new(),
+        intro: None,
+        credits: None,
+        audio: Vec::new(),
+        subtitle: Vec::new(),
+    };
+    let tags = tags_for(&session.path);
+    let audio = tracks_of(api, mpv, "audio");
+    let subtitle = tracks_of(api, mpv, "sub");
+    let chapters = all_chapters(api, mpv);
+    let (intro, credits) = find_ranges(&chapters, status.duration);
+    status.quality = crate::library::quality_badges(
+        status.width,
+        status.height,
+        &tags,
+        audio.len(),
+    );
+    status.tags = tags;
+    status.chapters = chapters;
+    status.intro = intro;
+    status.credits = credits;
+    status.audio = audio;
+    status.subtitle = subtitle;
+    status
 }
 
 /// Opens `path` in the player, replacing anything already loaded.
@@ -333,6 +472,134 @@ pub fn player_set_volume(volume: f64) -> Result<PlayerStatus, String> {
     session
         .api
         .set_property(session.mpv, "volume", &format!("{value:.0}"))?;
+    Ok(status_for(session))
+}
+
+const TRACK_MEMORY_PREFIX: &str = "track_memory:";
+
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+struct TrackMemory {
+    audio: Option<String>,
+    sub: Option<String>,
+}
+
+fn show_key(path: &str) -> String {
+    let parsed = moonfros_core::parse_path(path);
+    if parsed.title.is_empty() {
+        parsed.file_name
+    } else {
+        parsed.title
+    }
+}
+
+/// Seeks past the intro or the credits chapter.
+#[tauri::command]
+pub fn player_skip(kind: String) -> Result<PlayerStatus, String> {
+    let guard = SESSION
+        .lock()
+        .map_err(|_| "player lock was poisoned".to_string())?;
+    let Some(session) = guard.as_ref() else {
+        return Ok(PlayerStatus::default());
+    };
+    let status = status_for(session);
+    let range = if kind == "credits" {
+        status.credits.clone()
+    } else {
+        status.intro.clone()
+    };
+    let Some(range) = range else {
+        return Err(format!("this file has no {kind} chapter"));
+    };
+    session
+        .api
+        .run_command(session.mpv, &["seek", &format!("{:.3}", range.end), "absolute"])?;
+    Ok(status_for(session))
+}
+
+/// Switches the audio or subtitle track and remembers the language for this show.
+#[tauri::command]
+pub fn player_track_select(
+    state: tauri::State<'_, crate::storage::Database>,
+    kind: String,
+    id: i64,
+) -> Result<PlayerStatus, String> {
+    let guard = SESSION
+        .lock()
+        .map_err(|_| "player lock was poisoned".to_string())?;
+    let Some(session) = guard.as_ref() else {
+        return Ok(PlayerStatus::default());
+    };
+    let property = if kind == "sub" { "sid" } else { "aid" };
+    let value = if id <= 0 { "no".to_string() } else { id.to_string() };
+    session.api.set_property(session.mpv, property, &value)?;
+    let status = status_for(session);
+    if id <= 0 {
+        return Ok(status);
+    }
+
+    let tracks = if kind == "sub" {
+        &status.subtitle
+    } else {
+        &status.audio
+    };
+    let Some(lang) = tracks.iter().find(|t| t.id == id).map(|t| t.lang.clone()) else {
+        return Ok(status);
+    };
+    if lang.is_empty() {
+        return Ok(status);
+    }
+    let conn = state
+        .conn
+        .lock()
+        .map_err(|_| "database lock was poisoned".to_string())?;
+    let setting = format!("{TRACK_MEMORY_PREFIX}{}", show_key(&session.path));
+    let mut memory: TrackMemory = crate::providers::get_setting(&conn, &setting)?
+        .and_then(|v| serde_json::from_str(&v).ok())
+        .unwrap_or_default();
+    if kind == "sub" {
+        memory.sub = Some(lang);
+    } else {
+        memory.audio = Some(lang);
+    }
+    let json = serde_json::to_string(&memory).map_err(|e| e.to_string())?;
+    crate::providers::set_setting(&conn, &setting, &json)?;
+    Ok(status)
+}
+
+/// Applies the remembered audio and subtitle languages after a file opens.
+#[tauri::command]
+pub fn player_track_memory(
+    state: tauri::State<'_, crate::storage::Database>,
+) -> Result<PlayerStatus, String> {
+    let guard = SESSION
+        .lock()
+        .map_err(|_| "player lock was poisoned".to_string())?;
+    let Some(session) = guard.as_ref() else {
+        return Ok(PlayerStatus::default());
+    };
+    let conn = state
+        .conn
+        .lock()
+        .map_err(|_| "database lock was poisoned".to_string())?;
+    let setting = format!("{TRACK_MEMORY_PREFIX}{}", show_key(&session.path));
+    let memory: TrackMemory = crate::providers::get_setting(&conn, &setting)?
+        .and_then(|v| serde_json::from_str(&v).ok())
+        .unwrap_or_default();
+    let status = status_for(session);
+    if let Some(lang) = memory.audio {
+        if let Some(t) = status.audio.iter().find(|t| t.lang == lang) {
+            session
+                .api
+                .set_property(session.mpv, "aid", &t.id.to_string())?;
+        }
+    }
+    if let Some(lang) = memory.sub {
+        if let Some(t) = status.subtitle.iter().find(|t| t.lang == lang) {
+            session
+                .api
+                .set_property(session.mpv, "sid", &t.id.to_string())?;
+        }
+    }
     Ok(status_for(session))
 }
 

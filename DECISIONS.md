@@ -413,3 +413,37 @@ back door.
   `By year 2026 10 s · 2 sessions`, `By month December 2026 10 s · 2 sessions`.
 - **Not checked:** a real library with many months of history; the buckets were
   proven with two sessions in the same month only.
+
+## D24 — Player extras (P7)
+
+- **Chapters and tracks come from plain mpv properties.** `chapter-list/count`,
+  `chapter-list/{i}/time|title` and the same for `track-list` give the data
+  without the node API, so no new unsafe code and no new symbols.
+- **Intro and credits are chapter titles.** A chapter whose title starts with
+  intro/op/opening is the intro; its end is the next chapter's start. A chapter
+  starting with credits/ending/outro/ed is the credits; the skip goes to the end
+  of the file. Skip buttons only show when such a chapter exists.
+- **Track memory** is a setting per show (`track_memory:<parsed title>`) holding
+  the chosen audio and subtitle languages as JSON. The player applies it after
+  open and retries for a few seconds, because tracks appear after the file
+  loads. Changing a track saves the language, not the track id.
+- **Next episode** is a library command: the same parsed title, same season, the
+  lowest number above the current one. Anime files without a season use the
+  absolute episode number and season 0.
+- **Quality badges** (4K, 1080p, 720p, HDR, Dual Audio) come from the video size
+  and track count while playing, and from the resolution tag in the filename on
+  cards until the scanner probes size. They sit on the card poster and in the
+  player bar.
+- **Recap pill fix:** total watch time now has its own pill with the value first
+  (`10 s total watch time` style: value then label), and sessions have another.
+- **Proof.** 34 app tests (new: next episode order, quality badges), 217 core
+  tests, web and app builds 0. Test media built with ffmpeg: 3 chapters
+  (Intro 0–2 s, Episode 2–4.4 s, Credits 4.4–5.76 s) and two audio tracks
+  (eng, jpn). On-screen `p7` test exit 0: card badge `1080p`, `intro=0..2`,
+  `credits=4.4..5.758`, audio `eng*,jpn`, Skip Intro moved to 3.17 s, the audio
+  picker switched to jpn, the end of file showed `Up next: … E02 · playing in
+  10s` with Play next / Watch credits / Cancel, Play next opened episode 02, and
+  it started on the jpn track from memory.
+- **Not checked:** subtitles (the sample has no subtitle track), the auto
+  countdown reaching zero, Cancel and Watch credits behaviour, and skip ranges
+  from real Blu-ray chapters.

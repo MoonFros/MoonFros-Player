@@ -98,6 +98,9 @@ type LibEntry = {
   watched_at: string | null;
   rating: number | null;
   in_list: boolean;
+  quality: string[];
+  width: number;
+  height: number;
 };
 
 type SortKey = "title" | "year" | "added" | "runtime" | "last";
@@ -131,7 +134,18 @@ type PlayerStatus = {
   hwdec: string;
   dropped: number;
   tags: string[];
+  quality: string[];
+  chapters: Chapter[];
+  intro: TimeRange | null;
+  credits: TimeRange | null;
+  audio: Track[];
+  subtitle: Track[];
 };
+
+type Chapter = { index: number; title: string; start: number };
+type TimeRange = { start: number; end: number };
+type Track = { id: number; lang: string; title: string; selected: boolean };
+type NextEpisode = { path: string; title: string; season: number; episode: number };
 
 type DbStatus = {
   path: string;
@@ -183,7 +197,7 @@ function Badge({ children }: { children: string }) {
   );
 }
 
-function Stat({ label, value }: { label: string; value: number }) {
+function Stat({ label, value }: { label: string; value: number | string }) {
   return (
     <span className="rounded-lg border border-[var(--mf-line)] bg-[var(--mf-panel)] px-3 py-1.5 text-[11px] text-[var(--mf-text-3)]">
       <span className="text-[var(--mf-text)]">{value}</span> {label}
@@ -247,6 +261,18 @@ function EntryCard({
                 ? "▶ Watched"
                 : "▶ Play"}
           </span>
+          {entry.quality.length > 0 && (
+            <div className="absolute left-1.5 top-1.5 flex flex-wrap gap-1">
+              {entry.quality.map((q) => (
+                <span
+                  key={q}
+                  className="rounded bg-black/70 px-1.5 py-0.5 text-[9px] font-medium uppercase tracking-wide text-white/90"
+                >
+                  {q}
+                </span>
+              ))}
+            </div>
+          )}
           {percent > 0 && !entry.watched && (
             <div
               className="absolute bottom-0 left-0 h-1 bg-[var(--mf-accent)]"
@@ -813,7 +839,7 @@ function Library({
           )}
 
           <p className="break-all text-[11px] text-[var(--mf-text-4)]">
-            P6 — Recap: watch time by year and by month.{" "}
+            P7 — Player extras: chapter skips, track memory, next episode.{" "}
             {dbError
               ? `database error: ${dbError}`
               : db
@@ -914,10 +940,12 @@ function Player({
   path,
   start,
   onClose,
+  onNext,
 }: {
   path: string;
   start: number;
   onClose: () => void;
+  onNext: (path: string) => void;
 }) {
   const surfaceRef = useRef<HTMLDivElement>(null);
   const [status, setStatus] = useState<PlayerStatus | null>(null);
@@ -930,6 +958,9 @@ function Player({
   const resumed = useRef(false);
   const endedSaved = useRef(false);
   const session = useRef<number | null>(null);
+  const [next, setNext] = useState<NextEpisode | null>(null);
+  const [countdown, setCountdown] = useState(10);
+  const askedNext = useRef(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -955,6 +986,21 @@ function Player({
             setStatus(s);
             lastStatus.current = s;
             openRef.current = true;
+            // Tracks appear a moment after the file opens, so retry briefly.
+            void (async () => {
+              for (let i = 0; i < 20 && !cancelled; i++) {
+                const m = await invoke<PlayerStatus>("player_track_memory").catch(() => null);
+                if (cancelled || !m || !m.open) return;
+                setStatus(m);
+                if (m.audio.length > 0 || m.subtitle.length > 0) {
+                  // One more pass now that the tracks exist, to apply the match.
+                  const applied = await invoke<PlayerStatus>("player_track_memory").catch(() => null);
+                  if (!cancelled && applied && applied.open) setStatus(applied);
+                  return;
+                }
+                await new Promise((r) => setTimeout(r, 250));
+              }
+            })();
             invoke<number | null>("history_start", { path })
               .then((id) => {
                 if (!cancelled) session.current = id;
@@ -1011,6 +1057,7 @@ function Player({
       cancelled = true;
       cancelAnimationFrame(raf);
       window.clearInterval(timer);
+      askedNext.current = false;
       observer.disconnect();
       openRef.current = false;
       const last = lastStatus.current;
@@ -1030,6 +1077,35 @@ function Player({
       invoke("player_close").catch(() => {});
     };
   }, [path, start]);
+
+  // Ask for the next episode once the file ends, then count down to it.
+  useEffect(() => {
+    if (!status?.ended || askedNext.current) return;
+    askedNext.current = true;
+    invoke<NextEpisode | null>("next_episode_get", { path })
+      .then((n) => {
+        if (n) {
+          setNext(n);
+          setCountdown(10);
+        }
+      })
+      .catch(() => {});
+  }, [status?.ended, path]);
+
+  useEffect(() => {
+    if (!next) return;
+    const id = window.setInterval(() => {
+      setCountdown((c) => {
+        if (c <= 1) {
+          window.clearInterval(id);
+          onNext(next.path);
+          return 0;
+        }
+        return c - 1;
+      });
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [next, onNext]);
 
   const duration = status?.duration ?? 0;
   const position = dragPos ?? status?.position ?? 0;
@@ -1072,6 +1148,27 @@ function Player({
       .catch((e) => setError(String(e)));
   }
 
+  async function skip(kind: "intro" | "credits") {
+    try {
+      setStatus(await invoke<PlayerStatus>("player_skip", { kind }));
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+
+  async function selectTrack(kind: "audio" | "sub", id: number) {
+    try {
+      setStatus(await invoke<PlayerStatus>("player_track_select", { kind, id }));
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+
+  function trackName(t: Track): string {
+    const lang = t.lang ? t.lang.toUpperCase() : "Track";
+    return t.title ? `${lang} · ${t.title}` : lang;
+  }
+
   function changeVolume(value: number) {
     invoke<PlayerStatus>("player_set_volume", { volume: value })
       .then(setStatus)
@@ -1089,6 +1186,9 @@ function Player({
             {status?.title || "Loading…"}
           </div>
           <div className="ml-2 flex flex-wrap gap-1">
+            {(status?.quality ?? []).map((t) => (
+              <Badge key={`q-${t}`}>{t}</Badge>
+            ))}
             {tags.map((t) => (
               <Badge key={t}>{t}</Badge>
             ))}
@@ -1105,6 +1205,58 @@ function Player({
             )}
           </div>
         </div>
+
+        {(status?.intro || status?.credits) && (
+          <div className="mt-2 flex flex-wrap gap-2">
+            {status.intro && (
+              <button
+                onClick={() => void skip("intro")}
+                className="rounded-lg border border-[var(--mf-line-2)] bg-[var(--mf-hover)] px-3 py-1.5 text-xs text-[var(--mf-text)] transition hover:bg-[var(--mf-active)]"
+              >
+                Skip Intro
+              </button>
+            )}
+            {status.credits && (
+              <button
+                onClick={() => void skip("credits")}
+                className="rounded-lg border border-[var(--mf-line-2)] bg-[var(--mf-hover)] px-3 py-1.5 text-xs text-[var(--mf-text)] transition hover:bg-[var(--mf-active)]"
+              >
+                Skip Credits
+              </button>
+            )}
+          </div>
+        )}
+
+        {next && status?.ended && (
+          <div className="mt-2 flex flex-wrap items-center gap-3 rounded-lg border border-[var(--mf-line)] bg-[var(--mf-hover)] px-3 py-2">
+            <span className="text-xs text-[var(--mf-text-2)]">
+              Up next: {next.title}{" "}
+              {next.season > 0 ? `S${pad(next.season)}E${pad(next.episode)}` : `E${pad(next.episode)}`} · playing in{" "}
+              {countdown}s
+            </span>
+            <button
+              onClick={() => onNext(next.path)}
+              className="rounded-lg bg-[var(--mf-accent)] px-3 py-1 text-xs font-medium text-[var(--mf-accent-ink)]"
+            >
+              Play next
+            </button>
+            <button
+              onClick={() => {
+                setNext(null);
+                void skip("credits");
+              }}
+              className="rounded-lg border border-[var(--mf-line-2)] px-3 py-1 text-xs text-[var(--mf-text-2)] transition hover:bg-[var(--mf-active)]"
+            >
+              Watch credits
+            </button>
+            <button
+              onClick={() => setNext(null)}
+              className="rounded-lg border border-[var(--mf-line-2)] px-3 py-1 text-xs text-[var(--mf-text-2)] transition hover:bg-[var(--mf-active)]"
+            >
+              Cancel
+            </button>
+          </div>
+        )}
 
         {error && (
           <p className="mt-2 rounded-md border border-red-500/30 bg-red-950/30 px-2 py-1 text-xs text-red-300">
@@ -1151,6 +1303,35 @@ function Player({
             onChange={(e) => changeVolume(Number(e.target.value))}
             className="w-24 accent-[var(--mf-accent)]"
           />
+          {status && status.audio.length > 0 && (
+            <select
+              title="Audio track"
+              value={status.audio.find((t) => t.selected)?.id ?? 0}
+              onChange={(e) => void selectTrack("audio", Number(e.target.value))}
+              className="max-w-36 rounded-lg border border-[var(--mf-line)] bg-[var(--mf-panel)] px-2 py-1.5 text-[11px] text-[var(--mf-text-2)] outline-none"
+            >
+              {status.audio.map((t) => (
+                <option key={t.id} value={t.id}>
+                  {trackName(t)}
+                </option>
+              ))}
+            </select>
+          )}
+          {status && status.subtitle.length > 0 && (
+            <select
+              title="Subtitle track"
+              value={status.subtitle.find((t) => t.selected)?.id ?? 0}
+              onChange={(e) => void selectTrack("sub", Number(e.target.value))}
+              className="max-w-36 rounded-lg border border-[var(--mf-line)] bg-[var(--mf-panel)] px-2 py-1.5 text-[11px] text-[var(--mf-text-2)] outline-none"
+            >
+              <option value={0}>Subtitles: off</option>
+              {status.subtitle.map((t) => (
+                <option key={t.id} value={t.id}>
+                  {trackName(t)}
+                </option>
+              ))}
+            </select>
+          )}
           <button
             onClick={() => void closePlayer()}
             className="rounded-lg border border-[var(--mf-line-2)] px-3 py-1.5 text-xs text-[var(--mf-text-2)] transition hover:bg-[var(--mf-hover)]"
@@ -1683,8 +1864,8 @@ function RecapPage({ profileId }: { profileId: number | null }) {
       ) : (
         <>
           <div className="flex flex-wrap gap-2">
-            <Stat label={watchTime(recap.total_seconds)} value={recap.total_sessions} />
-            <Stat label="sessions total" value={recap.total_sessions} />
+            <Stat label="total watch time" value={watchTime(recap.total_seconds)} />
+            <Stat label="sessions" value={recap.total_sessions} />
             <Stat label="titles watched" value={recap.titles} />
             <Stat label="years with sessions" value={recap.years.length} />
           </div>
@@ -1906,6 +2087,7 @@ function Shell() {
           setPlay(null);
           setPlayCount((n) => n + 1);
         }}
+        onNext={(nextPath) => setPlay({ path: nextPath, start: 0 })}
       />
     );
   }
