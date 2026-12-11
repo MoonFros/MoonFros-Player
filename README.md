@@ -9,12 +9,12 @@ plays exactly as it would in mpv.
 
 ## Status
 
-P7 of the new roadmap — player extras. The player reads chapter markers to show
-Skip Intro and Skip Credits, remembers the audio and subtitle language per show,
-counts down to the next episode with Watch credits and Cancel, and shows quality
-badges (4K, 1080p, 720p, HDR, Dual Audio) on cards and in the player. The Recap
-page, My List, ratings, grouped history, the Home page, library tabs, settings
-key, themes and profiles from earlier phases still work.
+P8 of the new roadmap — first run. A fresh install opens a four-step wizard:
+profile name, first folder with a scan, optional TMDB key, then Finish. It runs
+once and is remembered. Empty pages (Home, Library, Recently Watched, My List,
+Recap) say what to do next and link to the page that does it. The player
+extras, Recap, My List, ratings, grouped history, Home, settings key, themes and
+profiles from earlier phases still work.
 
 ## Requirements to build
 

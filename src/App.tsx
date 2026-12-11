@@ -25,6 +25,8 @@ type FolderInfo = {
   online: boolean;
 };
 
+type OnboardingStatus = { complete: boolean };
+
 type Profile = {
   id: number;
   name: string;
@@ -349,6 +351,7 @@ function Library({
   playVersion,
   infoPath,
   onInfoHandled,
+  onGo,
 }: {
   db: DbStatus | null;
   dbError: string | null;
@@ -357,6 +360,7 @@ function Library({
   playVersion: number;
   infoPath: string | null;
   onInfoHandled: () => void;
+  onGo: (page: Page) => void;
 }) {
   const [view, setView] = useState<LibraryOverview | null>(null);
   const [busy, setBusy] = useState(false);
@@ -798,12 +802,12 @@ function Library({
           )}
 
           {entries.length === 0 ? (
-            <section className="rounded-xl border border-dashed border-[var(--mf-line-2)] bg-[var(--mf-panel-2)] p-8 text-center">
-              <p className="text-sm text-[var(--mf-text-2)]">No files in the library yet.</p>
-              <p className="mt-1 text-xs text-[var(--mf-text-4)]">
-                Press “Add folder…” and pick a folder of video files.
-              </p>
-            </section>
+            <EmptyState
+              title="No files in the library yet."
+              note="Add a folder of video files in Settings, then come back and scan it."
+              action="Open Settings"
+              onAction={() => onGo("settings")}
+            />
           ) : (
             <>
               {sorted.length === 0 && (
@@ -839,7 +843,7 @@ function Library({
           )}
 
           <p className="break-all text-[11px] text-[var(--mf-text-4)]">
-            P7 — Player extras: chapter skips, track memory, next episode.{" "}
+            P8 — First-run wizard and friendly empty pages.{" "}
             {dbError
               ? `database error: ${dbError}`
               : db
@@ -1389,6 +1393,243 @@ function paintLook(look: Appearance) {
   document.documentElement.style.setProperty("--mf-accent-2", preset.hover);
 }
 
+function EmptyState({
+  title,
+  note,
+  action,
+  onAction,
+}: {
+  title: string;
+  note: string;
+  action?: string;
+  onAction?: () => void;
+}) {
+  return (
+    <section
+      data-empty="1"
+      className="rounded-xl border border-dashed border-[var(--mf-line-2)] bg-[var(--mf-panel-2)] p-8 text-center"
+    >
+      <p className="text-sm text-[var(--mf-text-2)]">{title}</p>
+      <p className="mt-1 text-xs text-[var(--mf-text-4)]">{note}</p>
+      {action && onAction && (
+        <button
+          onClick={onAction}
+          className="mt-3 rounded-lg bg-[var(--mf-accent)] px-4 py-2 text-xs font-medium text-[var(--mf-accent-ink)] transition hover:bg-[var(--mf-accent-2)]"
+        >
+          {action}
+        </button>
+      )}
+    </section>
+  );
+}
+
+const WIZARD_STEPS = ["Profile", "Folder", "Metadata", "Finish"];
+
+function Wizard({
+  profiles,
+  onDone,
+}: {
+  profiles: Profile[];
+  onDone: () => void;
+}) {
+  const [step, setStep] = useState(0);
+  const [name, setName] = useState(profiles.find((p) => p.active)?.name ?? "Me");
+  const [folder, setFolder] = useState("");
+  const [key, setKey] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [scanNote, setScanNote] = useState<string | null>(null);
+  const [keyNote, setKeyNote] = useState<string | null>(null);
+
+  const active = profiles.find((p) => p.active) ?? profiles[0];
+
+  async function saveName() {
+    setError(null);
+    if (!active) return;
+    try {
+      await invoke("profile_rename", { id: active.id, name: name.trim() || "Me" });
+      setStep(1);
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+
+  async function scanFolder() {
+    setError(null);
+    if (!folder.trim()) {
+      setStep(2);
+      return;
+    }
+    setBusy(true);
+    try {
+      const r = await invoke<ScanReport>("library_scan", { path: folder.trim() });
+      setScanNote(`Scanned ${r.files_seen} files and added ${r.added}.`);
+      setBusy(false);
+      setStep(2);
+    } catch (e) {
+      setBusy(false);
+      setError(String(e));
+    }
+  }
+
+  async function saveKey() {
+    setError(null);
+    if (!key.trim()) {
+      setStep(3);
+      return;
+    }
+    setBusy(true);
+    try {
+      await invoke("set_tmdb_key", { key: key.trim() });
+      setKeyNote("TMDB key saved.");
+      setBusy(false);
+      setStep(3);
+    } catch (e) {
+      setBusy(false);
+      setError(String(e));
+    }
+  }
+
+  async function finish() {
+    setError(null);
+    setBusy(true);
+    try {
+      await invoke("onboarding_complete");
+      onDone();
+    } catch (e) {
+      setBusy(false);
+      setError(String(e));
+    }
+  }
+
+  return (
+    <div className="flex h-full items-center justify-center bg-[var(--mf-bg)] px-6 text-[var(--mf-text)]">
+      <div className="w-full max-w-lg rounded-2xl border border-[var(--mf-line)] bg-[var(--mf-panel)] p-6">
+        <div className="flex items-center gap-2">
+          <span className="text-base font-semibold">MoonFros Player</span>
+          <span className="ml-auto text-[11px] text-[var(--mf-text-3)]">
+            Step {step + 1} of {WIZARD_STEPS.length}
+          </span>
+        </div>
+        <div className="mt-3 flex gap-1">
+          {WIZARD_STEPS.map((label, i) => (
+            <div
+              key={label}
+              className={`h-1 flex-1 rounded-full ${i <= step ? "bg-[var(--mf-accent)]" : "bg-[var(--mf-hover)]"}`}
+            />
+          ))}
+        </div>
+
+        {step === 0 && (
+          <div className="mt-5 space-y-3">
+            <h1 className="text-lg font-semibold">Welcome to MoonFros Player</h1>
+            <p className="text-xs text-[var(--mf-text-3)]">
+              Give this profile a name. Its watch progress stays separate from other profiles.
+            </p>
+            <label className="block text-[11px] text-[var(--mf-text-3)]" htmlFor="wizard-name">
+              Profile name
+            </label>
+            <input
+              id="wizard-name"
+              title="Profile name"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              className="w-full rounded-lg border border-[var(--mf-line)] bg-[var(--mf-input)] px-3 py-2 text-sm outline-none focus:border-[var(--mf-accent)]"
+            />
+            <button
+              onClick={() => void saveName()}
+              className="w-full rounded-lg bg-[var(--mf-accent)] px-4 py-2 text-sm font-medium text-[var(--mf-accent-ink)] transition hover:bg-[var(--mf-accent-2)]"
+            >
+              Next
+            </button>
+          </div>
+        )}
+
+        {step === 1 && (
+          <div className="mt-5 space-y-3">
+            <h1 className="text-lg font-semibold">Add your first folder</h1>
+            <p className="text-xs text-[var(--mf-text-3)]">
+              Point at a folder of video files. You can add more folders later in Settings.
+            </p>
+            <input
+              value={folder}
+              onChange={(e) => setFolder(e.target.value)}
+              placeholder="Folder path"
+              title="Folder path"
+              className="w-full rounded-lg border border-[var(--mf-line)] bg-[var(--mf-input)] px-3 py-2 font-mono text-xs outline-none focus:border-[var(--mf-accent)]"
+            />
+            <button
+              onClick={() => void scanFolder()}
+              disabled={busy}
+              className="w-full rounded-lg bg-[var(--mf-accent)] px-4 py-2 text-sm font-medium text-[var(--mf-accent-ink)] transition hover:bg-[var(--mf-accent-2)] disabled:opacity-40"
+            >
+              {busy ? "Scanning…" : "Scan folder"}
+            </button>
+            <button
+              onClick={() => setStep(2)}
+              className="w-full rounded-lg border border-[var(--mf-line-2)] px-4 py-2 text-xs text-[var(--mf-text-2)] transition hover:bg-[var(--mf-hover)]"
+            >
+              Skip for now
+            </button>
+            {scanNote && <p className="text-xs text-[var(--mf-text-3)]">{scanNote}</p>}
+          </div>
+        )}
+
+        {step === 2 && (
+          <div className="mt-5 space-y-3">
+            <h1 className="text-lg font-semibold">Add a TMDB key (optional)</h1>
+            <p className="text-xs text-[var(--mf-text-3)]">
+              A TMDB API key adds posters, years and show details. Without it, files keep their
+              parsed names.
+            </p>
+            <input
+              value={key}
+              onChange={(e) => setKey(e.target.value)}
+              placeholder="TMDB API key"
+              title="TMDB key"
+              className="w-full rounded-lg border border-[var(--mf-line)] bg-[var(--mf-input)] px-3 py-2 font-mono text-xs outline-none focus:border-[var(--mf-accent)]"
+            />
+            <button
+              onClick={() => void saveKey()}
+              disabled={busy}
+              className="w-full rounded-lg bg-[var(--mf-accent)] px-4 py-2 text-sm font-medium text-[var(--mf-accent-ink)] transition hover:bg-[var(--mf-accent-2)] disabled:opacity-40"
+            >
+              {key.trim() ? "Save key" : "Next"}
+            </button>
+            <button
+              onClick={() => setStep(3)}
+              className="w-full rounded-lg border border-[var(--mf-line-2)] px-4 py-2 text-xs text-[var(--mf-text-2)] transition hover:bg-[var(--mf-hover)]"
+            >
+              Skip for now
+            </button>
+          </div>
+        )}
+
+        {step === 3 && (
+          <div className="mt-5 space-y-3">
+            <h1 className="text-lg font-semibold">You are ready</h1>
+            <ul className="space-y-1 text-xs text-[var(--mf-text-3)]">
+              <li>Profile: {name.trim() || "Me"}</li>
+              <li>Folder: {folder.trim() || "none yet, add one in Settings"}</li>
+              <li>TMDB key: {keyNote ? "saved" : "not set"}</li>
+              {scanNote && <li>{scanNote}</li>}
+            </ul>
+            <button
+              onClick={() => void finish()}
+              disabled={busy}
+              className="w-full rounded-lg bg-[var(--mf-accent)] px-4 py-2 text-sm font-medium text-[var(--mf-accent-ink)] transition hover:bg-[var(--mf-accent-2)] disabled:opacity-40"
+            >
+              Finish
+            </button>
+          </div>
+        )}
+
+        {error && <p className="mt-3 text-xs text-red-400">{error}</p>}
+      </div>
+    </div>
+  );
+}
+
 function PageTitle({ title, note }: { title: string; note: string }) {
   return (
     <div>
@@ -1501,13 +1742,12 @@ function HomePage({
     return (
       <div className="mx-auto max-w-6xl space-y-4">
         <h2 className="text-2xl font-semibold">Home</h2>
-        <p className="text-sm text-[var(--mf-text-3)]">Your library is empty.</p>
-        <button
-          onClick={() => onGo("library")}
-          className="rounded-lg bg-[var(--mf-accent)] px-4 py-2 text-xs font-medium text-[var(--mf-accent-ink)]"
-        >
-          Open Library
-        </button>
+        <EmptyState
+          title="Your library is empty."
+          note="Add a folder of video files in Settings and scan it. Then Home fills with your titles."
+          action="Open Settings"
+          onAction={() => onGo("settings")}
+        />
       </div>
     );
   }
@@ -1600,9 +1840,11 @@ function historyGroup(days: number): (typeof HISTORY_GROUPS)[number] {
 function HistoryPage({
   profileId,
   onPlay,
+  onGo,
 }: {
   profileId: number | null;
   onPlay: (path: string, start: number) => void;
+  onGo: (page: Page) => void;
 }) {
   const [rows, setRows] = useState<HistoryEntry[]>([]);
   const load = useCallback(async () => {
@@ -1632,7 +1874,12 @@ function HistoryPage({
         note="Watch sessions for the active profile, newest first."
       />
       {rows.length === 0 ? (
-        <p className="text-sm text-[var(--mf-text-3)]">No watch history for this profile yet.</p>
+        <EmptyState
+          title="No watch history for this profile yet."
+          note="Open the Library and press Play on a file. Its session shows up here."
+          action="Open Library"
+          onAction={() => onGo("library")}
+        />
       ) : (
         HISTORY_GROUPS.map((group) => {
           const items = rows.filter((r) => historyGroup(r.days_ago) === group);
@@ -1677,9 +1924,11 @@ function HistoryPage({
 function MyListPage({
   profileId,
   onPlay,
+  onGo,
 }: {
   profileId: number | null;
   onPlay: (path: string, start: number) => void;
+  onGo: (page: Page) => void;
 }) {
   const [rows, setRows] = useState<ListEntry[]>([]);
   const load = useCallback(async () => {
@@ -1718,7 +1967,12 @@ function MyListPage({
         note="Saved titles for the active profile. Press Add to my list on any item's Info panel."
       />
       {rows.length === 0 ? (
-        <p className="text-sm text-[var(--mf-text-3)]">Nothing saved yet.</p>
+        <EmptyState
+          title="Nothing saved yet."
+          note="Open the Library, press Info on a card and choose Add to my list."
+          action="Open Library"
+          onAction={() => onGo("library")}
+        />
       ) : (
         <ul className="space-y-1">
           {rows.map((r) => (
@@ -1839,7 +2093,13 @@ function RecapBars({
   );
 }
 
-function RecapPage({ profileId }: { profileId: number | null }) {
+function RecapPage({
+  profileId,
+  onGo,
+}: {
+  profileId: number | null;
+  onGo: (page: Page) => void;
+}) {
   const [recap, setRecap] = useState<Recap | null>(null);
   const [failed, setFailed] = useState(false);
   useEffect(() => {
@@ -1860,7 +2120,12 @@ function RecapPage({ profileId }: { profileId: number | null }) {
       ) : !recap ? (
         <p className="text-sm text-[var(--mf-text-3)]">Reading watch time…</p>
       ) : recap.total_sessions === 0 ? (
-        <p className="text-sm text-[var(--mf-text-3)]">No watch sessions for this profile yet.</p>
+        <EmptyState
+          title="No watch sessions for this profile yet."
+          note="Watch something from the Library. Your watch time appears here by month and year."
+          action="Open Library"
+          onAction={() => onGo("library")}
+        />
       ) : (
         <>
           <div className="flex flex-wrap gap-2">
@@ -2002,6 +2267,7 @@ function Shell() {
   const [play, setPlay] = useState<{ path: string; start: number } | null>(null);
   const [playCount, setPlayCount] = useState(0);
   const [pendingInfo, setPendingInfo] = useState<string | null>(null);
+  const [onboarding, setOnboarding] = useState<boolean | null>(null);
 
   const openPlayer = useCallback((path: string, start: number) => {
     setPlay({ path, start });
@@ -2030,6 +2296,12 @@ function Shell() {
         paintLook(l);
       })
       .catch(() => {});
+    // Old on-screen tests start on a fresh data dir; only the P8 tests want the wizard.
+    const testMode = (window as unknown as { __MF_UITEST_MODE?: string }).__MF_UITEST_MODE;
+    const wizardAllowed = !testMode || testMode === "p8" || testMode === "p8e";
+    invoke<OnboardingStatus>("onboarding_status")
+      .then((s) => setOnboarding(!s.complete && wizardAllowed))
+      .catch(() => setOnboarding(false));
     void loadProfiles();
     return () => window.removeEventListener("hashchange", onHash);
   }, [loadProfiles]);
@@ -2077,6 +2349,19 @@ function Shell() {
   }
 
   const current = PAGES.find((p) => p.id === page) ?? PAGES[1];
+
+  if (onboarding && !play) {
+    return (
+      <Wizard
+        profiles={profiles}
+        onDone={() => {
+          setOnboarding(false);
+          void loadProfiles();
+          go("library");
+        }}
+      />
+    );
+  }
 
   if (play) {
     return (
@@ -2169,6 +2454,7 @@ function Shell() {
               playVersion={playCount}
               infoPath={pendingInfo}
               onInfoHandled={() => setPendingInfo(null)}
+              onGo={go}
             />
           )}
           {page === "home" && (
@@ -2183,12 +2469,12 @@ function Shell() {
             />
           )}
           {page === "history" && (
-            <HistoryPage profileId={activeId} onPlay={openPlayer} />
+            <HistoryPage profileId={activeId} onPlay={openPlayer} onGo={go} />
           )}
           {page === "list" && (
-            <MyListPage profileId={activeId} onPlay={openPlayer} />
+            <MyListPage profileId={activeId} onPlay={openPlayer} onGo={go} />
           )}
-          {page === "recap" && <RecapPage profileId={activeId} />}
+          {page === "recap" && <RecapPage profileId={activeId} onGo={go} />}
           {page === "settings" && (
             <SettingsPage look={look} onLook={saveLook} db={db} dbError={error} />
           )}

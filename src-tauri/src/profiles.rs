@@ -98,9 +98,79 @@ pub(crate) fn set_active(conn: &Connection, id: i64) -> Result<(), String> {
     crate::providers::set_setting(conn, ACTIVE_KEY, &id.to_string())
 }
 
+const ONBOARDING_KEY: &str = "onboarding_done";
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OnboardingStatus {
+    pub complete: bool,
+}
+
+/// Renames a profile. Empty names are refused, like on create.
+pub(crate) fn rename(conn: &Connection, id: i64, name: &str) -> Result<Profile, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("the profile name is empty".to_string());
+    }
+    let changed = conn
+        .execute("UPDATE profiles SET name = ?1 WHERE id = ?2", params![name, id])
+        .map_err(|e| e.to_string())?;
+    if changed == 0 {
+        return Err(format!("profile {id} does not exist"));
+    }
+    Ok(Profile {
+        id,
+        name: name.to_string(),
+        is_kids: false,
+        active: id == active_id(conn)?,
+    })
+}
+
+pub(crate) fn onboarding_complete_in(conn: &Connection) -> Result<bool, String> {
+    Ok(crate::providers::get_setting(conn, ONBOARDING_KEY)?.as_deref() == Some("1"))
+}
+
 // ---------------------------------------------------------------------------
 // Tauri commands
 // ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub fn onboarding_status(
+    state: tauri::State<'_, crate::storage::Database>,
+) -> Result<OnboardingStatus, String> {
+    let conn = state
+        .conn
+        .lock()
+        .map_err(|_| "database lock was poisoned".to_string())?;
+    Ok(OnboardingStatus {
+        complete: onboarding_complete_in(&conn)?,
+    })
+}
+
+#[tauri::command]
+pub fn onboarding_complete(
+    state: tauri::State<'_, crate::storage::Database>,
+) -> Result<OnboardingStatus, String> {
+    let conn = state
+        .conn
+        .lock()
+        .map_err(|_| "database lock was poisoned".to_string())?;
+    crate::providers::set_setting(&conn, ONBOARDING_KEY, "1")?;
+    Ok(OnboardingStatus { complete: true })
+}
+
+#[tauri::command]
+pub fn profile_rename(
+    state: tauri::State<'_, crate::storage::Database>,
+    id: i64,
+    name: String,
+) -> Result<Profile, String> {
+    let conn = state
+        .conn
+        .lock()
+        .map_err(|_| "database lock was poisoned".to_string())?;
+    rename(&conn, id, &name)
+}
+
 
 #[tauri::command]
 pub fn profiles_list(
@@ -146,6 +216,25 @@ mod tests {
         conn.pragma_update(None, "foreign_keys", "ON").unwrap();
         moonfros_core::db::migrate(&mut conn).unwrap();
         conn
+    }
+
+    #[test]
+    fn a_profile_can_be_renamed_and_empty_names_are_refused() {
+        let conn = db();
+        let renamed = rename(&conn, 1, "  Sam  ").unwrap();
+        assert_eq!(renamed.name, "Sam");
+        assert!(renamed.active);
+        assert_eq!(list(&conn).unwrap()[0].name, "Sam");
+        assert!(rename(&conn, 1, "   ").is_err());
+        assert!(rename(&conn, 99, "Nobody").is_err());
+    }
+
+    #[test]
+    fn onboarding_starts_open_and_can_be_finished() {
+        let conn = db();
+        assert!(!onboarding_complete_in(&conn).unwrap());
+        crate::providers::set_setting(&conn, ONBOARDING_KEY, "1").unwrap();
+        assert!(onboarding_complete_in(&conn).unwrap());
     }
 
     #[test]

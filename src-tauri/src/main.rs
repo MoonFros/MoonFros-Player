@@ -72,6 +72,9 @@ fn main() {
             profiles::profiles_list,
             profiles::profile_create,
             profiles::profile_set_active,
+            profiles::profile_rename,
+            profiles::onboarding_status,
+            profiles::onboarding_complete,
             providers::metadata_status,
             providers::set_tmdb_key,
             providers::metadata_fetch
@@ -794,6 +797,181 @@ const UI_SHELL_TEST_SCRIPT: &str = r#"
 })();
 "#;
 
+/// P8 on-screen test: the first-run wizard on a fresh data dir.
+const UI_P8_TEST_SCRIPT: &str = r#"
+(async () => {
+  const inv = window.__TAURI_INTERNALS__.invoke;
+  const log = (m) => inv('ui_test_log', { message: String(m) }).catch(() => {});
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const buttons = () => Array.from(document.querySelectorAll('button'));
+  const click = (text) => {
+    const b = buttons().find((e) => (e.textContent || '').trim() === text);
+    if (!b) return false;
+    b.click();
+    return true;
+  };
+  const clickWait = async (text, tries = 20) => {
+    for (let i = 0; i < tries; i++) {
+      if (click(text)) return true;
+      await sleep(300);
+    }
+    return false;
+  };
+  const text = () => (document.body.innerText || '').replace(/\s+/g, ' ');
+  const setByTitle = (title, value, tag = 'input') => {
+    const el = document.querySelector(tag + '[title="' + title + '"]');
+    if (!el) return false;
+    const proto = tag === 'select' ? window.HTMLSelectElement.prototype : window.HTMLInputElement.prototype;
+    const setter = Object.getOwnPropertyDescriptor(proto, 'value').set;
+    setter.call(el, String(value));
+    el.dispatchEvent(new Event(tag === 'select' ? 'change' : 'input', { bubbles: true }));
+    return true;
+  };
+  const fails = [];
+  try {
+    let welcome = false;
+    for (let i = 0; i < 80 && !welcome; i++) {
+      await sleep(250);
+      welcome = text().includes('Welcome to MoonFros Player');
+    }
+    if (!welcome) { log('FAIL no welcome step on a fresh data dir'); return; }
+    log('welcome=' + text().slice(-120));
+    if (!setByTitle('Profile name', 'Sam')) { log('FAIL no profile name field'); return; }
+    await sleep(200);
+    if (!(await clickWait('Next'))) { log('FAIL no Next'); return; }
+    await sleep(700);
+    if (!text().includes('Add your first folder')) { log('FAIL no folder step'); return; }
+    if (!setByTitle('Folder path', window.__MF_TEST_FOLDER)) { log('FAIL no folder field'); return; }
+    await sleep(200);
+    if (!(await clickWait('Scan folder'))) { log('FAIL no Scan folder'); return; }
+    let scanned = false;
+    for (let i = 0; i < 60 && !scanned; i++) {
+      await sleep(400);
+      scanned = text().includes('Scanned') || text().includes('TMDB');
+    }
+    log('after scan=' + text().slice(-160));
+    if (!scanned) fails.push('scan did not finish in the wizard');
+    if (!text().includes('TMDB key')) fails.push('did not advance to the key step');
+    if (!(await clickWait('Skip for now'))) { log('FAIL no Skip for now'); return; }
+    await sleep(600);
+    if (!text().includes('You are ready')) fails.push('no finish step');
+    log('summary=' + text().slice(-200));
+    if (!text().includes('Profile: Sam')) fails.push('wizard summary has the wrong profile');
+    if (!text().includes('Scanned')) fails.push('wizard summary has no scan result');
+    if (!(await clickWait('Finish'))) { log('FAIL no Finish'); return; }
+    await sleep(2500);
+    const page = text();
+    log('after finish=' + page.slice(-200));
+    if (page.includes('Welcome to MoonFros Player')) fails.push('wizard did not close');
+    if (!page.includes('Frieren')) fails.push('library is empty after the wizard scan');
+    const profiles = await inv('profiles_list').catch(() => []);
+    const status = await inv('onboarding_status').catch(() => null);
+    log('profiles=' + JSON.stringify(profiles));
+    log('onboarding=' + JSON.stringify(status));
+    if (!profiles.some((p) => p.name === 'Sam')) fails.push('profile was not renamed');
+    if (!status || !status.complete) fails.push('onboarding was not marked done');
+    if (fails.length) log('FAIL ' + fails.join(', ')); else log('DONE');
+  } catch (e) {
+    log('ERROR ' + (e && e.message ? e.message : e));
+  }
+})();
+"#;
+
+/// P8c on-screen test: a second launch does not show the wizard again.
+const UI_P8KEEP_TEST_SCRIPT: &str = r#"
+(async () => {
+  const inv = window.__TAURI_INTERNALS__.invoke;
+  const log = (m) => inv('ui_test_log', { message: String(m) }).catch(() => {});
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const text = () => (document.body.innerText || '').replace(/\s+/g, ' ');
+  try {
+    await sleep(3500);
+    const page = text();
+    log('second launch=' + page.slice(-180));
+    if (page.includes('Welcome to MoonFros Player')) { log('FAIL the wizard came back'); return; }
+    if (!page.includes('Frieren')) { log('FAIL the library is empty on the second launch'); return; }
+    const status = await inv('onboarding_status').catch(() => null);
+    if (!status || !status.complete) { log('FAIL onboarding was not saved'); return; }
+    log('DONE');
+  } catch (e) {
+    log('ERROR ' + (e && e.message ? e.message : e));
+  }
+})();
+"#;
+
+/// P8b on-screen test: empty pages and their next-action buttons, no folder.
+const UI_P8E_TEST_SCRIPT: &str = r#"
+(async () => {
+  const inv = window.__TAURI_INTERNALS__.invoke;
+  const log = (m) => inv('ui_test_log', { message: String(m) }).catch(() => {});
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const buttons = () => Array.from(document.querySelectorAll('button'));
+  const click = (text) => {
+    const b = buttons().find((e) => (e.textContent || '').trim() === text);
+    if (!b) return false;
+    b.click();
+    return true;
+  };
+  const clickWait = async (text, tries = 20) => {
+    for (let i = 0; i < tries; i++) {
+      if (click(text)) return true;
+      await sleep(300);
+    }
+    return false;
+  };
+  const nav = (label) => {
+    const b = buttons().find((e) => e.getAttribute('title') === label);
+    if (!b) return false;
+    b.click();
+    return true;
+  };
+  const text = () => (document.body.innerText || '').replace(/\s+/g, ' ');
+  const fails = [];
+  try {
+    let welcome = false;
+    for (let i = 0; i < 80 && !welcome; i++) {
+      await sleep(250);
+      welcome = text().includes('Welcome to MoonFros Player');
+    }
+    if (!welcome) { log('FAIL no welcome step'); return; }
+    if (!(await clickWait('Next'))) { log('FAIL no Next'); return; }
+    await sleep(500);
+    if (!(await clickWait('Skip for now'))) { log('FAIL no folder skip'); return; }
+    await sleep(500);
+    if (!(await clickWait('Skip for now'))) { log('FAIL no key skip'); return; }
+    await sleep(500);
+    if (!(await clickWait('Finish'))) { log('FAIL no Finish'); return; }
+    await sleep(2000);
+    log('library empty=' + text().slice(-160));
+    if (!text().includes('No files in the library yet.')) fails.push('library empty text is missing');
+    if (!text().includes('Open Settings')) fails.push('library has no Open Settings button');
+    if (!(await clickWait('Open Settings'))) fails.push('Open Settings did not respond');
+    await sleep(1000);
+    if (!text().includes('Settings')) fails.push('did not open Settings');
+    if (!nav('Home')) { log('FAIL no Home nav'); return; }
+    await sleep(1000);
+    log('home empty=' + text().slice(-140));
+    if (!text().includes('Your library is empty.')) fails.push('home empty text is missing');
+    if (!text().includes('Open Settings')) fails.push('home has no Open Settings button');
+    if (!nav('Recently Watched')) { log('FAIL no history nav'); return; }
+    await sleep(900);
+    if (!text().includes('No watch history for this profile yet.')) fails.push('history empty text is missing');
+    if (!text().includes('Open Library')) fails.push('history has no Open Library button');
+    if (!nav('My List')) { log('FAIL no list nav'); return; }
+    await sleep(900);
+    if (!text().includes('Nothing saved yet.')) fails.push('my list empty text is missing');
+    if (!text().includes('Add to my list')) fails.push('my list does not say the next action');
+    if (!nav('Recap')) { log('FAIL no recap nav'); return; }
+    await sleep(900);
+    if (!text().includes('No watch sessions for this profile yet.')) fails.push('recap empty text is missing');
+    if (!text().includes('Watch time appears here') && !text().includes('Watch something from the Library')) fails.push('recap does not say the next action');
+    if (fails.length) log('FAIL ' + fails.join(', ')); else log('DONE');
+  } catch (e) {
+    log('ERROR ' + (e && e.message ? e.message : e));
+  }
+})();
+"#;
+
 /// P7 on-screen test: chapter skips, track memory, next episode and badges.
 const UI_P7_TEST_SCRIPT: &str = r#"
 (async () => {
@@ -1386,7 +1564,7 @@ fn run_ui_test_if_requested(app: &tauri::App) {
         return;
     }
     let mode = std::env::var("MOONFROS_UITEST").unwrap_or_default();
-    if mode != "1" && mode != "library" && mode != "meta" && mode != "progress" && mode != "search" && mode != "posters" && mode != "profiles" && mode != "shell" && mode != "p3" && mode != "home" && mode != "p5" && mode != "p6" && mode != "p7" {
+    if mode != "1" && mode != "library" && mode != "meta" && mode != "progress" && mode != "search" && mode != "posters" && mode != "profiles" && mode != "shell" && mode != "p3" && mode != "home" && mode != "p5" && mode != "p6" && mode != "p7" && mode != "p8" && mode != "p8e" && mode != "p8keep" {
         return;
     }
     let handle = app.handle().clone();
@@ -1402,6 +1580,8 @@ fn run_ui_test_if_requested(app: &tauri::App) {
             let json = serde_json::to_string(&folder).unwrap_or_else(|_| "\"\"".to_string());
             let _ = window.eval(&format!("window.__MF_TEST_FOLDER = {json};"));
         }
+        let mode_json = serde_json::to_string(&mode).unwrap_or_else(|_| "\"\"".to_string());
+        let _ = window.eval(&format!("window.__MF_UITEST_MODE = {mode_json};"));
         println!("[uitest] injecting {mode} script");
         let script = match mode.as_str() {
             "library" => UI_LIBRARY_TEST_SCRIPT,
@@ -1416,6 +1596,9 @@ fn run_ui_test_if_requested(app: &tauri::App) {
             "p5" => UI_P5_TEST_SCRIPT,
             "p6" => UI_P6_TEST_SCRIPT,
             "p7" => UI_P7_TEST_SCRIPT,
+            "p8" => UI_P8_TEST_SCRIPT,
+            "p8e" => UI_P8E_TEST_SCRIPT,
+            "p8keep" => UI_P8KEEP_TEST_SCRIPT,
             _ => UI_TEST_SCRIPT,
         };
         if let Err(e) = window.eval(script) {
@@ -1425,7 +1608,7 @@ fn run_ui_test_if_requested(app: &tauri::App) {
         }
         let wait = if mode == "meta" {
             90
-        } else if mode == "progress" || mode == "search" || mode == "posters" || mode == "profiles" || mode == "shell" || mode == "p3" || mode == "home" || mode == "p5" || mode == "p6" || mode == "p7" {
+        } else if mode == "progress" || mode == "search" || mode == "posters" || mode == "profiles" || mode == "shell" || mode == "p3" || mode == "home" || mode == "p5" || mode == "p6" || mode == "p7" || mode == "p8" || mode == "p8e" || mode == "p8keep" {
             60
         } else {
             30

@@ -447,3 +447,32 @@ back door.
 - **Not checked:** subtitles (the sample has no subtitle track), the auto
   countdown reaching zero, Cancel and Watch credits behaviour, and skip ranges
   from real Blu-ray chapters.
+
+## D25 — First run and empty pages (P8)
+
+- **One flag, not a table.** `onboarding_done` in `settings` decides whether the
+  wizard shows. Finishing sets it; a second launch reads it and goes straight to
+  the library. Tests can see the flag with `onboarding_status`.
+- **The wizard is four steps:** profile name (renames the default profile), first
+  folder (scans it with the same command the library uses), TMDB key (optional,
+  both the key and the folder steps can be skipped), and a summary with Finish.
+  Every step has a Back-free single path, so there is nothing to get stuck on.
+- **Empty pages name the next action:** Home and Library send the user to
+  Settings with an Open Settings button, History, My List and Recap send them to
+  the Library with an Open Library button, and each says what to do.
+- **UI tests keep working:** the wizard only shows when no UI-test mode is set,
+  or when the mode is `p8`/`p8e`. Older tests start on fresh data dirs and would
+  otherwise block on the welcome screen.
+- **Proof.** 36 app tests (new: rename rules, onboarding flag), 217 core tests,
+  web and app builds 0. Three on-screen runs, all exit 0:
+  - `p8` on a fresh dir: welcome, name Sam, folder typed, Scan folder gave
+    `Scanned 1 files and added 1.`, key skipped, summary read `Profile: Sam`, the
+    library showed the Frieren card, `profiles_list` had `Sam` and
+    `onboarding_status` said `complete: true`.
+  - `p8keep` on the same dir: no wizard, library still filled.
+  - `p8e` on another fresh dir: skipped folder and key, then Library, Home,
+    Recently Watched, My List and Recap all showed their empty text, and the
+    Library's Open Settings button opened Settings.
+- **Not checked:** a wrong folder path in the wizard (the error line was not
+  exercised), a real TMDB key in the wizard, and the wizard being reachable
+  again from Settings (it is not; P9 does not need it).
