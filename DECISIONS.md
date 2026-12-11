@@ -500,6 +500,23 @@ back door.
   history row left 0, `Restored schema v3 with 1 profiles and 1 files.` brought
   the row back (`history after restore=1`) and Recently Watched showed Frieren
   again. Re-run `p8` ends with `profile picker=Sam`.
-- **Not checked:** restoring a backup from an older schema (the migration path
-  is covered by tests but not from the UI), a restore of a large library, and
-  the automatic reload after restore outside test mode.
+- **Not checked:** a restore of a large library, and the automatic reload after
+  restore outside test mode.
+
+## D27 — Old-schema restore, big library and the installer
+
+- **Old backups are migrated on restore.** `an_older_schema_backup_is_migrated_on_restore`
+  builds a real v1 database (only migration 0001, with a folder, a file,
+  progress and a settings row), wraps it in the normal backup container with a
+  `schema_version: 1` header, and restores it into a current app database. The
+  test does not restore: it asserts the header keeps v1, the live file reports
+  `SCHEMA_VERSION` (3), `my_list` and `ratings` now exist, and the old settings
+  row and progress (now stamped with profile 1) survived.
+- **A larger library round-trips.** `a_large_library_survives_a_round_trip`
+  writes 300 items, files and watch sessions, backs up (over 100 KB), deletes
+  everything and restores. Files, items and sessions all come back at 300 and the
+  header reports 300 files. The run takes about 8 s.
+- **The installer ships libmpv.** `bundle.resources` copies `lib/libmpv-2.dll`
+  next to the installed exe, because the app loads it from its own folder.
+- **Not checked:** a restore of a real multi-terabyte library, and a restore that
+  is interrupted halfway.

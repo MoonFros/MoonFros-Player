@@ -82,13 +82,7 @@ pub(crate) fn create_backup(db: &Database, dest: &std::path::Path) -> Result<Bac
             .query_row("SELECT datetime('now')", [], |r| r.get(0))
             .unwrap_or_default(),
     };
-    let header = serde_json::to_string(&info).map_err(|e| e.to_string())?;
-    let mut out = Vec::with_capacity(payload.len() + header.len() + 64);
-    out.extend_from_slice(BACKUP_MAGIC.as_bytes());
-    out.push(b'\n');
-    out.extend_from_slice(header.as_bytes());
-    out.push(b'\n');
-    out.extend_from_slice(&payload);
+    let out = compose_backup(&info, &payload)?;
 
     if let Some(dir) = dest.parent() {
         if !dir.as_os_str().is_empty() && !dir.is_dir() {
@@ -100,6 +94,18 @@ pub(crate) fn create_backup(db: &Database, dest: &std::path::Path) -> Result<Bac
     let mut info = info;
     info.bytes = out.len() as u64;
     Ok(info)
+}
+
+/// Magic line, one JSON header line, then the database bytes.
+fn compose_backup(info: &BackupInfo, payload: &[u8]) -> Result<Vec<u8>, String> {
+    let header = serde_json::to_string(info).map_err(|e| e.to_string())?;
+    let mut out = Vec::with_capacity(payload.len() + header.len() + 64);
+    out.extend_from_slice(BACKUP_MAGIC.as_bytes());
+    out.push(b'\n');
+    out.extend_from_slice(header.as_bytes());
+    out.push(b'\n');
+    out.extend_from_slice(payload);
+    Ok(out)
 }
 
 /// Reads a backup header and payload. Rejects files that are not ours.
@@ -288,6 +294,139 @@ mod tests {
         )
         .unwrap()
             >= 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_older_schema_backup_is_migrated_on_restore() {
+        let dir = temp_dir("older");
+        // A v1 database: only the first migration, with real data in it.
+        let old_path = dir.join("old.db");
+        {
+            let conn = Connection::open(&old_path).unwrap();
+            conn.execute_batch(moonfros_core::db::MIGRATIONS[0].2).unwrap();
+            conn.pragma_update(None, "user_version", 1u32).unwrap();
+            conn.execute_batch(
+                "INSERT INTO settings(key, value) VALUES('marker', 'from v1');
+                 INSERT INTO library_folders (id, path) VALUES (1, 'C:\\Old');
+                 INSERT INTO media_items (id, library_folder_id, kind, title)
+                     VALUES (1, 1, 'movie', 'Old Movie');
+                 INSERT INTO file_identities
+                     (media_item_id, absolute_path, relative_path, size_bytes, mtime_unix)
+                     VALUES (1, 'C:\\Old\\Old.Movie.mkv', 'Old.Movie.mkv', 42, 0);
+                 INSERT INTO playback_progress
+                     (media_item_id, position_ms, duration_ms)
+                     VALUES (1, 90000, 600000);",
+            )
+            .unwrap();
+        }
+        let payload = std::fs::read(&old_path).unwrap();
+        let header = BackupInfo {
+            path: old_path.display().to_string(),
+            bytes: payload.len() as u64,
+            schema_version: 1,
+            profiles: 0,
+            files: 1,
+            created_at: "2025-01-01 00:00:00".to_string(),
+        };
+        let file = dir.join("from-v1.mfb");
+        std::fs::write(&file, compose_backup(&header, &payload).unwrap()).unwrap();
+
+        let db = database(&dir);
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute("DELETE FROM settings WHERE key = 'marker'", [])
+                .unwrap();
+        }
+
+        let restored = restore_backup(&db, &file).unwrap();
+        assert_eq!(restored.schema_version, 1, "the header keeps the old version");
+        let conn = db.conn.lock().unwrap();
+        assert_eq!(
+            db::schema_version(&conn).unwrap(),
+            db::SCHEMA_VERSION,
+            "the restored file is migrated to the current schema"
+        );
+        let tables = db::table_names(&conn).unwrap();
+        assert!(tables.iter().any(|t| t == "my_list"));
+        assert!(tables.iter().any(|t| t == "ratings"));
+        let marker: String = conn
+            .query_row("SELECT value FROM settings WHERE key = 'marker'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(marker, "from v1");
+        let progress: (i64, i64) = conn
+            .query_row(
+                "SELECT profile_id, position_ms FROM playback_progress WHERE media_item_id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(progress, (1, 90000));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_large_library_survives_a_round_trip() {
+        let dir = temp_dir("large");
+        let db = database(&dir);
+        const FILES: i64 = 300;
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO library_folders (id, path) VALUES (1, 'C:\\Big')",
+                [],
+            )
+            .unwrap();
+            for i in 1..=FILES {
+                conn.execute(
+                    "INSERT INTO media_items (id, library_folder_id, kind, title)
+                     VALUES (?1, 1, 'movie', ?2)",
+                    rusqlite::params![i, format!("Title {i}")],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO file_identities
+                        (media_item_id, absolute_path, relative_path, size_bytes, mtime_unix)
+                     VALUES (?1, ?2, ?3, 100, 0)",
+                    rusqlite::params![
+                        i,
+                        format!("C:\\Big\\Title {i}.mkv"),
+                        format!("Title {i}.mkv")
+                    ],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO watch_sessions (media_item_id, seconds_watched)
+                     VALUES (?1, 60)",
+                    rusqlite::params![i],
+                )
+                .unwrap();
+            }
+        }
+        let file = dir.join("big.mfb");
+        let info = create_backup(&db, &file).unwrap();
+        assert_eq!(info.files, FILES);
+        assert!(info.bytes > 100_000, "backup is {} bytes", info.bytes);
+
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute("DELETE FROM watch_sessions", []).unwrap();
+            conn.execute("DELETE FROM file_identities", []).unwrap();
+            conn.execute("DELETE FROM media_items", []).unwrap();
+        }
+        let restored = restore_backup(&db, &file).unwrap();
+        assert_eq!(restored.files, FILES);
+        let conn = db.conn.lock().unwrap();
+        let (files, items, sessions): (i64, i64, i64) = conn
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM file_identities),
+                        (SELECT COUNT(*) FROM media_items),
+                        (SELECT COUNT(*) FROM watch_sessions)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((files, items, sessions), (FILES, FILES, FILES));
         std::fs::remove_dir_all(&dir).ok();
     }
 

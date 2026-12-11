@@ -9,7 +9,7 @@ plays exactly as it would in mpv.
 
 ## Status
 
-P9 of the new roadmap — backup and restore. Settings → Backup saves one file
+P1 to P9 are built. The last phase, P9, is backup and restore. Settings → Backup saves one file
 with the database (library, settings, profiles) behind a checked header.
 Restore verifies the file, swaps the database and reloads the app. The first-run
 wizard, empty pages, player extras, Recap, My List, ratings, grouped history,
