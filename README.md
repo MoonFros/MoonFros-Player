@@ -9,12 +9,11 @@ plays exactly as it would in mpv.
 
 ## Status
 
-P8 of the new roadmap — first run. A fresh install opens a four-step wizard:
-profile name, first folder with a scan, optional TMDB key, then Finish. It runs
-once and is remembered. Empty pages (Home, Library, Recently Watched, My List,
-Recap) say what to do next and link to the page that does it. The player
-extras, Recap, My List, ratings, grouped history, Home, settings key, themes and
-profiles from earlier phases still work.
+P9 of the new roadmap — backup and restore. Settings → Backup saves one file
+with the database (library, settings, profiles) behind a checked header.
+Restore verifies the file, swaps the database and reloads the app. The first-run
+wizard, empty pages, player extras, Recap, My List, ratings, grouped history,
+Home, settings key, themes and profiles from earlier phases still work.
 
 ## Requirements to build
 

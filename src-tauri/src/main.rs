@@ -38,7 +38,9 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             mpv::spike_play,
-            storage::db_status,
+            storage::            db_status,
+            storage::backup_create,
+            storage::backup_restore,
             player::player_open,
             player::player_close,
             player::player_status,
@@ -797,6 +799,112 @@ const UI_SHELL_TEST_SCRIPT: &str = r#"
 })();
 "#;
 
+/// P9 on-screen test: back up, change data, restore, get the old data back.
+const UI_P9_TEST_SCRIPT: &str = r#"
+(async () => {
+  const inv = window.__TAURI_INTERNALS__.invoke;
+  const log = (m) => inv('ui_test_log', { message: String(m) }).catch(() => {});
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const buttons = () => Array.from(document.querySelectorAll('button'));
+  const click = (text) => {
+    const b = buttons().find((e) => (e.textContent || '').trim() === text);
+    if (!b) return false;
+    b.click();
+    return true;
+  };
+  const nav = (label) => {
+    const b = buttons().find((e) => e.getAttribute('title') === label);
+    if (!b) return false;
+    b.click();
+    return true;
+  };
+  const text = () => (document.body.innerText || '').replace(/\s+/g, ' ');
+  const setInput = (el, value) => {
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+    setter.call(el, String(value));
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+  };
+  const setBackupPath = async () => {
+    if (!nav('Settings')) return false;
+    await sleep(900);
+    const input = document.querySelector('input[title="Backup path"]');
+    if (!input) return false;
+    setInput(input, window.__MF_BACKUP_PATH);
+    await sleep(200);
+    return true;
+  };
+  const fails = [];
+  try {
+    let ready = false;
+    for (let i = 0; i < 120 && !ready; i++) {
+      await sleep(250);
+      ready = nav('Library');
+    }
+    if (!ready) { log('FAIL no Library nav'); return; }
+    await sleep(1200);
+    const folder = window.__MF_TEST_FOLDER;
+    const pathInput = document.querySelector('input:not([type]), input[type=text]');
+    if (pathInput && folder) { setInput(pathInput, folder); await sleep(200); }
+    let scanned = false;
+    for (let i = 0; i < 20 && !scanned; i++) { scanned = click('Scan folder'); await sleep(300); }
+    if (!scanned) { log('FAIL no Scan folder'); return; }
+    await sleep(2500);
+    const card = Array.from(document.querySelectorAll('.group')).find((c) => (c.textContent || '').includes('Frieren'));
+    if (!card) { log('FAIL no Frieren card'); return; }
+    card.querySelector('button').click();
+    for (let i = 0; i < 60; i++) {
+      await sleep(300);
+      const s = await inv('player_status').catch(() => null);
+      if (s && s.position > 1.6) break;
+    }
+    if (!click('Close')) { log('FAIL no player Close'); return; }
+    await sleep(1200);
+    const before = await inv('history_list').catch(() => []);
+    log('history before=' + before.length);
+    if (before.length < 1) { log('FAIL no history was recorded'); return; }
+
+    if (!(await setBackupPath())) { log('FAIL no backup path field'); return; }
+    log('backup path=' + window.__MF_BACKUP_PATH);
+    if (!click('Save backup')) { log('FAIL no Save backup'); return; }
+    let saved = false;
+    for (let i = 0; i < 30 && !saved; i++) {
+      await sleep(300);
+      saved = text().includes('Backup saved');
+    }
+    log('saved text=' + (text().match(/Backup saved[^.]*\./) || ['none'])[0]);
+    if (!saved) fails.push('backup was not saved');
+
+    // Change the data: drop every history row.
+    for (const row of before) {
+      await inv('history_remove', { sessionId: row.id }).catch(() => {});
+    }
+    const emptied = await inv('history_list').catch(() => []);
+    log('history after removal=' + emptied.length);
+    if (emptied.length !== 0) fails.push('history was not cleared before the restore');
+
+    if (!(await setBackupPath())) { log('FAIL no backup path field 2'); return; }
+    if (!click('Restore backup')) { log('FAIL no Restore backup'); return; }
+    let restored = false;
+    for (let i = 0; i < 40 && !restored; i++) {
+      await sleep(300);
+      restored = text().includes('Restored');
+    }
+    log('restore text=' + (text().match(/Restored[^.]*\./) || ['none'])[0]);
+    if (!restored) fails.push('restore did not report success');
+    const after = await inv('history_list').catch(() => []);
+    log('history after restore=' + after.length);
+    if (after.length !== before.length) fails.push('restored history does not match');
+    if (!nav('Recently Watched')) { log('FAIL no history nav'); return; }
+    await sleep(1200);
+    log('history page=' + text().slice(-140));
+    if (!text().includes('Frieren')) fails.push('the history page has no restored row');
+    if (fails.length) log('FAIL ' + fails.join(', ')); else log('DONE');
+  } catch (e) {
+    log('ERROR ' + (e && e.message ? e.message : e));
+  }
+})();
+"#;
+
 /// P8 on-screen test: the first-run wizard on a fresh data dir.
 const UI_P8_TEST_SCRIPT: &str = r#"
 (async () => {
@@ -870,6 +978,10 @@ const UI_P8_TEST_SCRIPT: &str = r#"
     log('onboarding=' + JSON.stringify(status));
     if (!profiles.some((p) => p.name === 'Sam')) fails.push('profile was not renamed');
     if (!status || !status.complete) fails.push('onboarding was not marked done');
+    const picker = document.querySelector('select[title="Profile"]');
+    const pickerText = picker ? picker.textContent.replace(/\s+/g, ' ').trim() : 'none';
+    log('profile picker=' + pickerText);
+    if (!pickerText.includes('Sam')) fails.push('profile picker still shows the old name');
     if (fails.length) log('FAIL ' + fails.join(', ')); else log('DONE');
   } catch (e) {
     log('ERROR ' + (e && e.message ? e.message : e));
@@ -1564,7 +1676,7 @@ fn run_ui_test_if_requested(app: &tauri::App) {
         return;
     }
     let mode = std::env::var("MOONFROS_UITEST").unwrap_or_default();
-    if mode != "1" && mode != "library" && mode != "meta" && mode != "progress" && mode != "search" && mode != "posters" && mode != "profiles" && mode != "shell" && mode != "p3" && mode != "home" && mode != "p5" && mode != "p6" && mode != "p7" && mode != "p8" && mode != "p8e" && mode != "p8keep" {
+    if mode != "1" && mode != "library" && mode != "meta" && mode != "progress" && mode != "search" && mode != "posters" && mode != "profiles" && mode != "shell" && mode != "p3" && mode != "home" && mode != "p5" && mode != "p6" && mode != "p7" && mode != "p8" && mode != "p8e" && mode != "p8keep" && mode != "p9" {
         return;
     }
     let handle = app.handle().clone();
@@ -1582,6 +1694,12 @@ fn run_ui_test_if_requested(app: &tauri::App) {
         }
         let mode_json = serde_json::to_string(&mode).unwrap_or_else(|_| "\"\"".to_string());
         let _ = window.eval(&format!("window.__MF_UITEST_MODE = {mode_json};"));
+        if let Ok(data_dir) = std::env::var("MOONFROS_DATA_DIR") {
+            let backup = std::path::PathBuf::from(&data_dir).join("ui-test-backup.mfb");
+            let json = serde_json::to_string(&backup.display().to_string())
+                .unwrap_or_else(|_| "\"\"".to_string());
+            let _ = window.eval(&format!("window.__MF_BACKUP_PATH = {json};"));
+        }
         println!("[uitest] injecting {mode} script");
         let script = match mode.as_str() {
             "library" => UI_LIBRARY_TEST_SCRIPT,
@@ -1599,6 +1717,7 @@ fn run_ui_test_if_requested(app: &tauri::App) {
             "p8" => UI_P8_TEST_SCRIPT,
             "p8e" => UI_P8E_TEST_SCRIPT,
             "p8keep" => UI_P8KEEP_TEST_SCRIPT,
+            "p9" => UI_P9_TEST_SCRIPT,
             _ => UI_TEST_SCRIPT,
         };
         if let Err(e) = window.eval(script) {
@@ -1608,7 +1727,7 @@ fn run_ui_test_if_requested(app: &tauri::App) {
         }
         let wait = if mode == "meta" {
             90
-        } else if mode == "progress" || mode == "search" || mode == "posters" || mode == "profiles" || mode == "shell" || mode == "p3" || mode == "home" || mode == "p5" || mode == "p6" || mode == "p7" || mode == "p8" || mode == "p8e" || mode == "p8keep" {
+        } else if mode == "progress" || mode == "search" || mode == "posters" || mode == "profiles" || mode == "shell" || mode == "p3" || mode == "home" || mode == "p5" || mode == "p6" || mode == "p7" || mode == "p8" || mode == "p8e" || mode == "p8keep" || mode == "p9" {
             60
         } else {
             30

@@ -476,3 +476,30 @@ back door.
 - **Not checked:** a wrong folder path in the wizard (the error line was not
   exercised), a real TMDB key in the wizard, and the wizard being reachable
   again from Settings (it is not; P9 does not need it).
+
+## D26 — Backup and restore (P9)
+
+- **One file holds everything.** The database already holds the library, the
+  metadata cache, settings and profiles, so a backup is a consistent copy of it
+  (`VACUUM INTO`) plus a small header: magic line `MOONFROS-BACKUP-1`, one JSON
+  line (schema, profile count, file count, date), then the database bytes.
+- **Restore checks before it touches anything.** It validates the magic, parses
+  the header, requires a SQLite payload, opens the copy, runs migrations, checks
+  `PRAGMA integrity_check`, refuses a schema newer than this build and refuses a
+  backup with no profiles. Only then does it close the live connection, remove
+  the WAL side files, copy the database into place and reopen it.
+- **The app reloads itself** after a restore, so every page shows the restored
+  data. UI tests skip that reload (they would lose the script) and check the same
+  data through the commands and a page visit.
+- **Profile-name fix (reported):** the wizard now hands the renamed profile back
+  to the shell as soon as the name is saved, and Finish waits for the profile
+  list before closing. The top-right picker cannot render the old name.
+- **Proof.** 38 app tests (new: backup round trip, two refusal cases), 217 core
+  tests, web and app builds 0. On-screen `p9` exit 0: one play gave 1 history
+  row, `Backup saved: 144 KB, schema v3, 1 profiles, 1 files.`, deleting every
+  history row left 0, `Restored schema v3 with 1 profiles and 1 files.` brought
+  the row back (`history after restore=1`) and Recently Watched showed Frieren
+  again. Re-run `p8` ends with `profile picker=Sam`.
+- **Not checked:** restoring a backup from an older schema (the migration path
+  is covered by tests but not from the UI), a restore of a large library, and
+  the automatic reload after restore outside test mode.

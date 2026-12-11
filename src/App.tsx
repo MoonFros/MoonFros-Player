@@ -27,6 +27,15 @@ type FolderInfo = {
 
 type OnboardingStatus = { complete: boolean };
 
+type BackupInfo = {
+  path: string;
+  bytes: number;
+  schema_version: number;
+  profiles: number;
+  files: number;
+  created_at: string;
+};
+
 type Profile = {
   id: number;
   name: string;
@@ -843,7 +852,7 @@ function Library({
           )}
 
           <p className="break-all text-[11px] text-[var(--mf-text-4)]">
-            P8 — First-run wizard and friendly empty pages.{" "}
+            P9 — Backup and restore in one file.{" "}
             {dbError
               ? `database error: ${dbError}`
               : db
@@ -1428,9 +1437,11 @@ const WIZARD_STEPS = ["Profile", "Folder", "Metadata", "Finish"];
 function Wizard({
   profiles,
   onDone,
+  onRenamed,
 }: {
   profiles: Profile[];
   onDone: () => void;
+  onRenamed: (profile: Profile) => void;
 }) {
   const [step, setStep] = useState(0);
   const [name, setName] = useState(profiles.find((p) => p.active)?.name ?? "Me");
@@ -1447,7 +1458,12 @@ function Wizard({
     setError(null);
     if (!active) return;
     try {
-      await invoke("profile_rename", { id: active.id, name: name.trim() || "Me" });
+      const renamed = await invoke<Profile>("profile_rename", {
+        id: active.id,
+        name: name.trim() || "Me",
+      });
+      // Show the new name in the top-right picker as soon as the wizard closes.
+      onRenamed(renamed);
       setStep(1);
     } catch (e) {
       setError(String(e));
@@ -2157,6 +2173,47 @@ function SettingsPage({
   const [keyInput, setKeyInput] = useState("");
   const [keyBusy, setKeyBusy] = useState(false);
   const [keyMsg, setKeyMsg] = useState<string | null>(null);
+  const [backupPath, setBackupPath] = useState("");
+  const [backupMsg, setBackupMsg] = useState<string | null>(null);
+  const [backupBusy, setBackupBusy] = useState(false);
+
+  useEffect(() => {
+    if (!db?.path) return;
+    const dir = db.path.replace(/[\\/][^\\/]+$/, "");
+    setBackupPath(`${dir}\\moonfros-backup.mfb`);
+  }, [db?.path]);
+
+  async function saveBackup() {
+    setBackupBusy(true);
+    setBackupMsg(null);
+    try {
+      const info = await invoke<BackupInfo>("backup_create", { path: backupPath });
+      setBackupMsg(
+        `Backup saved: ${Math.max(1, Math.round(info.bytes / 1024))} KB, schema v${info.schema_version}, ${info.profiles} profiles, ${info.files} files.`
+      );
+    } catch (e) {
+      setBackupMsg(String(e));
+    } finally {
+      setBackupBusy(false);
+    }
+  }
+
+  async function restoreBackup() {
+    setBackupBusy(true);
+    setBackupMsg(null);
+    try {
+      const info = await invoke<BackupInfo>("backup_restore", { path: backupPath });
+      setBackupMsg(
+        `Restored schema v${info.schema_version} with ${info.profiles} profiles and ${info.files} files. Reloading…`
+      );
+      const testMode = (window as unknown as { __MF_UITEST_MODE?: string }).__MF_UITEST_MODE;
+      if (!testMode) window.setTimeout(() => window.location.reload(), 1200);
+    } catch (e) {
+      setBackupMsg(String(e));
+    } finally {
+      setBackupBusy(false);
+    }
+  }
 
   useEffect(() => {
     invoke<MetadataStatus>("metadata_status")
@@ -2183,8 +2240,41 @@ function SettingsPage({
     <div className="mx-auto max-w-6xl space-y-4">
       <PageTitle
         title="Settings"
-        note="Theme and accent are saved in the database. More settings arrive in later phases."
+        note="Theme, accent, metadata and backups are saved in the database."
       />
+      <section className="rounded-xl border border-[var(--mf-line)] bg-[var(--mf-panel)] p-4">
+        <h3 className="text-sm font-semibold text-[var(--mf-text)]">Backup</h3>
+        <p className="mt-1 text-xs text-[var(--mf-text-3)]">
+          One file holds the library, settings and profiles. Restore checks the file before it
+          replaces the current data.
+        </p>
+        <div className="mt-3 flex flex-wrap items-center gap-2">
+          <input
+            title="Backup path"
+            value={backupPath}
+            onChange={(e) => setBackupPath(e.target.value)}
+            placeholder="Backup file path"
+            className="min-w-0 flex-1 rounded-lg border border-[var(--mf-line)] bg-[var(--mf-input)] px-3 py-2 font-mono text-xs text-[var(--mf-text-2)] outline-none focus:border-[var(--mf-accent)]"
+          />
+          <button
+            onClick={() => void saveBackup()}
+            disabled={backupBusy || !backupPath.trim()}
+            className="rounded-lg bg-[var(--mf-accent)] px-3 py-2 text-xs font-medium text-[var(--mf-accent-ink)] transition hover:bg-[var(--mf-accent-2)] disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            Save backup
+          </button>
+          <button
+            onClick={() => void restoreBackup()}
+            disabled={backupBusy || !backupPath.trim()}
+            className="rounded-lg border border-[var(--mf-line-2)] px-3 py-2 text-xs text-[var(--mf-text-2)] transition hover:bg-[var(--mf-hover)] disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            Restore backup
+          </button>
+        </div>
+        {backupMsg && (
+          <p className="mt-2 break-all text-xs text-[var(--mf-text-3)]">{backupMsg}</p>
+        )}
+      </section>
       <section className="rounded-xl border border-[var(--mf-line)] bg-[var(--mf-panel)] p-4">
         <h3 className="text-sm font-semibold text-[var(--mf-text)]">Look</h3>
         <div className="mt-3 flex flex-wrap items-center gap-3">
@@ -2354,10 +2444,15 @@ function Shell() {
     return (
       <Wizard
         profiles={profiles}
+        onRenamed={(renamed) =>
+          setProfiles((list) => list.map((p) => (p.id === renamed.id ? renamed : p)))
+        }
         onDone={() => {
-          setOnboarding(false);
-          void loadProfiles();
-          go("library");
+          // Reload first, so the header never renders with the old name.
+          void loadProfiles().then(() => {
+            setOnboarding(false);
+            go("library");
+          });
         }}
       />
     );
