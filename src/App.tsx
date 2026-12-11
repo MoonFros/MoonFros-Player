@@ -50,6 +50,20 @@ type HistoryEntry = {
   days_ago: number;
 };
 
+type RecapBucket = {
+  label: string;
+  seconds: number;
+  sessions: number;
+};
+
+type Recap = {
+  total_seconds: number;
+  total_sessions: number;
+  titles: number;
+  months: RecapBucket[];
+  years: RecapBucket[];
+};
+
 type ListEntry = {
   media_item_id: number;
   path: string;
@@ -799,7 +813,7 @@ function Library({
           )}
 
           <p className="break-all text-[11px] text-[var(--mf-text-4)]">
-            P5 — My List, ratings and grouped watch history.{" "}
+            P6 — Recap: watch time by year and by month.{" "}
             {dbError
               ? `database error: ${dbError}`
               : db
@@ -1576,23 +1590,108 @@ function MyListPage({
   );
 }
 
+const MONTH_NAMES = [
+  "January",
+  "February",
+  "March",
+  "April",
+  "May",
+  "June",
+  "July",
+  "August",
+  "September",
+  "October",
+  "November",
+  "December",
+];
+
+function monthLabel(key: string): string {
+  const [year, month] = key.split("-");
+  const name = MONTH_NAMES[Number(month) - 1];
+  return name ? `${name} ${year}` : key;
+}
+
+function watchTime(sec: number): string {
+  const s = Math.max(0, Math.round(sec));
+  const h = Math.floor(s / 3600);
+  const m = Math.round((s % 3600) / 60);
+  if (h > 0) return m > 0 ? `${h} h ${m} min` : `${h} h`;
+  if (m > 0) return `${m} min`;
+  return `${s} s`;
+}
+
+function RecapBars({
+  title,
+  buckets,
+  labelOf,
+}: {
+  title: string;
+  buckets: RecapBucket[];
+  labelOf: (label: string) => string;
+}) {
+  const max = Math.max(1, ...buckets.map((b) => b.seconds));
+  return (
+    <section>
+      <h3 className="text-sm font-semibold text-[var(--mf-text)]">{title}</h3>
+      <ul className="mt-2 space-y-1">
+        {buckets.map((b) => (
+          <li
+            key={b.label}
+            className="rounded-lg border border-[var(--mf-line)] bg-[var(--mf-panel)] px-3 py-2"
+          >
+            <div className="flex items-center justify-between gap-3 text-xs">
+              <span className="text-[var(--mf-text-2)]">{labelOf(b.label)}</span>
+              <span className="text-[var(--mf-text-3)]">
+                {watchTime(b.seconds)} · {b.sessions} {b.sessions === 1 ? "session" : "sessions"}
+              </span>
+            </div>
+            <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-[var(--mf-hover)]">
+              <div
+                className="h-full rounded-full bg-[var(--mf-accent)]"
+                style={{ width: `${Math.max(2, Math.round((b.seconds / max) * 100))}%` }}
+              />
+            </div>
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
+
 function RecapPage({ profileId }: { profileId: number | null }) {
-  const [rows, setRows] = useState<HistoryEntry[]>([]);
+  const [recap, setRecap] = useState<Recap | null>(null);
+  const [failed, setFailed] = useState(false);
   useEffect(() => {
-    invoke<HistoryEntry[]>("history_list")
-      .then(setRows)
-      .catch(() => setRows([]));
+    setFailed(false);
+    invoke<Recap>("recap_get")
+      .then(setRecap)
+      .catch(() => {
+        setRecap(null);
+        setFailed(true);
+      });
   }, [profileId]);
-  const seconds = rows.reduce((sum, r) => sum + Math.max(0, r.seconds), 0);
-  const minutes = Math.round(seconds / 60);
+
   return (
     <div className="mx-auto max-w-6xl space-y-4">
       <PageTitle title="Recap" note="Watch time for the active profile, from its sessions." />
-      <div className="flex flex-wrap gap-2">
-        <Stat label="sessions" value={rows.length} />
-        <Stat label="minutes watched" value={minutes} />
-        <Stat label="titles" value={new Set(rows.map((r) => r.path)).size} />
-      </div>
+      {failed ? (
+        <p className="text-sm text-[var(--mf-text-3)]">Could not read watch time.</p>
+      ) : !recap ? (
+        <p className="text-sm text-[var(--mf-text-3)]">Reading watch time…</p>
+      ) : recap.total_sessions === 0 ? (
+        <p className="text-sm text-[var(--mf-text-3)]">No watch sessions for this profile yet.</p>
+      ) : (
+        <>
+          <div className="flex flex-wrap gap-2">
+            <Stat label={watchTime(recap.total_seconds)} value={recap.total_sessions} />
+            <Stat label="sessions total" value={recap.total_sessions} />
+            <Stat label="titles watched" value={recap.titles} />
+            <Stat label="years with sessions" value={recap.years.length} />
+          </div>
+          <RecapBars title="By year" buckets={recap.years} labelOf={(l) => l} />
+          <RecapBars title="By month" buckets={recap.months} labelOf={monthLabel} />
+        </>
+      )}
     </div>
   );
 }

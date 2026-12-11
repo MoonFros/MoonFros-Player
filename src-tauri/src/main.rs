@@ -57,6 +57,7 @@ fn main() {
             library::history_end,
             library::history_list,
             library::history_remove,
+            library::recap_get,
             library::my_list_get,
             library::my_list_toggle,
             library::rating_set,
@@ -789,6 +790,98 @@ const UI_SHELL_TEST_SCRIPT: &str = r#"
 })();
 "#;
 
+/// P6 on-screen test: Recap month and year totals match the sessions in the DB.
+const UI_P6_TEST_SCRIPT: &str = r#"
+(async () => {
+  const inv = window.__TAURI_INTERNALS__.invoke;
+  const log = (m) => inv('ui_test_log', { message: String(m) }).catch(() => {});
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const buttons = () => Array.from(document.querySelectorAll('button'));
+  const click = (text) => {
+    const b = buttons().find((e) => (e.textContent || '').trim() === text);
+    if (!b) return false;
+    b.click();
+    return true;
+  };
+  const nav = (label) => {
+    const b = buttons().find((e) => e.getAttribute('title') === label);
+    if (!b) return false;
+    b.click();
+    return true;
+  };
+  const text = () => (document.body.innerText || '').replace(/\s+/g, ' ');
+  const setInput = (el, value) => {
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+    setter.call(el, String(value));
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+  };
+  const fails = [];
+  const playOnce = async (label) => {
+    if (!nav('Library')) return 'no Library nav'; 
+    await sleep(800);
+    const card = Array.from(document.querySelectorAll('.group')).find((c) => (c.textContent || '').includes('Frieren'));
+    if (!card) return 'no Frieren card';
+    card.querySelector('button').click();
+    let pos = 0;
+    for (let i = 0; i < 60; i++) {
+      await sleep(300);
+      const s = await inv('player_status').catch(() => null);
+      pos = s && s.position ? s.position : 0;
+      if (pos > 1.6) break;
+    }
+    log(label + ' played to ' + pos.toFixed(2));
+    if (!click('Close')) return 'no player Close';
+    await sleep(1200);
+    return null;
+  };
+  try {
+    let ready = false;
+    for (let i = 0; i < 120 && !ready; i++) {
+      await sleep(250);
+      ready = nav('Library');
+    }
+    if (!ready) { log('FAIL no Library nav'); return; }
+    await sleep(1200);
+    const folder = window.__MF_TEST_FOLDER;
+    const input = document.querySelector('input:not([type]), input[type=text]');
+    if (input && folder) { setInput(input, folder); await sleep(200); }
+    let scanned = false;
+    for (let i = 0; i < 20 && !scanned; i++) { scanned = click('Scan folder'); await sleep(300); }
+    if (!scanned) { log('FAIL no Scan folder'); return; }
+    await sleep(2500);
+    let err = await playOnce('first');
+    if (err) { log('FAIL ' + err); return; }
+    err = await playOnce('second');
+    if (err) { log('FAIL ' + err); return; }
+    const history = await inv('history_list').catch(() => []);
+    const sum = history.reduce((a, r) => a + Math.max(0, r.seconds), 0);
+    const recap = await inv('recap_get').catch(() => null);
+    log('history sessions=' + history.length + ' seconds=' + sum);
+    log('recap=' + JSON.stringify(recap));
+    if (!recap) { log('FAIL no recap from the backend'); return; }
+    if (recap.total_sessions !== history.length) fails.push('session count differs from history');
+    if (recap.total_seconds !== sum) fails.push('seconds differ from history');
+    if (recap.months.reduce((a, b) => a + b.seconds, 0) !== sum) fails.push('months do not add up');
+    if (recap.years.reduce((a, b) => a + b.seconds, 0) !== sum) fails.push('years do not add up');
+    if (!nav('Recap')) { log('FAIL no Recap nav'); return; }
+    await sleep(1400);
+    const page = text();
+    log('recap page=' + page.slice(-420));
+    if (!page.includes('By year')) fails.push('no year section');
+    if (!page.includes('By month')) fails.push('no month section');
+    if (!page.includes(history.length + ' sessions total')) fails.push('page session count is wrong');
+    const months = ['January','February','March','April','May','June','July','August','September','October','November','December'];
+    const now = new Date();
+    const monthName = months[now.getMonth()] + ' ' + now.getFullYear();
+    if (!page.includes(monthName)) fails.push('no month row for ' + monthName);
+    if (!page.includes(String(now.getFullYear()))) fails.push('no year row');
+    if (fails.length) log('FAIL ' + fails.join(', ')); else log('DONE');
+  } catch (e) {
+    log('ERROR ' + (e && e.message ? e.message : e));
+  }
+})();
+"#;
+
 /// P5 on-screen test: grouped history, My List and per-profile ratings.
 const UI_P5_TEST_SCRIPT: &str = r#"
 (async () => {
@@ -1176,7 +1269,7 @@ fn run_ui_test_if_requested(app: &tauri::App) {
         return;
     }
     let mode = std::env::var("MOONFROS_UITEST").unwrap_or_default();
-    if mode != "1" && mode != "library" && mode != "meta" && mode != "progress" && mode != "search" && mode != "posters" && mode != "profiles" && mode != "shell" && mode != "p3" && mode != "home" && mode != "p5" {
+    if mode != "1" && mode != "library" && mode != "meta" && mode != "progress" && mode != "search" && mode != "posters" && mode != "profiles" && mode != "shell" && mode != "p3" && mode != "home" && mode != "p5" && mode != "p6" {
         return;
     }
     let handle = app.handle().clone();
@@ -1204,6 +1297,7 @@ fn run_ui_test_if_requested(app: &tauri::App) {
             "p3" => UI_P3_TEST_SCRIPT,
             "home" => UI_HOME_TEST_SCRIPT,
             "p5" => UI_P5_TEST_SCRIPT,
+            "p6" => UI_P6_TEST_SCRIPT,
             _ => UI_TEST_SCRIPT,
         };
         if let Err(e) = window.eval(script) {
@@ -1213,7 +1307,7 @@ fn run_ui_test_if_requested(app: &tauri::App) {
         }
         let wait = if mode == "meta" {
             90
-        } else if mode == "progress" || mode == "search" || mode == "posters" || mode == "profiles" || mode == "shell" || mode == "p3" || mode == "home" || mode == "p5" {
+        } else if mode == "progress" || mode == "search" || mode == "posters" || mode == "profiles" || mode == "shell" || mode == "p3" || mode == "home" || mode == "p5" || mode == "p6" {
             60
         } else {
             30

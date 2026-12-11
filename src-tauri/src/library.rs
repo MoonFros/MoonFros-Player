@@ -704,6 +704,72 @@ pub struct ListEntry {
     pub rating: Option<i64>,
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct RecapBucket {
+    pub label: String,
+    pub seconds: i64,
+    pub sessions: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Recap {
+    pub total_seconds: i64,
+    pub total_sessions: i64,
+    pub titles: i64,
+    /// `YYYY-MM` keys, newest first.
+    pub months: Vec<RecapBucket>,
+    /// `YYYY` keys, newest first.
+    pub years: Vec<RecapBucket>,
+}
+
+fn buckets(conn: &Connection, profile_id: i64, pattern: &str) -> Result<Vec<RecapBucket>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT strftime(?2, started_at) AS label,
+                    COALESCE(SUM(MAX(seconds_watched, 0)), 0), COUNT(*)
+             FROM watch_sessions
+             WHERE profile_id = ?1
+             GROUP BY label
+             ORDER BY label DESC",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![profile_id, pattern], |r| {
+            Ok(RecapBucket {
+                label: r.get(0)?,
+                seconds: r.get(1)?,
+                sessions: r.get(2)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(|e| e.to_string())?);
+    }
+    Ok(out)
+}
+
+/// Watch time for the active profile, grouped by month and by year.
+pub(crate) fn recap(conn: &Connection) -> Result<Recap, String> {
+    let profile_id = crate::profiles::active_id(conn)?;
+    let totals: (i64, i64, i64) = conn
+        .query_row(
+            "SELECT COALESCE(SUM(MAX(seconds_watched, 0)), 0), COUNT(*),
+                    COUNT(DISTINCT media_item_id)
+             FROM watch_sessions WHERE profile_id = ?1",
+            params![profile_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(Recap {
+        total_seconds: totals.0,
+        total_sessions: totals.1,
+        titles: totals.2,
+        months: buckets(conn, profile_id, "%Y-%m")?,
+        years: buckets(conn, profile_id, "%Y")?,
+    })
+}
+
 /// Everything on the active profile's My List.
 pub(crate) fn my_list(conn: &Connection) -> Result<Vec<ListEntry>, String> {
     let profile_id = crate::profiles::active_id(conn)?;
@@ -817,6 +883,15 @@ pub fn history_remove(
         .lock()
         .map_err(|_| "database lock was poisoned".to_string())?;
     remove_history(&conn, session_id)
+}
+
+#[tauri::command]
+pub fn recap_get(state: tauri::State<'_, crate::storage::Database>) -> Result<Recap, String> {
+    let conn = state
+        .conn
+        .lock()
+        .map_err(|_| "database lock was poisoned".to_string())?;
+    recap(&conn)
 }
 
 #[tauri::command]
@@ -1328,6 +1403,49 @@ mod tests {
         assert_eq!(overview(&conn).unwrap().entries[0].rating, Some(-1));
 
         assert_eq!(set_rating(&conn, &path, 0).unwrap(), None);
+    }
+
+    #[test]
+    fn recap_groups_watch_time_by_month_and_year() {
+        let dir = TempDir::new("recap");
+        touch(dir.path(), "The.Matrix.1999.1080p.BluRay.x264-GROUP.mkv");
+        let mut conn = db();
+        scan(&mut conn, dir.path()).unwrap();
+        let entry = overview(&conn).unwrap().entries[0].clone();
+
+        let id = start_session(&conn, &entry.path).unwrap().unwrap();
+        conn.execute(
+            "UPDATE watch_sessions
+             SET started_at = '2025-03-04 10:00:00', seconds_watched = 600
+             WHERE id = ?1",
+            params![id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO watch_sessions (media_item_id, started_at, seconds_watched)
+             VALUES (?1, '2026-01-05 05:00:00', 120)",
+            params![entry.id],
+        )
+        .unwrap();
+
+        let r = recap(&conn).unwrap();
+        assert_eq!(r.total_seconds, 720);
+        assert_eq!(r.total_sessions, 2);
+        assert_eq!(r.titles, 1);
+        assert_eq!(
+            r.months,
+            vec![
+                RecapBucket { label: "2026-01".into(), seconds: 120, sessions: 1 },
+                RecapBucket { label: "2025-03".into(), seconds: 600, sessions: 1 },
+            ]
+        );
+        assert_eq!(
+            r.years,
+            vec![
+                RecapBucket { label: "2026".into(), seconds: 120, sessions: 1 },
+                RecapBucket { label: "2025".into(), seconds: 600, sessions: 1 },
+            ]
+        );
     }
 
     #[test]

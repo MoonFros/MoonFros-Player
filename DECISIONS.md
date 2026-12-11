@@ -393,3 +393,23 @@ back door.
   again.
 - **Not checked:** a session from an older day, so Yesterday/This week/Earlier
   were not seen on screen. The grouping function is covered by the SQL only.
+
+## D23 — Recap (P6)
+
+- **Totals come from SQL, not the page.** One `recap_get` command groups
+  `watch_sessions` by `strftime` key per profile: months as `YYYY-MM`, years as
+  `YYYY`. It also returns total seconds, total sessions and distinct titles, so
+  the page cannot drift from the database.
+- **Page layout:** four stat pills (session count with total time, sessions,
+  titles, years), then a bar list By year and a bar list By month. Bar length is
+  relative to the biggest month. Month names come from a fixed list, not the
+  machine locale, so labels stay stable.
+- **Proof.** New test `recap_groups_watch_time_by_month_and_year` writes two
+  sessions on different dates (March 2025, January 2026) and checks both bucket
+  lists, the totals and the title count: 32 app tests pass, web build 0, app
+  build 0. On-screen `p6` test exit 0: two ~1.6 s plays gave
+  `history sessions=2 seconds=10`, `recap_get` returned the same 10 s in one
+  month (`2026-12`) and one year (`2026`), and the page read `2 sessions total`,
+  `By year 2026 10 s · 2 sessions`, `By month December 2026 10 s · 2 sessions`.
+- **Not checked:** a real library with many months of history; the buckets were
+  proven with two sessions in the same month only.

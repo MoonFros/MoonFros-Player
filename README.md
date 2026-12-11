@@ -9,11 +9,11 @@ plays exactly as it would in mpv.
 
 ## Status
 
-P5 of the new roadmap — My List, ratings and history. Recently Watched groups
-sessions into Today, Yesterday, This week and Earlier, with Resume and Remove.
-Any card's Info panel can add the item to My List and give a thumbs up or down.
-Both are kept per profile. The Home page, library tabs, settings key, themes
-and profiles from earlier phases still work.
+P6 of the new roadmap — the Recap page. It shows watch time for the active
+profile: total time, sessions and titles, then bars per year and per month.
+The numbers come from the same session table as Recently Watched. My List,
+ratings, grouped history, the Home page, library tabs, settings key, themes and
+profiles from earlier phases still work.
 
 ## Requirements to build
 
