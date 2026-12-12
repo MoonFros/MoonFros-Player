@@ -1,6 +1,6 @@
 //! libmpv host.
 //!
-//! Phase 0 scope: prove that libmpv can be loaded at runtime and can render a
+//! libmpv host: load the DLL at runtime and render a
 //! real file into a native child window owned by our Tauri window. Everything
 //! platform-specific lives in this module so the rest of the app stays portable
 //! (see DECISIONS.md, D2).
@@ -13,8 +13,10 @@ use libloading::{Library, Symbol};
 use serde::Serialize;
 use windows_sys::Win32::Foundation::{HWND, RECT};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, LoadCursorW, MoveWindow,
-    RegisterClassW, CS_OWNDC, IDC_ARROW, WS_CHILD, WS_CLIPSIBLINGS, WS_VISIBLE, WNDCLASSW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, EnumChildWindows, GetClassNameW,
+    GetClientRect, LoadCursorW, MoveWindow, RegisterClassW, SetWindowPos, CS_OWNDC, HWND_TOP,
+    IDC_ARROW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, WS_CHILD, WS_CLIPSIBLINGS,
+    WS_VISIBLE, WNDCLASSW,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 
@@ -24,6 +26,7 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 
 pub(crate) type MpvHandle = *mut c_void;
 
+const MPV_FORMAT_INT64: c_int = 4;
 const MPV_FORMAT_DOUBLE: c_int = 5;
 
 const MPV_EVENT_LOG_MESSAGE: c_int = 2;
@@ -52,6 +55,7 @@ pub(crate) struct MpvApi {
     create: unsafe extern "C" fn() -> MpvHandle,
     initialize: unsafe extern "C" fn(MpvHandle) -> c_int,
     set_option_string: unsafe extern "C" fn(MpvHandle, *const c_char, *const c_char) -> c_int,
+    set_option_i64: unsafe extern "C" fn(MpvHandle, *const c_char, c_int, *const c_void) -> c_int,
     set_property_string: unsafe extern "C" fn(MpvHandle, *const c_char, *const c_char) -> c_int,
     command: unsafe extern "C" fn(MpvHandle, *const *const c_char) -> c_int,
     get_property: unsafe extern "C" fn(MpvHandle, *const c_char, c_int, *mut c_void) -> c_int,
@@ -91,6 +95,11 @@ impl MpvApi {
                     lib,
                     unsafe extern "C" fn(MpvHandle, *const c_char, *const c_char) -> c_int,
                     "mpv_set_option_string"
+                ),
+                set_option_i64: load_symbol!(
+                    lib,
+                    unsafe extern "C" fn(MpvHandle, *const c_char, c_int, *const c_void) -> c_int,
+                    "mpv_set_option"
                 ),
                 set_property_string: load_symbol!(
                     lib,
@@ -158,6 +167,21 @@ impl MpvApi {
         let k = to_cstring(key);
         let v = to_cstring(value);
         let rc = unsafe { (self.set_option_string)(mpv, k.as_ptr(), v.as_ptr()) };
+        if rc < 0 {
+            return Err(format!(
+                "libmpv rejected option {key}={value}: {}",
+                self.error_text(rc)
+            ));
+        }
+        Ok(())
+    }
+
+    /// Sets an integer option with the correct mpv format. Windows HWNDs must
+    /// be passed as unsigned 32-bit values to `wid`; mpv rejects negative ids
+    /// and silently creates a detached window for them.
+    pub(crate) fn set_option_int(&self, mpv: MpvHandle, key: &str, value: i64) -> Result<(), String> {
+        let k = to_cstring(key);
+        let rc = unsafe { (self.set_option_i64)(mpv, k.as_ptr(), MPV_FORMAT_INT64, &value as *const i64 as *const c_void) };
         if rc < 0 {
             return Err(format!(
                 "libmpv rejected option {key}={value}: {}",
@@ -270,6 +294,31 @@ fn to_cstring(s: &str) -> CString {
 
 const VIDEO_CLASS: &str = "MoonFrosVideoSurface\0";
 
+/// Finds the WebView2 host window inside the Tauri window. The webview renders
+/// through DirectComposition, which composites above sibling HWNDs; the video
+/// must be a child of this host to appear above the page.
+pub(crate) unsafe fn webview_host(top: isize) -> isize {
+    unsafe extern "system" fn find_webview(hwnd: HWND, lparam: isize) -> i32 {
+        let mut name = [0u16; 64];
+        let len = GetClassNameW(hwnd, name.as_mut_ptr(), name.len() as i32);
+        if len > 0 {
+            let class = String::from_utf16_lossy(&name[..len as usize]);
+            if class.eq_ignore_ascii_case("WRY_WEBVIEW") {
+                *(lparam as *mut isize) = hwnd as isize;
+                return 0;
+            }
+        }
+        1
+    }
+    let mut found: isize = 0;
+    EnumChildWindows(
+        top as HWND,
+        Some(find_webview),
+        &mut found as *mut isize as isize,
+    );
+    if found == 0 { top } else { found }
+}
+
 /// Creates a child window inside `parent` that libmpv can render into.
 /// Must run on the UI thread (it is created via `run_on_main_thread`).
 pub(crate) unsafe fn create_video_child(parent: isize, inset: i32) -> Result<isize, String> {
@@ -356,11 +405,33 @@ pub(crate) unsafe fn create_video_child_rect(
         ));
     }
 
+    // WebView2 is another child of the same window. Keep the video surface at
+    // the top of the z-order so clicking the HTML controls cannot bury it and
+    // leave a black rectangle with sound still playing.
+    raise_video_child(child as isize);
+
     Ok(child as isize)
+}
+
+/// Puts the video surface above the webview without activating it.
+pub(crate) unsafe fn raise_video_child(child: isize) {
+    if child == 0 {
+        return;
+    }
+    SetWindowPos(
+        child as HWND,
+        HWND_TOP,
+        0,
+        0,
+        0,
+        0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+    );
 }
 
 pub(crate) unsafe fn resize_video_child(child: isize, x: i32, y: i32, width: i32, height: i32) {
     MoveWindow(child as HWND, x, y, width.max(1), height.max(1), 1);
+    raise_video_child(child);
 }
 
 pub(crate) unsafe fn destroy_video_child(child: isize) {

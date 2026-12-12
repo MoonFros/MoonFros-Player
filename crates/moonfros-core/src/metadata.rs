@@ -61,12 +61,20 @@ pub fn title_score(query: &str, candidate: &str) -> f64 {
     if a == b {
         return 1.0;
     }
-    let score = strsim::jaro_winkler(&a, &b);
+    let mut score = strsim::jaro_winkler(&a, &b);
     if b.contains(&a) || a.contains(&b) {
-        score.max(0.85)
-    } else {
-        score
+        score = score.max(0.85);
     }
+    // Word overlap saves matches where a translated or re-ordered title has a
+    // low character similarity (for example `Frieren` vs `Sousou no Frieren`).
+    let a_words: std::collections::HashSet<&str> = a.split_whitespace().collect();
+    let b_words: std::collections::HashSet<&str> = b.split_whitespace().collect();
+    let shared = a_words.intersection(&b_words).count();
+    if shared > 0 {
+        let jaccard = shared as f64 / a_words.union(&b_words).count() as f64;
+        score = score.max(0.55 + jaccard * 0.42);
+    }
+    score
 }
 
 /// Best score across the candidate title and its aliases.
@@ -100,9 +108,9 @@ pub fn best_match<'a>(
             best = Some((candidate, score));
         }
     }
-    // Unrelated titles can still score ~0.7 on Jaro-Winkler; require a closer
-    // match. Containment of one title in the other is boosted to 0.85 above.
-    best.filter(|(_, score)| *score >= 0.75)
+    // A modest threshold keeps translated/abbreviated titles matchable while
+    // still rejecting unrelated results. The year bonus breaks most ties.
+    best.filter(|(_, score)| *score >= 0.70)
 }
 
 #[cfg(test)]
@@ -143,6 +151,13 @@ mod tests {
     fn close_title_scores_high() {
         assert!(title_score("Sousou no Frieren", "Sousou no Frieren") == 1.0);
         assert!(title_score("Frieren", "Sousou no Frieren") > 0.6);
+    }
+
+    #[test]
+    fn word_overlap_matches_reordered_titles() {
+        assert!(title_score("Frieren", "Sousou no Frieren") >= 0.75);
+        let list = vec![candidate("Sousou no Frieren", Some(2023))];
+        assert!(best_match("Frieren", None, &list).is_some());
     }
 
     #[test]

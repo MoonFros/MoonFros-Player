@@ -1,4 +1,4 @@
-//! Phase 3 library: scan folders with walkdir, parse each file with the Phase 1
+//! Library: scan folders with walkdir, parse each file with the
 //! parser, store it in SQLite, and read it back for the browse screen.
 //!
 //! One media item is kept per file for now. Grouping files of the same episode
@@ -44,6 +44,13 @@ pub struct LibEntry {
     pub absolute: Option<i64>,
     pub size_bytes: i64,
     pub folder: String,
+    /// Stable identity for the show/folder this file belongs to. Episodes that
+    /// live under the same show folder share this key even when their file
+    /// names disagree, which is what the Netflix-style series pages use.
+    pub series_key: String,
+    /// Human-readable name of the show folder (or the parsed title for loose
+    /// files), used as the series title before metadata arrives.
+    pub series_title: String,
     pub tags: Vec<String>,
     pub added_at: String,
     pub meta_title: Option<String>,
@@ -123,6 +130,64 @@ fn clean_string(input: &str) -> String {
 
 fn clean_path(path: &Path) -> String {
     clean_string(&path.display().to_string())
+}
+
+/// Folder names that describe a collection rather than a single show.
+fn generic_folder(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "movies" | "movie" | "films" | "tv" | "tv shows" | "shows" | "series"
+            | "anime" | "animation" | "video" | "videos" | "downloads" | "media"
+            | "library" | "new folder" | "root"
+    )
+}
+
+fn season_folder(name: &str) -> bool {
+    let collapsed: String = name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if let Some(rest) = collapsed.strip_prefix("season") {
+        return !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit());
+    }
+    if let Some(rest) = collapsed.strip_prefix('s') {
+        return !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit());
+    }
+    collapsed.starts_with("special") || collapsed == "extras" || collapsed == "featurettes"
+}
+
+fn series_identity(folder: &str, relative: &str, parsed_title: &str) -> (String, String) {
+    let normalized = relative.replace('\\', "/");
+    let parts: Vec<&str> = normalized
+        .split('/')
+        .filter(|p| !p.is_empty())
+        .collect();
+    // A show folder anywhere in the relative path is the strongest signal.
+    // Season folders and generic collection folders are skipped.
+    for part in parts.iter().take(parts.len().saturating_sub(1)) {
+        if season_folder(part) || generic_folder(part) {
+            continue;
+        }
+        let title = part.trim();
+        return (moonfros_core::metadata::normalize_title(title), title.to_string());
+    }
+    // Files sitting directly in a scanned folder: that folder is the show,
+    // unless it is a generic collection folder (then use the parsed title).
+    let base = Path::new(folder)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(folder);
+    let title = if generic_folder(base) || base.trim().is_empty() {
+        parsed_title.trim()
+    } else {
+        base.trim()
+    };
+    if title.is_empty() {
+        return ("unknown".to_string(), "Unknown".to_string());
+    }
+    (moonfros_core::metadata::normalize_title(title), title.to_string())
 }
 
 /// Walks `root`, parses every video file, and upserts it into the database.
@@ -361,7 +426,8 @@ pub(crate) fn overview(conn: &Connection) -> Result<LibraryOverview, String> {
                         mi.kind, mi.parsed_year, mi.season, mi.episode,
                         mi.absolute_number, fi.size_bytes, lf.path,
                         mi.created_at,
-                        sh.title, sh.year, sh.overview, sh.poster_path, sh.provider,
+                        sh.title, sh.year, sh.overview,
+                        COALESCE(sh.poster_local, sh.poster_path), sh.provider,
                         COALESCE(pp.position_ms, 0), COALESCE(pp.duration_ms, 0),
                         COALESCE(pp.watched, 0), pp.updated_at,
                         ra.value, ml.id IS NOT NULL,
@@ -396,6 +462,8 @@ pub(crate) fn overview(conn: &Connection) -> Result<LibraryOverview, String> {
                     absolute: r.get(8)?,
                     size_bytes: r.get(9)?,
                     folder: r.get(10)?,
+                    series_key: String::new(),
+                    series_title: String::new(),
                     tags: Vec::new(),
                     added_at: r.get(11)?,
                     meta_title: r.get(12)?,
@@ -417,6 +485,10 @@ pub(crate) fn overview(conn: &Connection) -> Result<LibraryOverview, String> {
             .map_err(|e| e.to_string())?;
         for row in rows {
             let mut entry = row.map_err(|e| e.to_string())?;
+            let (series_key, series_title) =
+                series_identity(&entry.folder, &entry.relative_path, &entry.title);
+            entry.series_key = series_key;
+            entry.series_title = series_title;
             entry.tags = moonfros_core::parse_path(&entry.path).tags();
             entry.quality = quality_badges(entry.width, entry.height, &entry.tags, 0);
             entries.push(entry);
@@ -549,6 +621,11 @@ pub(crate) fn save_metadata(
              title = excluded.title,
              year = excluded.year,
              overview = excluded.overview,
+             -- A new poster URL means the old local file no longer applies.
+             poster_local = CASE
+                 WHEN shows.poster_path IS excluded.poster_path THEN shows.poster_local
+                 ELSE NULL
+             END,
              poster_path = excluded.poster_path,
              updated_at = datetime('now')",
         params![
@@ -762,7 +839,7 @@ pub(crate) fn next_episode(conn: &Connection, path: &str) -> Result<Option<NextE
     }
     let mut best: Option<&LibEntry> = None;
     for e in &entries {
-        if e.path == path || e.kind != "episode" || e.title != cur.title {
+        if e.path == path || e.kind != "episode" || e.series_key != cur.series_key {
             continue;
         }
         let key = number_of(e);
@@ -880,7 +957,7 @@ pub(crate) fn my_list(conn: &Connection) -> Result<Vec<ListEntry>, String> {
         .prepare(
             "SELECT mi.id, fi.absolute_path,
                     COALESCE(sh.title, mi.title, mi.parsed_title, fi.relative_path),
-                    mi.kind, sh.poster_path, ra.value
+                    mi.kind, COALESCE(sh.poster_local, sh.poster_path), ra.value
              FROM my_list ml
              JOIN media_items mi ON mi.id = ml.media_item_id
              JOIN file_identities fi ON fi.media_item_id = mi.id AND fi.missing = 0
@@ -1162,6 +1239,43 @@ mod tests {
     }
 
     #[test]
+    fn series_identity_uses_the_show_folder() {
+        let (key, title) = series_identity(
+            r"D:\TV Shows",
+            "Breaking Bad (2008)/Season 2/Breaking.Bad.S02E05.720p.mkv",
+            "Breaking Bad",
+        );
+        assert_eq!(title, "Breaking Bad (2008)");
+        assert_eq!(key, normalize_key_test("Breaking Bad (2008)"));
+    }
+
+    #[test]
+    fn series_identity_skips_generic_and_season_folders() {
+        let (key, title) = series_identity(
+            r"D:\TV Shows",
+            "Season 1/E01.mkv",
+            "Attack on Titan",
+        );
+        assert_eq!(title, "Attack on Titan");
+        assert_eq!(key, normalize_key_test("Attack on Titan"));
+    }
+
+    #[test]
+    fn series_identity_falls_back_to_parsed_title() {
+        let (key, title) = series_identity(
+            r"D:\Movies",
+            "Movie.Name.S01E02.mkv",
+            "Movie Name",
+        );
+        assert_eq!(title, "Movie Name");
+        assert_eq!(key, normalize_key_test("Movie Name"));
+    }
+
+    fn normalize_key_test(input: &str) -> String {
+        moonfros_core::metadata::normalize_title(input)
+    }
+
+    #[test]
     fn clean_string_strips_drive_prefix() {
         assert_eq!(clean_string(r"\\?\C:\Media\Shows"), r"C:\Media\Shows");
     }
@@ -1412,6 +1526,35 @@ mod tests {
             .unwrap();
         assert_eq!(shows, 1);
         assert_eq!(overview(&conn).unwrap().entries[0].meta_title.as_deref(), Some("Frieren: Beyond Journey's End"));
+    }
+
+    #[test]
+    fn a_saved_local_poster_is_used_instead_of_the_web_address() {
+        let dir = TempDir::new("meta_local");
+        touch(dir.path(), "[SubsPlease] Sousou no Frieren - 01 (1080p) [A1B2C3D4].mkv");
+        let mut conn = db();
+        scan(&mut conn, dir.path()).unwrap();
+        let path = overview(&conn).unwrap().entries[0].path.clone();
+
+        save_metadata(&conn, &path, &sample_metadata()).unwrap();
+        conn.execute(
+            "UPDATE shows SET poster_local = 'C:\\MoonFros\\artwork\\abc.jpg'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            overview(&conn).unwrap().entries[0].meta_poster.as_deref(),
+            Some("C:\\MoonFros\\artwork\\abc.jpg")
+        );
+
+        // A different provider picture invalidates the old local file.
+        let mut other = sample_metadata();
+        other.poster_url = Some(
+            "https://s4.anilist.co/file/anilistcdn/media/anime/cover/medium/bx9.jpg".to_string(),
+        );
+        save_metadata(&conn, &path, &other).unwrap();
+        let poster = overview(&conn).unwrap().entries[0].meta_poster.clone().unwrap();
+        assert!(poster.starts_with("https://"), "{poster}");
     }
 
     #[test]

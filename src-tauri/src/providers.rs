@@ -1,4 +1,4 @@
-//! Phase 4 metadata providers.
+//! Metadata providers: AniList and TMDB, with query cleanup and caching.
 //!
 //! AniList needs no key, so anime lookups work out of the box. TMDB needs the
 //! user's API key, stored in the local `settings` table and never in the repo.
@@ -9,6 +9,7 @@ use moonfros_core::metadata::{
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
+use std::collections::HashSet;
 
 pub struct AniList;
 
@@ -30,6 +31,172 @@ fn encode(input: &str) -> String {
         }
     }
     out
+}
+
+/// Removes the parts of a release name that no metadata provider indexes:
+/// episode numbers, fansub brackets, codec/resolution tags and years.
+fn clean_query(input: &str) -> String {
+    let mut text = input.trim().to_string();
+    // [Group] and (Year) blocks carry no title information.
+    let mut stripped = String::with_capacity(text.len());
+    let mut depth = 0usize;
+    for c in text.chars() {
+        match c {
+            '[' | '(' => depth += 1,
+            ']' | ')' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => stripped.push(c),
+            _ => {}
+        }
+    }
+    text = stripped;
+    // S01E02, 1x02, E12, and bare episode numbers.
+    let mut out = String::with_capacity(text.len());
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let rest: String = chars[i..].iter().collect();
+        let lower = rest.to_ascii_lowercase();
+        let skip = if lower.starts_with("s") {
+            let tail = &lower[1..];
+            let seq: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
+            !seq.is_empty()
+                && tail.chars().nth(seq.len()).map(|c| c == 'e').unwrap_or(false)
+        } else {
+            false
+        } || {
+            let digits: String = lower.chars().take_while(|c| c.is_ascii_digit()).collect();
+            let tail = &lower[digits.len()..];
+            !digits.is_empty()
+                && tail.starts_with('x')
+                && tail[1..].chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false)
+        };
+        if skip {
+            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == ' ') {
+                i += 1;
+            }
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    let noise = [
+        "2160p", "4k", "1080p", "720p", "480p", "10bit", "8bit", "hdr", "hdr10", "dv",
+        "x264", "x265", "h264", "h265", "hevc", "av1", "bluray", "blueray", "webrip",
+        "web", "webdl", "hdtv", "dvdrip", "remux", "aac", "dts", "ac3", "eac3", "truehd",
+        "dual", "audio", "multi", "mkv", "mp4", "proper", "repack", "extended", "anime",
+        "group", "ggroup",
+    ];
+    let words: Vec<String> = out
+        .replace(['.', '_', '+'], " ")
+        .split_whitespace()
+        .filter(|w| {
+            let lower = w.trim_matches(|c: char| !c.is_alphanumeric()).to_ascii_lowercase();
+            let parts: Vec<&str> = lower.split('-').collect();
+            let is_noise = parts.iter().any(|p| noise.contains(p));
+            !is_noise && !(lower.len() == 4 && lower.chars().all(|c| c.is_ascii_digit())
+                && (lower.starts_with("19") || lower.starts_with("20")))
+        })
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_string())
+        .filter(|w| !w.is_empty())
+        .collect();
+    words.join(" ")
+}
+
+/// Search terms we try in order. The first useful result set wins; trying more
+/// than one is what keeps `Show.Name.S02E04.1080p` from coming back empty.
+fn query_variants(title: &str, year: Option<u16>) -> Vec<(String, Option<u16>)> {
+    let original = title.trim();
+    let cleaned = clean_query(original);
+    fn add(variants: &mut Vec<(String, Option<u16>)>, text: &str, y: Option<u16>) {
+        let text = text.trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        let key = format!(
+            "{}|{}",
+            normalize_title(&text),
+            y.map(|v| v.to_string()).unwrap_or_default()
+        );
+        let duplicate = variants.iter().any(|(q, qy)| {
+            format!("{}|{}", normalize_title(q), qy.map(|v| v.to_string()).unwrap_or_default()) == key
+        });
+        if !duplicate {
+            variants.push((text, y));
+        }
+    }
+    let mut variants: Vec<(String, Option<u16>)> = Vec::new();
+    if !cleaned.is_empty() {
+        add(&mut variants, &cleaned, None);
+        if let Some(y) = year {
+            add(&mut variants, &cleaned, Some(y));
+        }
+    }
+    add(&mut variants, original, None);
+    let lower = cleaned.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("the ") {
+        add(&mut variants, rest, None);
+    }
+    let words: Vec<&str> = cleaned.split_whitespace().collect();
+    if words.len() > 4 {
+        add(&mut variants, &words[..4].join(" "), None);
+    }
+    variants.truncate(4);
+    variants
+}
+
+/// Runs all query variants through a provider and merges unique candidates.
+fn collect_candidates(
+    conn: &Connection,
+    provider: &dyn MetadataProvider,
+    title: &str,
+    year: Option<u16>,
+) -> Result<Vec<MetadataCandidate>, String> {
+    let mut out: Vec<MetadataCandidate> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut last_error: Option<String> = None;
+    for (query, qyear) in query_variants(title, year) {
+        let cache_key = format!(
+            "search:{}:{}:{}",
+            provider.name(),
+            normalize_title(&query),
+            qyear.map(|y| y.to_string()).unwrap_or_default()
+        );
+        let found = match read_cache(conn, &cache_key)? {
+            Some(cached) => cached,
+            None => match provider.search(&MetadataQuery {
+                title: query.clone(),
+                year: qyear,
+                is_anime: false,
+            }) {
+                Ok(candidates) => {
+                    write_cache(conn, &cache_key, provider.name(), &candidates)?;
+                    candidates
+                }
+                Err(e) => {
+                    last_error = Some(e);
+                    // Offline: an expired answer is better than no answer.
+                    match read_cache_stale(conn, &cache_key)? {
+                        Some(cached) => cached,
+                        None => continue,
+                    }
+                }
+            },
+        };
+        for candidate in found {
+            if seen.insert(format!("{}:{}", candidate.provider, candidate.provider_id)) {
+                out.push(candidate);
+            }
+        }
+        if out.len() >= 20 {
+            break;
+        }
+    }
+    if out.is_empty() {
+        if let Some(e) = last_error {
+            return Err(e);
+        }
+    }
+    Ok(out)
 }
 
 fn strip_html(input: &str) -> String {
@@ -62,7 +229,7 @@ impl MetadataProvider for AniList {
             .timeout(std::time::Duration::from_secs(20))
             .set("Content-Type", "application/json")
             .set("Accept", "application/json")
-            .set("User-Agent", "MoonFros/0.1 (Tentuitive Studios)")
+            .set("User-Agent", "MoonFros/1.0 (Tentuitive Studios)")
             .send_json(payload)
             .map_err(|e| format!("AniList request failed: {e}"))?;
         let json: serde_json::Value = response
@@ -132,21 +299,33 @@ impl MetadataProvider for Tmdb {
     }
 
     fn search(&self, query: &MetadataQuery) -> Result<Vec<MetadataCandidate>, String> {
+        // `multi` covers films and series in one call, so a TV episode does not
+        // come back "not found" the way a movie-only search did.
+        // v3 keys go in the query string; v4 read tokens are JWTs and must be
+        // sent as a Bearer header instead.
+        let bearer = self.api_key.starts_with("ey") && self.api_key.len() > 40;
+        let key_param = if bearer {
+            String::new()
+        } else {
+            format!("api_key={}&", encode(&self.api_key))
+        };
         let mut url = format!(
-            "https://api.themoviedb.org/3/search/movie?api_key={}&query={}&include_adult=false&language=en-US",
-            encode(&self.api_key),
+            "https://api.themoviedb.org/3/search/multi?{}query={}&include_adult=false&language=en-US&page=1",
+            key_param,
             encode(&query.title)
         );
         if let Some(year) = query.year {
             url.push_str(&format!("&year={year}"));
         }
 
-        let response = match ureq::get(&url)
+        let mut request = ureq::get(&url)
             .timeout(std::time::Duration::from_secs(20))
             .set("Accept", "application/json")
-            .set("User-Agent", "MoonFros/0.1 (Tentuitive Studios)")
-            .call()
-        {
+            .set("User-Agent", "MoonFros/1.0 (Tentuitive Studios)");
+        if bearer {
+            request = request.set("Authorization", &format!("Bearer {}", self.api_key));
+        }
+        let response = match request.call() {
             Ok(r) => r,
             Err(ureq::Error::Status(401, _)) => {
                 return Err("TMDB rejected the API key. Check it in settings.".to_string())
@@ -165,8 +344,13 @@ impl MetadataProvider for Tmdb {
 
         let mut out = Vec::new();
         for item in results {
+            // People are part of a multi search but carry no title to show.
+            if item.get("media_type").and_then(|v| v.as_str()) == Some("person") {
+                continue;
+            }
             let title = item
                 .get("title")
+                .or_else(|| item.get("name"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
@@ -175,11 +359,13 @@ impl MetadataProvider for Tmdb {
             }
             let year = item
                 .get("release_date")
+                .or_else(|| item.get("first_air_date"))
                 .and_then(|v| v.as_str())
                 .and_then(|s| s.get(0..4))
                 .and_then(|s| s.parse::<i64>().ok());
             let original = item
                 .get("original_title")
+                .or_else(|| item.get("original_name"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
@@ -262,6 +448,20 @@ fn read_cache(conn: &Connection, key: &str) -> Result<Option<Vec<MetadataCandida
     Ok(payload.and_then(|p| serde_json::from_str(&p).ok()))
 }
 
+/// The cached answer even after it expired. Used when the network is down, so
+/// an offline app keeps the results it already knows instead of failing.
+fn read_cache_stale(conn: &Connection, key: &str) -> Result<Option<Vec<MetadataCandidate>>, String> {
+    let payload: Option<String> = conn
+        .query_row(
+            "SELECT payload FROM metadata_cache WHERE key = ?1",
+            params![key],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    Ok(payload.and_then(|p| serde_json::from_str(&p).ok()))
+}
+
 fn write_cache(
     conn: &Connection,
     key: &str,
@@ -304,30 +504,11 @@ pub fn fetch(conn: &mut Connection, path: &str) -> Result<MetadataResult, String
         Box::new(Tmdb { api_key: key })
     };
 
-    let query = MetadataQuery {
-        title: title.clone(),
-        year: parsed.year,
-        is_anime,
-    };
-    let cache_key = format!(
-        "{}:{}:{}",
-        provider.name(),
-        normalize_title(&title),
-        parsed.year.map(|y| y.to_string()).unwrap_or_default()
-    );
-
-    let candidates = match read_cache(conn, &cache_key)? {
-        Some(cached) => cached,
-        None => {
-            let found = provider.search(&query)?;
-            write_cache(conn, &cache_key, provider.name(), &found)?;
-            found
-        }
-    };
+    let candidates = collect_candidates(conn, provider.as_ref(), &title, parsed.year)?;
 
     if candidates.is_empty() {
         return Err(format!(
-            "{} found no match for {:?}",
+            "{} found no match for {:?}. Open Info to edit the search words.",
             provider.name(),
             title
         ));
@@ -362,7 +543,80 @@ pub fn fetch(conn: &mut Connection, path: &str) -> Result<MetadataResult, String
             poster_url: result.poster_url.clone(),
         },
     );
+    cache_poster(conn, &result);
     Ok(result)
+}
+
+fn provider_for(
+    conn: &Connection,
+    is_anime: bool,
+    choice: Option<&str>,
+) -> Result<Box<dyn MetadataProvider>, String> {
+    match choice.unwrap_or(if is_anime { "anilist" } else { "tmdb" }) {
+        "anilist" => Ok(Box::new(AniList)),
+        _ => {
+            let key = get_setting(conn, SETTING_TMDB_KEY)?
+                .filter(|k| !k.trim().is_empty())
+                .ok_or_else(|| {
+                    "TMDB API key is not set. Add it in Settings, or choose AniList.".to_string()
+                })?;
+            Ok(Box::new(Tmdb { api_key: key }))
+        }
+    }
+}
+
+/// Searches with a title the user can edit, and returns every candidate, best
+/// first. This is what the Info panel uses when the automatic match fails.
+pub fn search(
+    conn: &mut Connection,
+    path: &str,
+    query: &str,
+    year: Option<i64>,
+    choice: Option<&str>,
+) -> Result<Vec<MetadataResult>, String> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Err("type a title to search for".to_string());
+    }
+    let parsed = moonfros_core::parse_path(path);
+    let is_anime = choice == Some("anilist") || (choice.is_none() && (parsed.is_anime || parsed.is_ova));
+    let provider = provider_for(conn, is_anime, choice)?;
+    let search_year = year.and_then(|y| u16::try_from(y).ok()).or(parsed.year);
+    let candidates = collect_candidates(conn, provider.as_ref(), trimmed, search_year)?;
+    let score_query = clean_query(trimmed);
+    let score_query = if score_query.is_empty() {
+        trimmed
+    } else {
+        &score_query
+    };
+    let mut scored: Vec<(f64, MetadataResult)> = candidates
+        .into_iter()
+        .map(|c| {
+            let mut score = moonfros_core::metadata::candidate_score(score_query, &c);
+            if let (Some(q), Some(cy)) = (search_year, c.year) {
+                if i64::from(q) == cy {
+                    score += 0.05;
+                }
+            }
+            let result = MetadataResult {
+                provider: c.provider,
+                provider_id: c.provider_id,
+                title: c.title,
+                year: c.year,
+                overview: c.overview,
+                poster_url: c.poster_url,
+                score,
+                query: trimmed.to_string(),
+            };
+            (score, result)
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    let out: Vec<MetadataResult> = scored.into_iter().map(|(_, r)| r).collect();
+    if out.is_empty() {
+        return Err(format!("{} found no results for {:?}", provider.name(), trimmed));
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -399,16 +653,290 @@ pub fn set_tmdb_key(
     set_setting(&conn, SETTING_TMDB_KEY, trimmed)
 }
 
+/// Checks a TMDB key without writing metadata. Settings uses this to give a
+/// clear answer instead of making the user discover a bad key via "not found".
+#[tauri::command]
+pub async fn metadata_test_key(
+    state: tauri::State<'_, crate::storage::Database>,
+) -> Result<String, String> {
+    let key = {
+        let conn = state
+            .conn
+            .lock()
+            .map_err(|_| "database lock was poisoned".to_string())?;
+        get_setting(&conn, SETTING_TMDB_KEY)?
+            .filter(|k| !k.trim().is_empty())
+            .ok_or_else(|| "no TMDB key is saved yet".to_string())?
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let bearer = key.starts_with("ey") && key.len() > 40;
+        let key_param = if bearer {
+            String::new()
+        } else {
+            format!("api_key={}&", encode(&key))
+        };
+        let url = format!(
+            "https://api.themoviedb.org/3/search/multi?{}query=test&page=1",
+            key_param
+        );
+        let mut request = ureq::get(&url)
+            .timeout(std::time::Duration::from_secs(15))
+            .set("Accept", "application/json");
+        if bearer {
+            request = request.set("Authorization", &format!("Bearer {key}"));
+        }
+        match request.call() {
+            Ok(_) => Ok("TMDB key works.".to_string()),
+            Err(ureq::Error::Status(401, _)) => {
+                Err("TMDB rejected this key. Paste a v3 API key from your TMDB account.".to_string())
+            }
+            Err(e) => Err(format!("could not reach TMDB: {e}")),
+        }
+    })
+    .await
+    .map_err(|e| format!("key check failed: {e}"))?
+}
+
 #[tauri::command]
 pub async fn metadata_fetch(
     state: tauri::State<'_, crate::storage::Database>,
     path: String,
+    query: Option<String>,
+    year: Option<i64>,
+    provider: Option<String>,
 ) -> Result<MetadataResult, String> {
     let db_path = state.path.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let mut conn = moonfros_core::db::open(&db_path).map_err(|e| e.to_string())?;
-        fetch(&mut conn, &path)
+        match query.filter(|q| !q.trim().is_empty()) {
+            // A typed query means the user picked the title. Take the best
+            // result and store it, instead of failing a strict match.
+            Some(q) => {
+                let mut found = search(&mut conn, &path, &q, year, provider.as_deref())?;
+                if found.is_empty() {
+                    return Err("no results".to_string());
+                }
+                let best = found.remove(0);
+                store(&mut conn, &path, &best)?;
+                Ok(best)
+            }
+            None => match fetch(&mut conn, &path) {
+                Ok(result) => Ok(result),
+                // No network: answer from what is already saved.
+                Err(e) => match stored(&conn, &path)? {
+                    Some(saved) => Ok(saved),
+                    None => Err(e),
+                },
+            },
+        }
     })
     .await
     .map_err(|e| format!("metadata task failed: {e}"))?
+}
+
+/// Searches with an edited title and returns the choices without saving one.
+#[tauri::command]
+pub async fn metadata_search(
+    state: tauri::State<'_, crate::storage::Database>,
+    path: String,
+    query: String,
+    year: Option<i64>,
+    provider: Option<String>,
+) -> Result<Vec<MetadataResult>, String> {
+    let db_path = state.path.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut conn = moonfros_core::db::open(&db_path).map_err(|e| e.to_string())?;
+        search(&mut conn, &path, &query, year, provider.as_deref())
+    })
+    .await
+    .map_err(|e| format!("metadata task failed: {e}"))?
+}
+
+fn store(conn: &mut Connection, path: &str, result: &MetadataResult) -> Result<(), String> {
+    let saved = crate::library::save_metadata(
+        conn,
+        path,
+        &crate::library::ItemMetadata {
+            provider: result.provider.clone(),
+            provider_id: result.provider_id.clone(),
+            title: result.title.clone(),
+            year: result.year,
+            overview: result.overview.clone(),
+            poster_url: result.poster_url.clone(),
+        },
+    )?;
+    if !saved {
+        return Err("that file is not in the library".to_string());
+    }
+    cache_poster(conn, result);
+    Ok(())
+}
+
+/// Downloads the poster next to the app and records the file, so the card and
+/// the Info panel still show a picture with no connection. A failed download is
+/// not an error: the provider URL stays as the fallback.
+pub(crate) fn cache_poster(conn: &Connection, result: &MetadataResult) {
+    let Some(url) = result.poster_url.as_deref().filter(|u| !u.trim().is_empty()) else {
+        return;
+    };
+    match crate::artwork::ensure(url) {
+        Ok(path) => {
+            let _ = conn.execute(
+                "UPDATE shows SET poster_local = ?1 WHERE provider = ?2 AND provider_id = ?3",
+                params![path, result.provider, result.provider_id],
+            );
+        }
+        Err(e) => tracing::warn!(url = %url, error = %e, "poster was not cached"),
+    }
+}
+
+/// Metadata already saved for this file, used when the network is unreachable.
+pub(crate) fn stored(conn: &Connection, path: &str) -> Result<Option<MetadataResult>, String> {
+    conn.query_row(
+        "SELECT sh.provider, sh.provider_id, sh.title, sh.year, sh.overview, sh.poster_path
+         FROM media_items mi
+         JOIN file_identities fi ON fi.media_item_id = mi.id
+         JOIN shows sh ON sh.id = mi.show_id
+         WHERE fi.absolute_path = ?1 AND sh.provider_id IS NOT NULL",
+        params![path],
+        |r| {
+            Ok(MetadataResult {
+                provider: r.get(0)?,
+                provider_id: r.get(1)?,
+                title: r.get(2)?,
+                year: r.get(3)?,
+                overview: r.get(4)?,
+                poster_url: r.get(5)?,
+                score: 1.0,
+                query: String::new(),
+            })
+        },
+    )
+    .optional()
+    .map_err(|e| e.to_string())
+}
+
+/// Saves a search result the user picked from the list.
+#[tauri::command]
+pub async fn metadata_apply(
+    state: tauri::State<'_, crate::storage::Database>,
+    path: String,
+    provider: String,
+    provider_id: String,
+    title: String,
+    year: Option<i64>,
+    overview: String,
+    poster_url: Option<String>,
+) -> Result<(), String> {
+    let db_path = state.path.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut conn = moonfros_core::db::open(&db_path).map_err(|e| e.to_string())?;
+        let result = MetadataResult {
+            provider,
+            provider_id,
+            title,
+            year,
+            overview,
+            poster_url,
+            score: 1.0,
+            query: String::new(),
+        };
+        store(&mut conn, &path, &result)
+    })
+    .await
+    .map_err(|e| format!("metadata task failed: {e}"))?
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OfflineReport {
+    /// Library files that had no metadata when the download started.
+    pub items: i64,
+    pub matched: i64,
+    pub failed: i64,
+    pub message: Option<String>,
+    pub artwork: crate::artwork::ArtworkReport,
+}
+
+/// Fetches metadata for every item that has none, then downloads every poster.
+/// This is the "download the library for offline use" action in Settings.
+pub(crate) fn cache_offline(db_path: &std::path::Path) -> Result<OfflineReport, String> {
+    let mut conn = moonfros_core::db::open(db_path).map_err(|e| e.to_string())?;
+    let paths: Vec<String> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT fi.absolute_path
+                 FROM media_items mi
+                 JOIN file_identities fi ON fi.media_item_id = mi.id AND fi.missing = 0
+                 WHERE mi.show_id IS NULL
+                 ORDER BY fi.absolute_path",
+            )
+            .map_err(|e| e.to_string())?;
+        let mapped = stmt
+            .query_map([], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        mapped
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?
+    };
+
+    let mut report = OfflineReport {
+        items: paths.len() as i64,
+        matched: 0,
+        failed: 0,
+        message: None,
+        artwork: crate::artwork::ArtworkReport {
+            shows: 0,
+            downloaded: 0,
+            cached: 0,
+            failed: 0,
+            bytes: 0,
+        },
+    };
+    for path in paths {
+        match fetch(&mut conn, &path) {
+            Ok(_) => report.matched += 1,
+            Err(e) => {
+                report.failed += 1;
+                report.message = Some(e);
+            }
+        }
+    }
+    report.artwork = crate::artwork::cache_all(db_path)?;
+    Ok(report)
+}
+
+#[tauri::command]
+pub async fn offline_cache_all(
+    state: tauri::State<'_, crate::storage::Database>,
+) -> Result<OfflineReport, String> {
+    let db_path = state.path.clone();
+    tauri::async_runtime::spawn_blocking(move || cache_offline(&db_path))
+        .await
+        .map_err(|e| format!("offline download failed: {e}"))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clean_query_removes_release_noise() {
+        assert_eq!(
+            clean_query("Breaking.Bad.S02E04.1080p.x264-GROUP"),
+            "Breaking Bad"
+        );
+        assert_eq!(
+            clean_query("[SubsPlease] Sousou no Frieren - 12 (1080p) [ABCD1234]"),
+            "Sousou no Frieren 12"
+        );
+    }
+
+    #[test]
+    fn query_variants_include_a_cleaned_term_and_a_year() {
+        let variants = query_variants("The Matrix 1x03 1999 1080p", Some(1999));
+        let texts: Vec<&str> = variants.iter().map(|(q, _)| q.as_str()).collect();
+        assert!(texts.contains(&"The Matrix"), "{texts:?}");
+        assert!(variants.iter().any(|(q, y)| q == "The Matrix" && *y == Some(1999)));
+        assert!(texts.iter().any(|t| t.starts_with("matrix")), "{texts:?}");
+    }
 }

@@ -1,12 +1,17 @@
 {
   "name": "moonfros-player",
   "private": true,
-  "version": "0.1.0",
+  "version": "1.0.0",
   "type": "module",
+  "description": "A local-first streaming-style media centre for Windows.",
+  "author": "Tentuitive Studios",
+  "license": "UNLICENSED",
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
     "preview": "vite preview",
+    "check": "tsc --noEmit",
+    "test:rust": "cargo test --workspace",
     "tauri": "tauri"
   },
   "dependencies": {

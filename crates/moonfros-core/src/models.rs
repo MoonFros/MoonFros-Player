@@ -1,5 +1,5 @@
-//! Small shared model types. Kept deliberately thin in Phase 0 — the parser and
-//! matcher in Phase 1 add the richer types.
+//! Small shared model types. The parser and
+//! matcher add the richer types.
 
 /// What a file in the library actually is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -1292,6 +1292,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "http-range"
+version = "0.1.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2149c4b4b83390c71fab669730347d578ec6bdf759f2160c581ad8b8819733b4"
+
+[[package]]
 name = "httparse"
 version = "1.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1933,7 +1939,7 @@ dependencies = [
 
 [[package]]
 name = "moonfros"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "libloading 0.8.9",
  "moonfros-core",
@@ -1953,7 +1959,7 @@ dependencies = [
 
 [[package]]
 name = "moonfros-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "rusqlite",
  "serde",
@@ -3298,6 +3304,7 @@ dependencies = [
  "gtk",
  "heck",
  "http",
+ "http-range",
  "jni",
  "libc",
  "log",

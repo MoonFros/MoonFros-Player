@@ -1,7 +1,7 @@
 //! MoonFros core.
 //!
 //! This crate holds everything that is not about *this* machine or *this* UI:
-//! storage, models, and (from Phase 1) filename parsing and matching. It has no
+//! storage, models, filename parsing and matching. It has no
 //! Tauri, no windowing, no network — so the same logic can serve a macOS, Linux
 //! or mobile build later.
 

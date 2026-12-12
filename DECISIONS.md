@@ -1,5 +1,9 @@
 # Decisions
 
+This is a historical engineering log. Old phase labels refer to the original
+build plan, not to parts of the shipped application.
+
+
 Every non-obvious choice made while building MoonFros Player, with the reason.
 Rule of the project: if something is ambiguous and the answer is reversible,
 decide here instead of asking.

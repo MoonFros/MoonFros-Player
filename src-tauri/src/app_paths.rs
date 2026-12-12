@@ -43,3 +43,8 @@ pub fn database_path() -> PathBuf {
 pub fn log_dir() -> PathBuf {
     data_dir().join("logs")
 }
+
+/// Downloaded posters, kept so the library works with no network.
+pub fn artwork_dir() -> PathBuf {
+    data_dir().join("artwork")
+}

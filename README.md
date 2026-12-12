@@ -1,19 +1,38 @@
 # MoonFros Player
 
-A local-first desktop video player and library manager by **Tentuitive Studios**.
+A private, local-first media centre for Windows 10/11. Point it at the folders
+you already have; it indexes them, fetches artwork and show details from TMDB or
+AniList, and plays everything through **libmpv** — behind an interface built like
+a streaming service.
+
 *You shall not buffer.*
 
-Windows 10/11 x64 first. Built with Tauri 2 (Rust) + React/TypeScript, playing
-video through **libmpv** rather than HTML5 `<video>`, so MKV/HEVC/ASS content
-plays exactly as it would in mpv.
+## What it does
 
-## Status
-
-P1 to P9 are built. The last phase, P9, is backup and restore. Settings → Backup saves one file
-with the database (library, settings, profiles) behind a checked header.
-Restore verifies the file, swaps the database and reloads the app. The first-run
-wizard, empty pages, player extras, Recap, My List, ratings, grouped history,
-Home, settings key, themes and profiles from earlier phases still work.
+- **Streaming-style Home** — featured hero, Continue Watching, Top 10, TV shows,
+  Movies, Recently Added and "Because you watched" rows, with hover previews
+  that show artwork, synopsis, quality badges and the first episodes.
+- **Shows from folders** — every folder of episodes becomes one series. Open a
+  series for its full episode list, season filters and an episode search.
+  Searching an episode in the top bar still takes you to its series page.
+- **Editable metadata search** — automatic matching can be overridden. Type any
+  search words and a year, choose TMDB or AniList, and apply a result to the
+  whole series with one click. A Settings → Test key button validates TMDB keys.
+- **A real player** — libmpv with automatic video-output fallback (Direct3D 11,
+  gpu-next, ANGLE and legacy fallbacks) so a driver or codec cannot leave you
+  with sound and a black picture. Sidecar and embedded subtitles (ASS/SRT) load
+  and render; audio and subtitle language memory is per show.
+- **Player tools** — chapter skip, intro/credits skip, next-episode countdown,
+  episode drawer, media info, picture/subtitle/audio timing controls, A–B loop,
+  frame stepping, screenshots, mini player, speed control and a full mpv/VLC-style
+  keyboard map (press `?` in the player).
+- **Profiles and history** — separate progress, ratings, My List and watch time
+  per profile, with grouped history and a yearly/monthly Recap.
+- **Your data stays yours** — one SQLite database, one-file backup and restore,
+  no account, no server and no telemetry.
+- **Native app feel** — frameless window with a custom title bar (drag region and
+  minimise / maximise / close controls), no browser context menu, no text
+  selection, hidden scrollbars and smooth transitions throughout.
 
 ## Requirements to build
 
@@ -22,37 +41,46 @@ Home, settings key, themes and profiles from earlier phases still work.
 - Visual Studio Build Tools with the C++ workload and a Windows 10/11 SDK
 - WebView2 runtime (preinstalled on Windows 11 and current Windows 10)
 
-## First run
+## Install and run
 
 ```bash
 npm install
-# libmpv must be present before the player will start
-npm run tauri dev
+npm run tauri dev      # development
+npm run tauri build    # installer + portable bundle
 ```
 
-### libmpv (`src-tauri/lib/libmpv-2.dll`)
+`libmpv-2.dll` is bundled in the installer. For a fresh source checkout the DLL
+must be placed in `src-tauri/lib` before building (native binaries are gitignored):
 
-Native binaries are gitignored, so a fresh clone needs this step:
+```powershell
+New-Item -ItemType Directory -Force src-tauri/lib
+Invoke-WebRequest -Uri "https://github.com/mpv-player/mpv/releases/download/v0.42.0/libmpv-v0.42.0-x86_64-w64-mingw32-lgpl.zip" -OutFile libmpv.zip
+Expand-Archive -Path libmpv.zip -DestinationPath src-tauri/lib -Force
+```
+
+The project uses LGPL libmpv so the application's own licence stays ours. See
+`DECISIONS.md` for the engineering reasoning behind that and other choices.
+
+## Checks
 
 ```bash
-mkdir -p src-tauri/lib
-curl -L -o /tmp/libmpv.zip \
-  https://github.com/mpv-player/mpv/releases/download/v0.42.0/libmpv-v0.42.0-x86_64-w64-mingw32-lgpl.zip
-unzip -j /tmp/libmpv.zip -d src-tauri/lib
+npm run build           # TypeScript + production bundle
+cargo test --workspace  # parser, matcher, database, scanner and player helpers
 ```
 
-Originally this project used LGPL libmpv builds so the application's own licence
-stays ours. See `DECISIONS.md` for why.
+## Where data lives
 
-## Layout
-
-| Path | What lives there |
+| Item | Path |
 | --- | --- |
-| `crates/moonfros-core` | Pure Rust: filename parsing, matching, models, database. No UI, no network. |
-| `src-tauri` | Tauri shell: windows, commands, scanning, metadata providers, libmpv host. |
-| `src` | React/TypeScript interface. |
+| Database | `%APPDATA%\MoonFros\moonfros.db` |
+| Logs | `%APPDATA%\MoonFros\logs\` |
+| Screenshots | `Pictures\MoonFros\` |
+| Bundled video engine | next to `moonfros.exe` as `libmpv-2.dll` |
 
-## Logs and data
+## Project layout
 
-- Database: `%APPDATA%\MoonFros\moonfros.db`
-- Logs: `%APPDATA%\MoonFros\logs\`
+| Path | Contents |
+| --- | --- |
+| `crates/moonfros-core` | Pure Rust: filename parsing, matching, models, database. |
+| `src-tauri` | Tauri shell: commands, scanning, providers, libmpv host, native video window. |
+| `src` | React/TypeScript interface (`App.tsx` screens, `ui.tsx` shared streaming UI). |

@@ -1,6 +1,6 @@
 [package]
 name = "moonfros"
-version = "0.1.0"
+version = "1.0.0"
 description = "MoonFros Player - You shall not buffer."
 authors = ["Tentuitive Studios"]
 edition = "2021"
@@ -10,7 +10,7 @@ rust-version = "1.77"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = [] }
+tauri = { version = "2", features = ["protocol-asset"] }
 moonfros-core = { path = "../crates/moonfros-core" }
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
@@ -21,6 +21,8 @@ walkdir = "2"
 tauri-plugin-dialog = "2"
 windows-sys = { version = "0.59", features = [
   "Win32_Foundation",
+  "Win32_Security",
+  "Win32_System_Threading",
   "Win32_UI_WindowsAndMessaging",
   "Win32_Graphics_Gdi",
   "Win32_System_LibraryLoader",
@@ -28,6 +30,3 @@ windows-sys = { version = "0.59", features = [
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tracing-appender = "0.2"
-
-[profile.dev]
-incremental = true

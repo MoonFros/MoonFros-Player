@@ -1,4 +1,4 @@
-//! Phase 2 playback: one libmpv instance bound to a native child window, plus
+//! Playback: one libmpv instance bound to a native child window, plus
 //! the commands the React player screen uses to open, control and inspect it.
 //!
 //! The session is a single global because one window plays one file at a time.
@@ -15,6 +15,155 @@ struct Session {
     mpv: mpv::MpvHandle,
     child: isize,
     path: String,
+    /// Which video-output plan is in use. See `PLANS`.
+    plan: usize,
+    /// Logical rectangle of the video surface, kept so a plan change can
+    /// reopen the file without the UI having to measure it again.
+    rect: (f64, f64, f64, f64),
+}
+
+/// Video-output plans, tried in order on every file. mpv's Windows docs warn
+/// that `gpu-api=auto` / `gpu-context=auto` can pick ANGLE or Vulkan for an
+/// embedded HWND and fail to present (audio still plays), and that D3D11
+/// flip-model swapchains black out in child windows. Each plan pins both the
+/// API and the context and disables flip-model presentation.
+#[derive(Clone, Copy)]
+struct VoPlan {
+    label: &'static str,
+    vo: &'static str,
+    gpu_api: &'static str,
+    gpu_context: &'static str,
+    hwdec: &'static str,
+}
+
+const PLANS: [VoPlan; 6] = [
+    VoPlan {
+        label: "OpenGL / Win32",
+        vo: "gpu",
+        gpu_api: "opengl",
+        gpu_context: "win32",
+        hwdec: "no",
+    },
+    VoPlan {
+        label: "Direct3D 11",
+        vo: "gpu",
+        gpu_api: "d3d11",
+        gpu_context: "d3d11",
+        hwdec: "no",
+    },
+    VoPlan {
+        label: "Direct3D 11 VO",
+        vo: "d3d11",
+        gpu_api: "",
+        gpu_context: "",
+        hwdec: "no",
+    },
+    VoPlan {
+        label: "gpu-next",
+        vo: "gpu-next",
+        gpu_api: "d3d11",
+        gpu_context: "d3d11",
+        hwdec: "no",
+    },
+    VoPlan {
+        label: "Legacy Direct3D",
+        vo: "direct3d",
+        gpu_api: "",
+        gpu_context: "",
+        hwdec: "no",
+    },
+    VoPlan {
+        label: "D3D11 hardware decode",
+        vo: "gpu",
+        gpu_api: "d3d11",
+        gpu_context: "d3d11",
+        hwdec: "auto-copy",
+    },
+];
+
+fn configure_plan(api: &MpvApi, mpv: mpv::MpvHandle, plan: usize) -> Result<(), String> {
+    let plan = PLANS[plan.min(PLANS.len() - 1)];
+    api.set_option(mpv, "vo", plan.vo)?;
+    api.set_option(mpv, "hwdec", plan.hwdec)?;
+    if !plan.gpu_api.is_empty() {
+        api.set_option(mpv, "gpu-api", plan.gpu_api)?;
+    }
+    if !plan.gpu_context.is_empty() {
+        api.set_option(mpv, "gpu-context", plan.gpu_context)?;
+    }
+    // Both flip-model implementations are known to black out in child windows.
+    let _ = api.set_option(mpv, "d3d11-flip", "no");
+    let _ = api.set_option(mpv, "angle-flip", "no");
+    if plan.gpu_api == "opengl" {
+        let _ = api.set_option(mpv, "opengl-swapinterval", "0");
+    }
+    Ok(())
+}
+
+/// A VO can report "configured" while still painting nothing into an embedded
+/// HWND. Capture the actual window contents and reject a blank result so the
+/// caller tries the next output plan. The threshold is deliberately low: only
+/// a completely black/empty image is treated as a failure.
+fn picture_probe(api: &MpvApi, mpv: mpv::MpvHandle) -> bool {
+    let path = std::env::temp_dir().join(format!(
+        "moonfros-vo-probe-{}.png",
+        std::process::id()
+    ));
+    let target = path.to_string_lossy().to_string();
+    if api
+        .run_command(mpv, &["screenshot-to-file", &target, "window"])
+        .is_err()
+    {
+        return false;
+    }
+    let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    let _ = std::fs::remove_file(&path);
+    bytes > 4_000
+}
+
+/// A live picture needs a VO, a configured window and real frame metadata.
+/// `vo-configured` alone is not enough when `force-window` is used.
+fn video_output_active(api: &MpvApi, mpv: mpv::MpvHandle) -> bool {
+    let vo = api.get_string(mpv, "current-vo").unwrap_or_default();
+    if vo.is_empty() || vo == "no" || vo == "libmpv" {
+        return false;
+    }
+    let configured = api
+        .get_string(mpv, "vo-configured")
+        .map(|v| v == "yes")
+        .unwrap_or(false);
+    configured
+        && (api.get_string(mpv, "video-format").is_some()
+            || api.get_i64(mpv, "video-params/w").unwrap_or(0) > 0)
+}
+
+/// Waits until mpv has opened the file (a duration or a picture size).
+fn wait_opened(api: &MpvApi, mpv: mpv::MpvHandle, millis: u64) -> bool {
+    let steps = (millis / 100).max(1);
+    for _ in 0..steps {
+        api.pump_events(mpv);
+        if api.get_f64(mpv, "duration").unwrap_or(0.0) > 0.05
+            || api.get_i64(mpv, "width").unwrap_or(0) > 0
+        {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    false
+}
+
+/// Waits for a video output to be live. A silent empty value here means the
+/// picture could not be shown, which is the audio-only symptom.
+fn wait_video_output(api: &MpvApi, mpv: mpv::MpvHandle, millis: u64) -> bool {
+    let steps = (millis / 100).max(1);
+    for _ in 0..steps {
+        api.pump_events(mpv);
+        if video_output_active(api, mpv) {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    video_output_active(api, mpv)
 }
 
 // The raw mpv handle is not `Send` by itself, but every use is serialised by
@@ -37,16 +186,24 @@ pub struct PlayerStatus {
     pub position: f64,
     pub duration: f64,
     pub volume: f64,
+    pub muted: bool,
+    pub speed: f64,
     pub width: i64,
     pub height: i64,
     pub video_codec: String,
     pub audio_codec: String,
     pub hwdec: String,
     pub dropped: i64,
-    /// Human-readable badges derived from the Phase 1 filename parser.
+    /// Human-readable badges derived from the filename parser.
     pub tags: Vec<String>,
     /// 4K / 1080p / 720p / HDR / Dual Audio, from the video size, tracks and name.
     pub quality: Vec<String>,
+    /// Active video output, for example `gpu-next`.
+    pub renderer: String,
+    /// True when the picture path is a fallback plan, not the first choice.
+    pub software_video: bool,
+    /// Friendly name of the active output plan, shown in the player.
+    pub output_label: String,
     pub chapters: Vec<Chapter>,
     /// Intro and credits ranges found from chapter titles.
     pub intro: Option<TimeRange>,
@@ -91,6 +248,8 @@ impl Default for PlayerStatus {
             position: 0.0,
             duration: 0.0,
             volume: 0.0,
+            muted: false,
+            speed: 1.0,
             width: 0,
             height: 0,
             video_codec: String::new(),
@@ -99,6 +258,9 @@ impl Default for PlayerStatus {
             dropped: 0,
             tags: Vec::new(),
             quality: Vec::new(),
+            renderer: String::new(),
+            software_video: false,
+            output_label: String::new(),
             chapters: Vec::new(),
             intro: None,
             credits: None,
@@ -185,7 +347,7 @@ fn find_ranges(chapters: &[Chapter], duration: f64) -> (Option<TimeRange>, Optio
     (intro, credits)
 }
 
-/// The Phase 1 parser output, flattened for JSON.
+/// The filename parser output, flattened for JSON.
 #[derive(Debug, Clone, Serialize)]
 pub struct ParsedInfo {
     pub file_name: String,
@@ -271,6 +433,11 @@ fn status_for(session: &Session) -> PlayerStatus {
         position: api.get_f64(mpv, "time-pos").unwrap_or(0.0),
         duration: api.get_f64(mpv, "duration").unwrap_or(0.0),
         volume: api.get_f64(mpv, "volume").unwrap_or(0.0),
+        muted: api
+            .get_string(mpv, "mute")
+            .map(|v| v == "yes")
+            .unwrap_or(false),
+        speed: api.get_f64(mpv, "speed").unwrap_or(1.0),
         width: api.get_i64(mpv, "width").unwrap_or(0),
         height: api.get_i64(mpv, "height").unwrap_or(0),
         video_codec: api.get_string(mpv, "video-codec").unwrap_or_default(),
@@ -282,6 +449,9 @@ fn status_for(session: &Session) -> PlayerStatus {
             tags
         },
         quality: Vec::new(),
+        renderer: api.get_string(mpv, "current-vo").unwrap_or_default(),
+        software_video: session.plan > 0,
+        output_label: PLANS[session.plan.min(PLANS.len() - 1)].label.to_string(),
         chapters: Vec::new(),
         intro: None,
         credits: None,
@@ -308,7 +478,88 @@ fn status_for(session: &Session) -> PlayerStatus {
     status
 }
 
-/// Opens `path` in the player, replacing anything already loaded.
+/// Creates, initialises and loads one mpv instance with one output plan.
+/// Returns the live handle only when a picture is confirmed (or the file has no
+/// video track at all, in which case sound-only playback is expected).
+fn start_plan(
+    child: isize,
+    path: &str,
+    plan: usize,
+) -> Result<(MpvApi, mpv::MpvHandle), String> {
+    let api = load_api()?;
+    let mpv = api.new_mpv();
+    if mpv.is_null() {
+        return Err("mpv_create returned null".to_string());
+    }
+
+    let setup = (|| -> Result<(), String> {
+        api.set_option(mpv, "config", "no")?;
+        api.set_option(mpv, "terminal", "no")?;
+        // mpv manual: on Win32 `wid` must be a non-negative value cast from
+        // the 32-bit HWND. A 64-bit sign-extended handle makes mpv create a
+        // detached window instead of embedding the video.
+        api.set_option_int(mpv, "wid", (child as u32) as i64)?;
+        configure_plan(&api, mpv, plan)?;
+        api.set_option(mpv, "volume", "70")?;
+        api.set_option(mpv, "osc", "no")?;
+        api.set_option(mpv, "osd-level", "0")?;
+        api.set_option(mpv, "input-default-bindings", "no")?;
+        api.set_option(mpv, "input-vo-keyboard", "no")?;
+        api.set_option(mpv, "keep-open", "yes")?;
+        api.set_option(mpv, "sub-auto", "fuzzy")?;
+        api.set_option(mpv, "sid", "auto")?;
+        api.set_option(mpv, "sub-visibility", "yes")?;
+        api.set_option(mpv, "embeddedfonts", "yes")?;
+        api.set_option(mpv, "audio-file-auto", "fuzzy")?;
+        api.set_option(mpv, "autoload-files", "yes")?;
+        Ok(())
+    })();
+    if let Err(e) = setup {
+        api.terminate(mpv);
+        return Err(e);
+    }
+
+    let rc = api.init(mpv);
+    if rc < 0 {
+        let message = format!("mpv_initialize failed: {}", api.error_text(rc));
+        api.terminate(mpv);
+        return Err(message);
+    }
+
+    if let Err(e) = api.run_command(mpv, &["loadfile", path, "replace"]) {
+        api.terminate(mpv);
+        return Err(format!("mpv could not load this file: {e}"));
+    }
+    if !wait_opened(&api, mpv, 8_000) {
+        api.terminate(mpv);
+        return Err("mpv could not open this file".to_string());
+    }
+    let has_video = api.get_i64(mpv, "width").unwrap_or(0) > 0
+        || api.get_string(mpv, "video-format").is_some();
+    if has_video {
+        if !wait_video_output(&api, mpv, 3_000) {
+            api.terminate(mpv);
+            return Err("video output did not start".to_string());
+        }
+        // Give the VO a frame, then verify it actually presented one.
+        std::thread::sleep(std::time::Duration::from_millis(350));
+        api.pump_events(mpv);
+        if !picture_probe(&api, mpv) {
+            api.terminate(mpv);
+            return Err("video output produced a blank picture".to_string());
+        }
+    }
+    tracing::info!(
+        plan = plan,
+        vo = %api.get_string(mpv, "current-vo").unwrap_or_default(),
+        "playback started"
+    );
+    Ok((api, mpv))
+}
+
+/// Opens `path` in the player, replacing anything already loaded. Every output
+/// plan is tried automatically, so a GPU/driver that cannot present into the
+/// embedded window never leaves the user with sound and a black picture.
 pub(crate) fn open(
     app: &tauri::AppHandle,
     window: &tauri::WebviewWindow,
@@ -322,10 +573,13 @@ pub(crate) fn open(
         destroy(app, old);
     }
 
-    let parent = window
+    let top_level = window
         .hwnd()
         .map_err(|e| format!("could not get the native window handle: {e}"))?
         .0 as isize;
+    // Parent to the WebView2 host so the video composites above the page
+    // instead of behind its DirectComposition surface.
+    let parent = unsafe { mpv::webview_host(top_level) };
     let scale = window.scale_factor().unwrap_or(1.0);
     let px = (x * scale).round() as i32;
     let py = (y * scale).round() as i32;
@@ -336,59 +590,39 @@ pub(crate) fn open(
         mpv::create_video_child_rect(parent, px, py, pw, ph)
     })??;
 
-    let result = (|| -> Result<PlayerStatus, String> {
-        let api = load_api()?;
-        let mpv = api.new_mpv();
-        if mpv.is_null() {
-            return Err("mpv_create returned null".to_string());
+    let mut last_error = "no video output could be started".to_string();
+    let mut opened = None;
+    for plan in 0..PLANS.len() {
+        match start_plan(child, path, plan) {
+            Ok((api, mpv)) => {
+                opened = Some((api, mpv, plan));
+                break;
+            }
+            Err(e) => {
+                last_error = e;
+                tracing::warn!(plan = plan, error = %last_error, "video output plan failed");
+            }
         }
-
-        let setup = (|| -> Result<(), String> {
-            api.set_option(mpv, "config", "no")?;
-            api.set_option(mpv, "terminal", "no")?;
-            api.set_option(mpv, "wid", &(child as usize).to_string())?;
-            api.set_option(mpv, "hwdec", "d3d11va")?;
-            api.set_option(mpv, "volume", "70")?;
-            api.set_option(mpv, "osc", "no")?;
-            api.set_option(mpv, "osd-level", "0")?;
-            api.set_option(mpv, "input-default-bindings", "no")?;
-            api.set_option(mpv, "input-vo-keyboard", "no")?;
-            api.set_option(mpv, "keep-open", "yes")?;
-            Ok(())
-        })();
-        if let Err(e) = setup {
-            api.terminate(mpv);
-            return Err(e);
-        }
-
-        let rc = api.init(mpv);
-        if rc < 0 {
-            let message = format!("mpv_initialize failed: {}", api.error_text(rc));
-            api.terminate(mpv);
-            return Err(message);
-        }
-
-        api.run_command(mpv, &["loadfile", path, "replace"])?;
-
-        {
-            let mut guard = SESSION
-                .lock()
-                .map_err(|_| "player lock was poisoned".to_string())?;
-            *guard = Some(Session {
-                api,
-                mpv,
-                child,
-                path: path.to_string(),
-            });
-        }
-
-        Ok(player_status())
-    })();
-
-    if result.is_err() {
-        let _ = mpv::on_main_thread(app, move || unsafe { mpv::destroy_video_child(child) });
     }
-    result
+
+    let Some((api, mpv, plan)) = opened else {
+        let _ = mpv::on_main_thread(app, move || unsafe { mpv::destroy_video_child(child) });
+        return Err(last_error);
+    };
+    {
+        let mut guard = SESSION
+            .lock()
+            .map_err(|_| "player lock was poisoned".to_string())?;
+        *guard = Some(Session {
+            api,
+            mpv,
+            child,
+            path: path.to_string(),
+            plan,
+            rect: (x, y, w, h),
+        });
+    }
+    Ok(player_status())
 }
 
 // ---------------------------------------------------------------------------
@@ -405,15 +639,51 @@ pub async fn player_open(
     w: f64,
     h: f64,
 ) -> Result<PlayerStatus, String> {
-    open(&app, &window, &path, x, y, w, h)
+    let log_path = path.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        open(&app, &window, &path, x, y, w, h)
+    })
+    .await
+    .map_err(|e| format!("player task failed: {e}"))?;
+    if let Err(e) = &result {
+        tracing::error!(path = %log_path, "player open failed: {e}");
+    }
+    result
 }
 
+/// Closes the player. When `path` is given, the close only happens if that
+/// video is still the one loaded, so a late close from the previous screen
+/// cannot kill a video that just started.
 #[tauri::command]
-pub async fn player_close(app: tauri::AppHandle) -> Result<(), String> {
-    if let Some(session) = take_session() {
-        destroy(&app, session);
+pub async fn player_close(app: tauri::AppHandle, path: Option<String>) -> Result<(), String> {
+    let Some(session) = take_session() else {
+        return Ok(());
+    };
+    if let Some(expected) = path {
+        if session.path != expected {
+            if let Ok(mut guard) = SESSION.lock() {
+                *guard = Some(session);
+            }
+            return Ok(());
+        }
     }
+    destroy(&app, session);
     Ok(())
+}
+
+/// The mouse pointer in screen pixels. The native video window covers the page,
+/// so it can swallow mouse moves; the player polls this to wake its controls.
+#[tauri::command]
+pub fn cursor_position() -> Option<(f64, f64)> {
+    #[cfg(windows)]
+    {
+        let mut point = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
+        let ok = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut point) };
+        if ok != 0 {
+            return Some((point.x as f64, point.y as f64));
+        }
+    }
+    None
 }
 
 #[tauri::command]
@@ -473,6 +743,342 @@ pub fn player_set_volume(volume: f64) -> Result<PlayerStatus, String> {
         .api
         .set_property(session.mpv, "volume", &format!("{value:.0}"))?;
     Ok(status_for(session))
+}
+
+/// Seeks forward or back from the current position, in seconds.
+#[tauri::command]
+pub fn player_seek_relative(delta: f64) -> Result<PlayerStatus, String> {
+    let guard = SESSION
+        .lock()
+        .map_err(|_| "player lock was poisoned".to_string())?;
+    let Some(session) = guard.as_ref() else {
+        return Ok(PlayerStatus::default());
+    };
+    session.api.run_command(
+        session.mpv,
+        &["seek", &format!("{delta:.3}"), "relative", "exact"],
+    )?;
+    Ok(status_for(session))
+}
+
+#[tauri::command]
+pub fn player_set_speed(speed: f64) -> Result<PlayerStatus, String> {
+    let guard = SESSION
+        .lock()
+        .map_err(|_| "player lock was poisoned".to_string())?;
+    let Some(session) = guard.as_ref() else {
+        return Ok(PlayerStatus::default());
+    };
+    let value = speed.clamp(0.25, 4.0);
+    session
+        .api
+        .set_property(session.mpv, "speed", &format!("{value:.2}"))?;
+    Ok(status_for(session))
+}
+
+#[tauri::command]
+pub fn player_set_mute(mute: bool) -> Result<PlayerStatus, String> {
+    let guard = SESSION
+        .lock()
+        .map_err(|_| "player lock was poisoned".to_string())?;
+    let Some(session) = guard.as_ref() else {
+        return Ok(PlayerStatus::default());
+    };
+    session
+        .api
+        .set_property(session.mpv, "mute", if mute { "yes" } else { "no" })?;
+    Ok(status_for(session))
+}
+
+/// Steps to the next audio track, or the next subtitle track (including off).
+#[tauri::command]
+pub fn player_cycle_track(kind: String) -> Result<PlayerStatus, String> {
+    let guard = SESSION
+        .lock()
+        .map_err(|_| "player lock was poisoned".to_string())?;
+    let Some(session) = guard.as_ref() else {
+        return Ok(PlayerStatus::default());
+    };
+    let status = status_for(session);
+    let tracks = if kind == "sub" {
+        &status.subtitle
+    } else {
+        &status.audio
+    };
+    if tracks.is_empty() {
+        return Ok(status);
+    }
+    let current = tracks
+        .iter()
+        .position(|t| t.selected)
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    let property = if kind == "sub" { "sid" } else { "aid" };
+    // Subtitles cycle through off first; audio never goes silent by accident.
+    if kind == "sub" && current >= tracks.len() {
+        session.api.set_property(session.mpv, property, "no")?;
+    } else {
+        let track = &tracks[current % tracks.len()];
+        session
+            .api
+            .set_property(session.mpv, property, &track.id.to_string())?;
+    }
+    Ok(status_for(session))
+}
+
+/// Moves to the next video-output plan and reloads the same file. This is the
+/// manual counterpart of the automatic fallback used when a file opens.
+#[tauri::command]
+pub fn player_fix_video(app: tauri::AppHandle) -> Result<PlayerStatus, String> {
+    let current = {
+        let guard = SESSION
+            .lock()
+            .map_err(|_| "player lock was poisoned".to_string())?;
+        let Some(session) = guard.as_ref() else {
+            return Err("no video is open".to_string());
+        };
+        (
+            session.child,
+            session.path.clone(),
+            session.plan,
+            session.rect,
+        )
+    };
+    let (child, path, plan, rect) = current;
+    let mut last_error = String::new();
+    let mut next = None;
+    for step in 1..=PLANS.len() {
+        let candidate = (plan + step) % PLANS.len();
+        match start_plan(child, &path, candidate) {
+            Ok((api, mpv)) => {
+                next = Some((api, mpv, candidate));
+                break;
+            }
+            Err(e) => last_error = e,
+        }
+    }
+    let Some((api, mpv, plan)) = next else {
+        return Err(format!("no video output worked: {last_error}"));
+    };
+    // The old instance is only dropped once the replacement is live.
+    if let Some(old) = take_session() {
+        old.api.terminate(old.mpv);
+    }
+    mpv::on_main_thread(&app, move || unsafe {
+        mpv::raise_video_child(child);
+    })?;
+    let mut guard = SESSION
+        .lock()
+        .map_err(|_| "player lock was poisoned".to_string())?;
+    *guard = Some(Session {
+        api,
+        mpv,
+        child,
+        path,
+        plan,
+        rect,
+    });
+    Ok(status_for(guard.as_ref().unwrap()))
+}
+
+/// Adds a relative change to one of mpv's numeric properties. `kind` is one
+/// of sub-delay, audio-delay, brightness, contrast, gamma, saturation, speed.
+#[tauri::command]
+pub fn player_adjust(kind: String, delta: f64) -> Result<PlayerStatus, String> {
+    let allowed = [
+        "sub-delay",
+        "audio-delay",
+        "brightness",
+        "contrast",
+        "gamma",
+        "saturation",
+        "speed",
+    ];
+    if !allowed.contains(&kind.as_str()) {
+        return Err(format!("unsupported adjustment: {kind}"));
+    }
+    let guard = SESSION
+        .lock()
+        .map_err(|_| "player lock was poisoned".to_string())?;
+    let Some(session) = guard.as_ref() else {
+        return Ok(PlayerStatus::default());
+    };
+    session
+        .api
+        .run_command(session.mpv, &["add", &kind, &format!("{delta:.3}")])?;
+    Ok(status_for(session))
+}
+
+/// Steps one frame forward or backward, like mpv's `.` and `,` keys.
+#[tauri::command]
+pub fn player_frame_step(back: bool) -> Result<PlayerStatus, String> {
+    let guard = SESSION
+        .lock()
+        .map_err(|_| "player lock was poisoned".to_string())?;
+    let Some(session) = guard.as_ref() else {
+        return Ok(PlayerStatus::default());
+    };
+    let command = if back { "frame-back-step" } else { "frame-step" };
+    session.api.run_command(session.mpv, &[command])?;
+    Ok(status_for(session))
+}
+
+/// Marks or clears an A-B loop point, like mpv's `l` key.
+#[tauri::command]
+pub fn player_ab_loop() -> Result<String, String> {
+    let guard = SESSION
+        .lock()
+        .map_err(|_| "player lock was poisoned".to_string())?;
+    let Some(session) = guard.as_ref() else {
+        return Err("no video is open".to_string());
+    };
+    session.api.run_command(session.mpv, &["ab-loop"])?;
+    let a = session.api.get_f64(session.mpv, "ab-loop-a").unwrap_or(-1.0);
+    let b = session.api.get_f64(session.mpv, "ab-loop-b").unwrap_or(-1.0);
+    Ok(if a < 0.0 {
+        "A-B loop cleared".to_string()
+    } else if b < 0.0 {
+        format!("A point set at {}", clock_short(a))
+    } else {
+        format!("A-B loop {}-{}", clock_short(a), clock_short(b))
+    })
+}
+
+fn clock_short(seconds: f64) -> String {
+    let total = seconds.max(0.0) as u64;
+    format!("{}:{:02}", total / 60, total % 60)
+}
+
+/// Jumps between chapter markers, like mpv's PgUp/PgDn keys.
+#[tauri::command]
+pub fn player_chapter(delta: i64) -> Result<PlayerStatus, String> {
+    let guard = SESSION
+        .lock()
+        .map_err(|_| "player lock was poisoned".to_string())?;
+    let Some(session) = guard.as_ref() else {
+        return Ok(PlayerStatus::default());
+    };
+    let delta = if delta < 0 { "-1" } else { "1" };
+    session.api.run_command(session.mpv, &["add", "chapter", delta])?;
+    Ok(status_for(session))
+}
+
+#[tauri::command]
+pub fn player_toggle_subtitles() -> Result<PlayerStatus, String> {
+    let guard = SESSION
+        .lock()
+        .map_err(|_| "player lock was poisoned".to_string())?;
+    let Some(session) = guard.as_ref() else {
+        return Ok(PlayerStatus::default());
+    };
+    session
+        .api
+        .run_command(session.mpv, &["cycle", "sub-visibility"])?;
+    Ok(status_for(session))
+}
+
+/// Loads an external subtitle file while the video is open.
+#[tauri::command]
+pub fn player_add_subtitle(path: String) -> Result<PlayerStatus, String> {
+    let guard = SESSION
+        .lock()
+        .map_err(|_| "player lock was poisoned".to_string())?;
+    let Some(session) = guard.as_ref() else {
+        return Err("no video is open".to_string());
+    };
+    session.api.run_command(session.mpv, &["sub-add", &path, "select"])?;
+    Ok(status_for(session))
+}
+
+/// Reloads the current file, for example after adding sidecar subtitles.
+#[tauri::command]
+pub fn player_reload() -> Result<PlayerStatus, String> {
+    let guard = SESSION
+        .lock()
+        .map_err(|_| "player lock was poisoned".to_string())?;
+    let Some(session) = guard.as_ref() else {
+        return Ok(PlayerStatus::default());
+    };
+    let position = session.api.get_f64(session.mpv, "time-pos").unwrap_or(0.0);
+    session
+        .api
+        .run_command(session.mpv, &["loadfile", &session.path, "replace"])?;
+    if position > 1.0 {
+        let _ = session
+            .api
+            .run_command(session.mpv, &["seek", &format!("{position:.3}"), "absolute"]);
+    }
+    Ok(status_for(session))
+}
+
+/// A compact media-info panel, like mpv's `i` key.
+#[tauri::command]
+pub fn player_media_info() -> Result<String, String> {
+    let guard = SESSION
+        .lock()
+        .map_err(|_| "player lock was poisoned".to_string())?;
+    let Some(session) = guard.as_ref() else {
+        return Err("no video is open".to_string());
+    };
+    let api = &session.api;
+    let mpv = session.mpv;
+    let get = |name: &str| api.get_string(mpv, name).unwrap_or_else(|| "-".to_string());
+    Ok(format!(
+        "File: {}\nContainer: {}\nVideo: {} ({}x{})\nAudio: {}\nOutput: {} / hwdec {}\nDropped frames: {}",
+        std::path::Path::new(&session.path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&session.path),
+        get("file-format"),
+        get("video-codec"),
+        api.get_i64(mpv, "width").unwrap_or(0),
+        api.get_i64(mpv, "height").unwrap_or(0),
+        get("audio-codec"),
+        get("current-vo"),
+        get("hwdec-current"),
+        api.get_i64(mpv, "frame-drop-count").unwrap_or(0),
+    ))
+}
+
+/// Brings the native video surface back above the webview. Useful after the
+/// webview regains focus (clicking HTML controls can otherwise bury the video).
+#[tauri::command]
+pub fn player_raise() -> Result<(), String> {
+    let child = SESSION
+        .lock()
+        .map_err(|_| "player lock was poisoned".to_string())?
+        .as_ref()
+        .map(|s| s.child)
+        .unwrap_or(0);
+    unsafe { mpv::raise_video_child(child) };
+    Ok(())
+}
+
+/// Saves a frame to Pictures\\MoonFros and returns the file path.
+#[tauri::command]
+pub fn player_screenshot() -> Result<String, String> {
+    let guard = SESSION
+        .lock()
+        .map_err(|_| "player lock was poisoned".to_string())?;
+    let Some(session) = guard.as_ref() else {
+        return Err("no video is open".to_string());
+    };
+    let base = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .map_err(|_| "could not find the Pictures folder".to_string())?;
+    let dir = std::path::PathBuf::from(base).join("Pictures").join("MoonFros");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let position = session.api.get_f64(session.mpv, "time-pos").unwrap_or(0.0);
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let file = dir.join(format!("frame-{stamp}-{position:.0}s.png"));
+    let target = file.display().to_string();
+    session
+        .api
+        .run_command(session.mpv, &["screenshot-to-file", &target, "video"])?;
+    Ok(target)
 }
 
 const TRACK_MEMORY_PREFIX: &str = "track_memory:";

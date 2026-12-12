@@ -1,6 +1,6 @@
 [package]
 name = "moonfros-core"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
 description = "Platform-independent logic for MoonFros Player: parsing, matching, models, storage schema."
 publish = false

@@ -1,7 +1,20 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { brand } from "./brand";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { artwork, useArtwork } from "./artwork";
+import {
+  Hero,
+  Icon,
+  MediaRow,
+  AppChrome,
+  WindowControls,
+  type HeroSlide,
+  type IconName,
+  type MediaCardData,
+  type SearchItem,
+} from "./ui";
 
 type ScanReport = {
   folder: string;
@@ -36,6 +49,24 @@ type BackupInfo = {
   created_at: string;
 };
 
+type ArtworkStatus = { shows: number; saved: number; missing: number; bytes: number };
+
+type ArtworkReport = {
+  shows: number;
+  downloaded: number;
+  cached: number;
+  failed: number;
+  bytes: number;
+};
+
+type OfflineReport = {
+  items: number;
+  matched: number;
+  failed: number;
+  message: string | null;
+  artwork: ArtworkReport;
+};
+
 type Profile = {
   id: number;
   name: string;
@@ -43,7 +74,7 @@ type Profile = {
   active: boolean;
 };
 
-type Page = "home" | "library" | "history" | "list" | "recap" | "settings";
+type Page = "home" | "library" | "movies" | "series" | "history" | "list" | "recap" | "settings";
 
 type Theme = "dark" | "light" | "system";
 
@@ -96,6 +127,8 @@ type LibEntry = {
   absolute: number | null;
   size_bytes: number;
   folder: string;
+  series_key: string;
+  series_title: string;
   tags: string[];
   added_at: string;
   meta_title: string | null;
@@ -146,6 +179,11 @@ type PlayerStatus = {
   dropped: number;
   tags: string[];
   quality: string[];
+  renderer: string;
+  software_video: boolean;
+  output_label: string;
+  muted: boolean;
+  speed: number;
   chapters: Chapter[];
   intro: TimeRange | null;
   credits: TimeRange | null;
@@ -244,6 +282,7 @@ function EntryCard({
   onInfo: (path: string) => void;
 }) {
   const resume = resumeAt(entry);
+  const poster = useArtwork(entry.meta_poster);
   const percent = entry.duration_ms > 0
     ? Math.min(100, (entry.position_ms / entry.duration_ms) * 100)
     : 0;
@@ -257,9 +296,9 @@ function EntryCard({
         className="block w-full text-left"
       >
         <div className="relative flex aspect-video items-center justify-center overflow-hidden bg-gradient-to-br from-[#1b2340] to-[#0a0d17]">
-          {entry.meta_poster && (
+          {poster && (
             <img
-              src={entry.meta_poster}
+              src={poster}
               alt=""
               className="absolute inset-0 h-full w-full object-cover opacity-70"
               referrerPolicy="no-referrer"
@@ -352,38 +391,367 @@ function EntrySection({
   );
 }
 
+type SeriesGroup = {
+  key: string;
+  title: string;
+  folderTitle: string;
+  entries: LibEntry[];
+  poster: string | null;
+  overview: string | null;
+  year: number | null;
+  seasons: number[];
+  watchedCount: number;
+  next: LibEntry;
+  addedAt: string;
+};
+
+function episodeKey(e: LibEntry): [number, number] {
+  return [e.season ?? 0, e.episode ?? e.absolute ?? 0];
+}
+
+/// Groups every episode of the same show into one series card. The backend
+/// gives each file a `series_key` derived from its folder, so a show folder
+/// stays one series even when episode file names disagree.
+function buildSeries(entries: LibEntry[]): SeriesGroup[] {
+  const groups = new Map<string, LibEntry[]>();
+  for (const e of entries) {
+    if (e.kind !== "episode") continue;
+    const key = e.series_key || e.title.trim().toLowerCase();
+    if (!key) continue;
+    const list = groups.get(key);
+    if (list) list.push(e);
+    else groups.set(key, [e]);
+  }
+  const out: SeriesGroup[] = [];
+  for (const [key, list] of groups) {
+    const sorted = list.slice().sort((a, b) => {
+      const [as, ae] = episodeKey(a);
+      const [bs, be] = episodeKey(b);
+      return as !== bs ? as - bs : ae - be;
+    });
+    const meta = sorted.find((e) => e.meta_title) ?? sorted[0];
+    const folderTitle = sorted.find((e) => e.series_title)?.series_title ?? meta.title;
+    const next =
+      sorted.find((e) => resumeAt(e) > 0) ??
+      sorted.find((e) => !e.watched) ??
+      sorted[0];
+    out.push({
+      key,
+      title: meta.meta_title ?? folderTitle,
+      folderTitle,
+      entries: sorted,
+      poster: sorted.find((e) => e.meta_poster)?.meta_poster ?? null,
+      overview: sorted.find((e) => e.meta_overview)?.meta_overview ?? null,
+      year: sorted.find((e) => (e.meta_year ?? e.year) != null)?.meta_year ??
+        sorted[0].year ?? null,
+      seasons: [...new Set(sorted.map((e) => e.season ?? 0))].sort((a, b) => a - b),
+      watchedCount: sorted.filter((e) => e.watched).length,
+      next,
+      addedAt: sorted.reduce((m, e) => (e.added_at > m ? e.added_at : m), sorted[0].added_at),
+    });
+  }
+  return out;
+}
+
+function episodeLabel(e: LibEntry): string {
+  if (e.season != null && e.episode != null) return `S${pad(e.season)}E${pad(e.episode)}`;
+  if (e.absolute != null) return `Episode ${e.absolute}`;
+  return e.relative_path;
+}
+
+function seriesProgress(group: SeriesGroup): number {
+  const withProgress = group.entries
+    .map((e) => (e.duration_ms > 0 ? e.position_ms / e.duration_ms : 0))
+    .sort((a, b) => b - a)[0];
+  return Math.min(100, Math.round((withProgress ?? 0) * 100));
+}
+
+function SeriesCard({
+  group,
+  onOpen,
+  onInfo,
+}: {
+  group: SeriesGroup;
+  onOpen: (group: SeriesGroup) => void;
+  onInfo: (path: string) => void;
+}) {
+  const percent = seriesProgress(group);
+  const poster = useArtwork(group.poster);
+  return (
+    <div className="mf-card mf-card-poster" title={`Folder: ${group.folderTitle}`}>
+      <button onClick={() => onOpen(group)} className="block h-full w-full text-left">
+        <div className="mf-card-image" style={{ aspectRatio: "2 / 3" }}>
+          {poster ? (
+            <img src={poster} alt="" loading="lazy" referrerPolicy="no-referrer" />
+          ) : (
+            <div className="mf-card-fallback">{group.title.slice(0, 1).toUpperCase()}</div>
+          )}
+        </div>
+        <div className="mf-card-shade" />
+        <span className="mf-card-badges">
+          <em><Icon name="folder" size={10} /> {group.entries.length} ep</em>
+          {group.entries[0].quality.slice(0, 1).map((q) => <em key={q}>{q}</em>)}
+        </span>
+        <span className="mf-card-play"><Icon name="play" size={18} /></span>
+        <div className="mf-card-caption">
+          <span>{group.title}</span>
+          <small>
+            {group.seasons.length > 1 ? `${group.seasons.length} seasons` : "Series"} · {group.watchedCount}/{group.entries.length} watched
+          </small>
+        </div>
+        {percent > 0 && percent < 100 && (
+          <span className="mf-card-progress"><i style={{ width: `${percent}%` }} /></span>
+        )}
+      </button>
+      <button
+        onClick={() => onInfo(group.next.path)}
+        title="Series info"
+        className="absolute right-2 top-2 z-10 rounded-md border border-white/25 bg-black/50 px-2 py-1 text-[10px] text-white/80 transition hover:bg-black/80"
+      >
+        Info
+      </button>
+    </div>
+  );
+}
+
+function SeriesPage({
+  title,
+  focusEpisodeId,
+  onBack,
+  onPlay,
+  onInfo,
+}: {
+  title: string;
+  focusEpisodeId: number | null;
+  onBack: () => void;
+  onPlay: (path: string, start: number) => void;
+  onInfo: (path: string) => void;
+}) {
+  const [view, setView] = useState<LibraryOverview | null>(null);
+  const [season, setSeason] = useState<number | "all">("all");
+  const [filter, setFilter] = useState("");
+  const [inList, setInList] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setError(null);
+    invoke<LibraryOverview>("library_overview")
+      .then((v) => {
+        setView(v);
+        if (focusEpisodeId != null) {
+          const hit = v.entries.find((e) => e.id === focusEpisodeId);
+          if (hit) setSeason(hit.season ?? 0);
+        }
+      })
+      .catch((e) => setError(String(e)));
+  }, [title, focusEpisodeId]);
+
+  async function toggleList() {
+    if (!view) return;
+    const episode = buildSeries(view.entries).find((g) => g.key === title.toLowerCase())?.next;
+    if (!episode) return;
+    try {
+      const added = await invoke<boolean>("my_list_toggle", { path: episode.path });
+      setInList(added);
+    } catch {
+      /* keep the current state */
+    }
+  }
+
+  if (error) {
+    return (
+      <div className="mf-page space-y-3">
+        <button onClick={onBack} className="mf-btn-icon"><Icon name="back" size={14} /> Back</button>
+        <p className="text-sm text-red-400">{error}</p>
+      </div>
+    );
+  }
+  if (!view) return <p className="mf-page text-sm text-[var(--mf-text-3)]">Loading series…</p>;
+  const group = buildSeries(view.entries).find((g) => g.key === title.toLowerCase());
+  if (!group) {
+    return (
+      <div className="mf-page space-y-3">
+        <button onClick={onBack} className="mf-btn-icon"><Icon name="back" size={14} /> Back</button>
+        <EmptyState title="This series is no longer in the library." note="Rescan its folder in Settings." />
+      </div>
+    );
+  }
+
+  const needle = filter.trim().toLowerCase();
+  const episodes = group.entries.filter((e) => {
+    if (season !== "all" && (e.season ?? 0) !== season) return false;
+    if (!needle) return true;
+    return `${episodeLabel(e)} ${e.title} ${e.meta_title ?? ""} ${e.relative_path}`
+      .toLowerCase()
+      .includes(needle);
+  });
+  const next = group.next;
+  const percent = seriesProgress(group);
+
+  return (
+    <div className="mf-page space-y-6">
+      <button onClick={onBack} className="mf-btn-icon">
+        <Icon name="back" size={14} /> Back to library
+      </button>
+
+      <section className="mf-series-hero">
+        <div className="mf-series-poster">
+          {group.poster ? (
+            <img src={artwork(group.poster) ?? undefined} alt="" referrerPolicy="no-referrer" />
+          ) : (
+            <div>{group.title.slice(0, 1).toUpperCase()}</div>
+          )}
+        </div>
+        <div className="flex min-w-0 flex-col justify-center">
+          <div className="mf-eyebrow"><Icon name="spark" size={13} /> Series</div>
+          <h1 className="mf-series-title mt-2">{group.title}</h1>
+          <div className="mf-hero-meta">
+            {[
+              String(group.year ?? ""),
+              `${group.seasons.length} ${group.seasons.length === 1 ? "season" : "seasons"}`,
+              `${group.entries.length} episodes`,
+              `${group.watchedCount} watched`,
+              ...group.entries[0].quality.slice(0, 2),
+            ].filter(Boolean).map((m) => <span key={m}>{m}</span>)}
+          </div>
+          {group.overview && (
+            <p className="mf-clamp-3 mt-3 max-w-2xl text-[13px] leading-relaxed text-[var(--mf-text-2)]">
+              {group.overview}
+            </p>
+          )}
+          {percent > 0 && percent < 100 && (
+            <div className="mt-4 max-w-md">
+              <div className="mb-1 text-[10px] text-[var(--mf-text-3)]">Continue watching · {percent}%</div>
+              <div className="h-1.5 overflow-hidden rounded-full bg-white/10">
+                <div className="h-full rounded-full bg-[var(--mf-accent)]" style={{ width: `${percent}%` }} />
+              </div>
+            </div>
+          )}
+          <div className="mt-5 flex flex-wrap gap-2">
+            <button className="mf-btn-primary" onClick={() => onPlay(next.path, resumeAt(next))}>
+              <Icon name="play" size={17} /> {resumeAt(next) > 0 ? "Resume" : "Play"} {episodeLabel(next)}
+            </button>
+            <button className="mf-btn-icon" onClick={() => void toggleList()}>
+              <Icon name={inList ? "check" : "plus"} size={15} /> {inList ? "In my list" : "My list"}
+            </button>
+            <button className="mf-btn-icon" onClick={() => onInfo(next.path)}>
+              <Icon name="info" size={15} /> Info
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <section>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <h2 className="text-base font-bold">Episodes <span className="text-[var(--mf-text-4)]">{episodes.length}</span></h2>
+          <input
+            className="mf-input w-64"
+            value={filter}
+            onChange={(e) => setFilter(e.target.value)}
+            placeholder="Find an episode…"
+            title="Search episodes in this series"
+          />
+        </div>
+        {group.seasons.length > 1 && (
+          <div className="mt-3 flex flex-wrap gap-2">
+            {(["all", ...group.seasons] as (number | "all")[]).map((s) => (
+              <button
+                key={String(s)}
+                onClick={() => setSeason(s)}
+                className={`mf-chip ${season === s ? "on" : ""}`}
+              >
+                {s === "all" ? "All seasons" : s === 0 ? "Specials" : `Season ${s}`}
+              </button>
+            ))}
+          </div>
+        )}
+        <ul className="mt-4 space-y-2">
+          {episodes.map((e) => {
+            const resume = resumeAt(e);
+            const pct = e.duration_ms > 0 ? Math.min(100, (e.position_ms / e.duration_ms) * 100) : 0;
+            return (
+              <li key={e.id} className={`mf-episode ${e.id === focusEpisodeId ? "focus" : ""}`}>
+                <div className="mf-episode-thumb">
+                  {group.poster ? <img src={artwork(group.poster) ?? undefined} alt="" referrerPolicy="no-referrer" /> : null}
+                </div>
+                <span className="w-16 shrink-0 font-mono text-[11px] text-[var(--mf-accent)]">{episodeLabel(e)}</span>
+                <div className="min-w-0 flex-1">
+                  <div className="truncate text-xs font-semibold text-[var(--mf-text)]">
+                    {e.meta_title ?? e.title}
+                  </div>
+                  <div className="mt-1 flex flex-wrap items-center gap-2 text-[10px] text-[var(--mf-text-4)]">
+                    {e.duration_ms > 0 && <span>{clock(e.duration_ms / 1000)}</span>}
+                    {e.quality.slice(0, 3).map((q) => <span key={q}>{q}</span>)}
+                    {e.watched && <span className="text-emerald-400">✓ Watched</span>}
+                  </div>
+                  {pct > 0 && !e.watched && (
+                    <div className="mt-1.5 h-0.5 w-full max-w-xs overflow-hidden rounded bg-white/10">
+                      <div className="h-full bg-[var(--mf-accent)]" style={{ width: `${pct}%` }} />
+                    </div>
+                  )}
+                </div>
+                <button className="mf-btn-primary px-3 py-1.5 text-[11px]" onClick={() => onPlay(e.path, resume)}>
+                  <Icon name="play" size={13} /> {resume > 0 ? "Resume" : "Play"}
+                </button>
+                <button className="mf-btn-icon px-2 py-1.5" title="Info" onClick={() => onInfo(e.path)}>
+                  <Icon name="info" size={14} />
+                </button>
+              </li>
+            );
+          })}
+        </ul>
+        {episodes.length === 0 && (
+          <p className="mt-4 text-xs text-[var(--mf-text-3)]">No episodes match “{filter}” in this season.</p>
+        )}
+      </section>
+    </div>
+  );
+}
+
 function Library({
   db,
   dbError,
   profileId,
   onPlay,
   playVersion,
+  refreshKey,
+  tab,
+  onTab,
   infoPath,
   onInfoHandled,
   onGo,
+  onOpenSeries,
 }: {
   db: DbStatus | null;
   dbError: string | null;
   profileId: number | null;
   onPlay: (path: string, startSeconds: number) => void;
   playVersion: number;
+  refreshKey: number;
+  tab: LibraryTab;
+  onTab: (tab: LibraryTab) => void;
   infoPath: string | null;
   onInfoHandled: () => void;
   onGo: (page: Page) => void;
+  onOpenSeries: (title: string, focusEpisodeId: number | null) => void;
 }) {
   const [view, setView] = useState<LibraryOverview | null>(null);
   const [busy, setBusy] = useState(false);
   const [report, setReport] = useState<ScanReport | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [pathInput, setPathInput] = useState("");
-  const [sample, setSample] = useState<string | null>(null);
   const [metaPath, setMetaPath] = useState<string | null>(null);
+  const [metaQuery, setMetaQuery] = useState("");
+  const [metaYear, setMetaYear] = useState("");
+  const [metaProvider, setMetaProvider] = useState<"auto" | "tmdb" | "anilist">("auto");
+  const [metaResults, setMetaResults] = useState<MetadataResult[]>([]);
+  const [metaResultsError, setMetaResultsError] = useState<string | null>(null);
+  const [metaSearchBusy, setMetaSearchBusy] = useState(false);
   const [meta, setMeta] = useState<MetadataResult | null>(null);
   const [metaError, setMetaError] = useState<string | null>(null);
   const [metaBusy, setMetaBusy] = useState(false);
   const [query, setQuery] = useState("");
   const [sort, setSort] = useState<SortKey>("title");
-  const [tab, setTab] = useState<LibraryTab>("all");
   const [watchFilter, setWatchFilter] = useState<"all" | "watched" | "unwatched">("all");
   const [resFilter, setResFilter] = useState("all");
   const [yearFilter, setYearFilter] = useState("all");
@@ -400,10 +768,7 @@ function Library({
 
   useEffect(() => {
     void reload();
-    invoke<string | null>("demo_media_path")
-      .then(setSample)
-      .catch(() => setSample(null));
-  }, [reload, profileId, playVersion]);
+  }, [reload, profileId, playVersion, refreshKey]);
 
   useEffect(() => {
     if (!infoPath) return;
@@ -438,14 +803,82 @@ function Library({
     setMetaPath(path);
     setMeta(null);
     setMetaError(null);
+    setMetaResults([]);
+    setMetaResultsError(null);
+    const item = entries.find((e) => e.path === path);
+    setMetaQuery(item?.meta_title ?? item?.series_title ?? item?.title ?? "");
+    setMetaYear(String(item?.meta_year ?? item?.year ?? ""));
+    setMetaProvider("auto");
     setMetaBusy(true);
     try {
-      setMeta(await invoke<MetadataResult>("metadata_fetch", { path }));
+      setMeta(
+        await invoke<MetadataResult>("metadata_fetch", {
+          path,
+          query: null,
+          year: null,
+          provider: null,
+        })
+      );
       await reload();
     } catch (e) {
       setMetaError(String(e));
     } finally {
       setMetaBusy(false);
+    }
+  }
+
+  async function searchMetadata() {
+    if (!metaPath || !metaQuery.trim()) return;
+    setMetaSearchBusy(true);
+    setMetaResultsError(null);
+    setMetaResults([]);
+    try {
+      setMetaResults(
+        await invoke<MetadataResult[]>("metadata_search", {
+          path: metaPath,
+          query: metaQuery.trim(),
+          year: metaYear.trim() ? Number(metaYear.trim()) : null,
+          provider: metaProvider === "auto" ? null : metaProvider,
+        })
+      );
+    } catch (e) {
+      setMetaResultsError(String(e));
+    } finally {
+      setMetaSearchBusy(false);
+    }
+  }
+
+  async function applyMetadata(result: MetadataResult) {
+    if (!metaPath) return;
+    setMetaSearchBusy(true);
+    setMetaResultsError(null);
+    try {
+      const payload = {
+        provider: result.provider,
+        providerId: result.provider_id,
+        title: result.title,
+        year: result.year,
+        overview: result.overview,
+        posterUrl: result.poster_url,
+      };
+      await invoke("metadata_apply", { path: metaPath, ...payload });
+      // One series poster should cover every episode in the same folder.
+      const item = entries.find((e) => e.path === metaPath);
+      if (item) {
+        await Promise.all(
+          entries
+            .filter((e) => e.series_key === item.series_key && e.path !== metaPath)
+            .map((e) => invoke("metadata_apply", { path: e.path, ...payload }))
+        );
+      }
+      setMeta(result);
+      setMetaResults([]);
+      setMetaError(null);
+      await reload();
+    } catch (e) {
+      setMetaResultsError(String(e));
+    } finally {
+      setMetaSearchBusy(false);
     }
   }
 
@@ -514,11 +947,16 @@ function Library({
 
   const entries = view?.entries ?? [];
   const tokens = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
-  const matches = (e: LibEntry) => {
+  const matchesText = (text: string) => {
     if (tokens.length === 0) return true;
-    const hay = `${e.title} ${e.relative_path} ${e.tags.join(" ")} ${e.year ?? ""}`.toLowerCase();
+    const hay = text.toLowerCase();
     return tokens.every((t) => hay.includes(t));
   };
+  const matches = (e: LibEntry) =>
+    matchesText(
+      `${e.title} ${e.meta_title ?? ""} ${e.relative_path} ${e.tags.join(" ")} ${e.year ?? ""} ` +
+        (e.season != null ? `s${pad(e.season)}e${pad(e.episode ?? 0)} ` : "")
+    );
   const resolutionOf = (e: LibEntry): string => {
     const tag = e.tags
       .map((t) => t.toLowerCase())
@@ -527,61 +965,69 @@ function Library({
     return tag === "4k" ? "2160p" : tag;
   };
   const isAnime = (e: LibEntry) => e.tags.some((t) => t.toLowerCase() === "anime");
-  const inTab = (e: LibEntry) =>
-    tab === "movies" ? e.kind === "movie"
-      : tab === "series" ? e.kind === "episode"
-        : tab === "anime" ? isAnime(e)
-          : tab === "review" ? !e.meta_title
-            : true;
-  const searched = entries.filter(matches);
-  const tabCount = (t: LibraryTab) =>
-    searched.filter((e) =>
-      t === "movies" ? e.kind === "movie"
-        : t === "series" ? e.kind === "episode"
-          : t === "anime" ? isAnime(e)
-            : t === "review" ? !e.meta_title
-              : true
-    ).length;
+  const seriesAll = buildSeries(entries);
+  const tabCount = (t: LibraryTab) => {
+    if (t === "movies") return entries.filter(matches).filter((e) => e.kind === "movie").length;
+    if (t === "series") return seriesAll.filter((g) => matchesText(g.title) || g.entries.some(matches)).length;
+    if (t === "anime")
+      return seriesAll.filter(
+        (g) => g.entries.some(isAnime) && (matchesText(g.title) || g.entries.some(matches))
+      ).length;
+    if (t === "review") return entries.filter(matches).filter((e) => !e.meta_title).length;
+    return entries.filter(matches).length;
+  };
   const years = [
     ...new Set(entries.map((e) => e.year).filter((y): y is number => y != null)),
   ].sort((a, b) => b - a);
-  const sorted = searched
-    .filter((e) => inTab(e))
-    .filter((e) =>
-      watchFilter === "all" ? true : watchFilter === "watched" ? e.watched : !e.watched
-    )
-    .filter((e) => resFilter === "all" || resolutionOf(e) === resFilter)
-    .filter((e) => yearFilter === "all" || String(e.year ?? "") === yearFilter)
-    .sort((a, b) => {
-      if (sort === "year") {
-        const ay = a.year ?? 0;
-        const by = b.year ?? 0;
-        if (ay !== by) return by - ay;
-      } else if (sort === "added") {
-        if (a.added_at !== b.added_at) return b.added_at.localeCompare(a.added_at);
-      } else if (sort === "runtime") {
-        if (a.duration_ms !== b.duration_ms) return b.duration_ms - a.duration_ms;
-      } else if (sort === "last") {
-        const ax = a.watched_at ?? "";
-        const bx = b.watched_at ?? "";
-        if (ax !== bx) return bx.localeCompare(ax);
-      }
-      return a.title.localeCompare(b.title, undefined, { sensitivity: "base" });
-    });
-  const continueWatching = sorted.filter((e) => resumeAt(e) > 0);
-  const continuing = new Set(continueWatching.map((e) => e.id));
-  const movies = sorted.filter(
-    (e) => e.kind === "movie" && !continuing.has(e.id)
-  );
-  const episodes = sorted.filter(
-    (e) => e.kind === "episode" && !continuing.has(e.id)
-  );
-  const others = sorted.filter(
-    (e) => e.kind !== "movie" && e.kind !== "episode" && !continuing.has(e.id)
-  );
+  const passes = (e: LibEntry) =>
+    (watchFilter === "all" ? true : watchFilter === "watched" ? e.watched : !e.watched) &&
+    (resFilter === "all" || resolutionOf(e) === resFilter) &&
+    (yearFilter === "all" || String(e.year ?? "") === yearFilter);
+  const bySort = (a: LibEntry, b: LibEntry) => {
+    if (sort === "year") {
+      const ay = a.year ?? 0;
+      const by = b.year ?? 0;
+      if (ay !== by) return by - ay;
+    } else if (sort === "added") {
+      if (a.added_at !== b.added_at) return b.added_at.localeCompare(a.added_at);
+    } else if (sort === "runtime") {
+      if (a.duration_ms !== b.duration_ms) return b.duration_ms - a.duration_ms;
+    } else if (sort === "last") {
+      const ax = a.watched_at ?? "";
+      const bx = b.watched_at ?? "";
+      if (ax !== bx) return bx.localeCompare(ax);
+    }
+    return a.title.localeCompare(b.title, undefined, { sensitivity: "base" });
+  };
+  const visible = entries.filter(matches).filter(passes);
+  const movies = visible.filter((e) => e.kind === "movie").slice().sort(bySort);
+  const others = visible
+    .filter((e) => e.kind !== "movie" && e.kind !== "episode")
+    .slice()
+    .sort(bySort);
+  const showsSeries = tab === "all" || tab === "series" || tab === "anime" || tab === "review";
+  const groups = showsSeries
+    ? seriesAll
+        .filter((g) => matchesText(g.title) || g.entries.some(matches))
+        .map((g) => ({ ...g, entries: g.entries.filter(passes) }))
+        .filter((g) => g.entries.length > 0)
+        .filter((g) => tab !== "anime" || g.entries.some(isAnime))
+        .filter((g) => tab !== "review" || g.entries.some((e) => !e.meta_title))
+        .sort((a, b) => {
+          if (sort === "added") return b.addedAt.localeCompare(a.addedAt);
+          if (sort === "year") return (b.year ?? 0) - (a.year ?? 0);
+          if (sort === "runtime")
+            return b.entries.reduce((n, e) => n + e.duration_ms, 0) -
+              a.entries.reduce((n, e) => n + e.duration_ms, 0);
+          return a.title.localeCompare(b.title, undefined, { sensitivity: "base" });
+        })
+    : [];
+  const continueGroups = groups.filter((g) => g.entries.some((e) => resumeAt(e) > 0));
+  const episodeHits = tokens.length > 0 ? visible.filter((e) => e.kind === "episode").slice(0, 12) : [];
+  const nothingShown = groups.length === 0 && movies.length === 0 && others.length === 0;
 
   return (
-    <div className="mx-auto max-w-6xl space-y-5">
+    <div className="mf-page-inner space-y-5">
           <div className="flex flex-wrap items-center gap-2">
           <button
             onClick={addFolder}
@@ -596,14 +1042,6 @@ function Library({
           >
             Rescan all
           </button>
-          {sample && (
-            <button
-              onClick={() => onPlay(sample, 0)}
-              className="rounded-lg border border-[var(--mf-line-2)] px-3 py-1.5 text-xs text-[var(--mf-text-2)] transition hover:bg-[var(--mf-hover)]"
-            >
-              Play sample clip
-            </button>
-          )}
         </div>
 
           <section className="rounded-xl border border-[var(--mf-line)] bg-[var(--mf-panel)] p-4">
@@ -653,7 +1091,7 @@ function Library({
               {(Object.keys(TAB_LABELS) as LibraryTab[]).map((t) => (
                 <button
                   key={t}
-                  onClick={() => setTab(t)}
+                  onClick={() => onTab(t)}
                   title={`Tab ${TAB_LABELS[t]}`}
                   className={`rounded-lg border px-3 py-1.5 text-xs transition ${
                     tab === t
@@ -733,7 +1171,7 @@ function Library({
                 <option value="runtime">Runtime</option>
               </select>
               <span className="text-[11px] text-[var(--mf-text-4)]">
-                {sorted.length} shown
+                {groups.length + movies.length + others.length} shown
               </span>
             </div>
           )}
@@ -819,26 +1257,74 @@ function Library({
             />
           ) : (
             <>
-              {sorted.length === 0 && (
+              {nothingShown && tokens.length > 0 && (
                 <p className="text-sm text-[var(--mf-text-3)]">
-                  No matches for “{query}”.
+                  No matches for “{query}”. Check the spelling, or search the folder path.
                 </p>
               )}
-              <EntrySection
-                title="Continue watching"
-                entries={continueWatching}
-                onPlay={onPlay}
-                onInfo={openInfo}
-              />
+              {continueGroups.length > 0 && (
+                <section>
+                  <h2 className="text-sm font-semibold text-[var(--mf-text)]">Continue watching</h2>
+                  <div className="mt-2 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
+                    {continueGroups.map((g) => (
+                      <SeriesCard
+                        key={g.key}
+                        group={g}
+                        onOpen={(group) => onOpenSeries(group.key, null)}
+                        onInfo={openInfo}
+                      />
+                    ))}
+                  </div>
+                </section>
+              )}
+              {groups.length > 0 && (
+                <section>
+                  <h2 className="text-sm font-semibold text-[var(--mf-text)]">
+                    TV shows <span className="ml-1 text-[var(--mf-text-4)]">{groups.length}</span>
+                  </h2>
+                  <div className="mt-2 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
+                    {groups.map((g) => (
+                      <SeriesCard
+                        key={g.key}
+                        group={g}
+                        onOpen={(group) => onOpenSeries(group.key, null)}
+                        onInfo={openInfo}
+                      />
+                    ))}
+                  </div>
+                </section>
+              )}
+              {episodeHits.length > 0 && (
+                <section>
+                  <h2 className="text-sm font-semibold text-[var(--mf-text)]">
+                    Episode matches <span className="ml-1 text-[var(--mf-text-4)]">{episodeHits.length}</span>
+                  </h2>
+                  <ul className="mt-2 space-y-1">
+                    {episodeHits.map((e) => (
+                      <li key={e.id}>
+                        <button
+                          onClick={() => onOpenSeries(e.title.trim().toLowerCase(), e.id)}
+                          className="flex w-full flex-wrap items-center gap-3 rounded-lg border border-[var(--mf-line)] bg-[var(--mf-panel)] px-3 py-2 text-left transition hover:border-[var(--mf-accent)]/60 hover:bg-[var(--mf-hover)]"
+                        >
+                          <span className="w-16 shrink-0 font-mono text-[11px] text-[var(--mf-text-3)]">
+                            {episodeLabel(e)}
+                          </span>
+                          <span className="min-w-0 flex-1 truncate text-xs text-[var(--mf-text)]">
+                            {e.meta_title ?? e.title}
+                          </span>
+                          <span className="truncate font-mono text-[10px] text-[var(--mf-text-4)]">
+                            {e.relative_path}
+                          </span>
+                          <span className="text-[10px] text-[var(--mf-accent)]">Open series →</span>
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                </section>
+              )}
               <EntrySection
                 title="Movies"
                 entries={movies}
-                onPlay={onPlay}
-                onInfo={openInfo}
-              />
-              <EntrySection
-                title="Episodes"
-                entries={episodes}
                 onPlay={onPlay}
                 onInfo={openInfo}
               />
@@ -851,12 +1337,11 @@ function Library({
             </>
           )}
 
-          <p className="break-all text-[11px] text-[var(--mf-text-4)]">
-            P9 — Backup and restore in one file.{" "}
+          <p className="break-all text-[10px] text-[var(--mf-text-4)]">
             {dbError
-              ? `database error: ${dbError}`
+              ? `Database error: ${dbError}`
               : db
-                ? `db: ${db.path} · schema v${db.schema_version}`
+                ? `${view?.files ?? 0} files · schema v${db.schema_version}`
                 : ""}
           </p>
 
@@ -883,6 +1368,82 @@ function Library({
             {metaBusy && (
               <p className="mt-3 text-xs text-[var(--mf-text-3)]">Fetching metadata…</p>
             )}
+            <div className="mf-panel mt-3 !p-3">
+              <div className="mf-subtle">
+                <strong className="text-[var(--mf-text-2)]">Nothing found?</strong> Edit the search words —
+                remove episode codes like <em>S02E04</em>, release groups and quality tags, then search again.
+              </div>
+              <div className="mt-2 flex flex-wrap gap-2">
+                <input
+                  value={metaQuery}
+                  onChange={(e) => setMetaQuery(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") void searchMetadata();
+                  }}
+                  title="Editable search title"
+                  placeholder="Search title, e.g. The Matrix"
+                  className="mf-input min-w-0 flex-1"
+                />
+                <input
+                  value={metaYear}
+                  onChange={(e) => setMetaYear(e.target.value.replace(/\D/g, "").slice(0, 4))}
+                  onKeyDown={(e) => { if (e.key === "Enter") void searchMetadata(); }}
+                  title="Release year (optional)"
+                  placeholder="Year"
+                  className="mf-input w-20"
+                />
+                <select
+                  value={metaProvider}
+                  onChange={(e) => setMetaProvider(e.target.value as "auto" | "tmdb" | "anilist")}
+                  title="Metadata source"
+                  className="mf-select"
+                >
+                  <option value="auto">Auto source</option>
+                  <option value="tmdb">TMDB</option>
+                  <option value="anilist">AniList</option>
+                </select>
+                <button
+                  onClick={() => void searchMetadata()}
+                  disabled={metaSearchBusy || !metaQuery.trim()}
+                  className="mf-btn-primary"
+                >
+                  <Icon name="search" size={14} /> {metaSearchBusy ? "Searching…" : "Search"}
+                </button>
+              </div>
+              {metaResultsError && (
+                <p className="mt-2 text-[11px] text-red-400">{metaResultsError}</p>
+              )}
+              {metaResults.length > 0 && (
+                <ul className="mt-2 max-h-64 space-y-1 overflow-auto">
+                  {metaResults.map((r) => (
+                    <li
+                      key={`${r.provider}-${r.provider_id}`}
+                      className="flex items-center gap-2 rounded-lg border border-[var(--mf-line)] bg-[var(--mf-panel)] p-2"
+                    >
+                      <div className="h-14 w-10 shrink-0 overflow-hidden rounded bg-[var(--mf-hover)]">
+                        {r.poster_url && (
+                          <img src={artwork(r.poster_url) ?? undefined} alt="" className="h-full w-full object-cover" referrerPolicy="no-referrer" />
+                        )}
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate text-xs text-[var(--mf-text)]">{r.title}</div>
+                        <div className="text-[10px] text-[var(--mf-text-4)]">
+                          {[r.year, r.provider, `${Math.round(r.score * 100)}% match`]
+                            .filter(Boolean)
+                            .join(" · ")}
+                        </div>
+                      </div>
+                      <button
+                        onClick={() => void applyMetadata(r)}
+                        className="rounded-md border border-[var(--mf-line-2)] px-2 py-1 text-[11px] text-[var(--mf-text-2)] transition hover:bg-[var(--mf-hover)]"
+                      >
+                        Use this
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
             {(() => {
               const item = entries.find((e) => e.path === metaPath);
               if (!item) return null;
@@ -922,7 +1483,7 @@ function Library({
               <div className="mt-3 flex gap-4">
                 {meta.poster_url && (
                   <img
-                    src={meta.poster_url}
+                    src={artwork(meta.poster_url) ?? undefined}
                     alt=""
                     className="h-56 w-40 shrink-0 rounded-lg object-cover"
                     referrerPolicy="no-referrer"
@@ -952,13 +1513,19 @@ function Library({
 function Player({
   path,
   start,
+  queueCount,
   onClose,
   onNext,
+  onPrev,
+  onGoSeries,
 }: {
   path: string;
   start: number;
+  queueCount: number;
   onClose: () => void;
   onNext: (path: string) => void;
+  onPrev: (path: string) => void;
+  onGoSeries: (seriesKey: string, focusId: number | null) => void;
 }) {
   const surfaceRef = useRef<HTMLDivElement>(null);
   const [status, setStatus] = useState<PlayerStatus | null>(null);
@@ -974,6 +1541,47 @@ function Player({
   const [next, setNext] = useState<NextEpisode | null>(null);
   const [countdown, setCountdown] = useState(10);
   const askedNext = useRef(false);
+  const nextRef = useRef<NextEpisode | null>(null);
+  const [panel, setPanel] = useState<"help" | "episodes" | "info" | "adjust" | null>(null);
+  const [note, setNote] = useState<string | null>(null);
+  const noteTimer = useRef<number | null>(null);
+  const [mini, setMini] = useState(false);
+  const [episodes, setEpisodes] = useState<LibEntry[]>([]);
+  const [infoText, setInfoText] = useState("");
+  // Full screen hides the bars after a couple of idle seconds, like VLC.
+  const [full, setFull] = useState(false);
+  const [chrome, setChrome] = useState(true);
+  const closing = useRef(false);
+  const lastActivity = useRef(Date.now());
+  const cursor = useRef<[number, number] | null>(null);
+  const fullRef = useRef(false);
+  useEffect(() => { fullRef.current = full; }, [full]);
+  // A queued video reuses this screen, so allow the close button again.
+  useEffect(() => { closing.current = false; }, [path]);
+
+  useEffect(() => {
+    if (!full) {
+      setChrome(true);
+      return;
+    }
+    const show = () => {
+      lastActivity.current = Date.now();
+      setChrome(true);
+    };
+    const timer = window.setInterval(() => {
+      if (Date.now() - lastActivity.current > 2800) setChrome(false);
+    }, 300);
+    window.addEventListener("pointermove", show);
+    window.addEventListener("pointerdown", show);
+    window.addEventListener("keydown", show);
+    show();
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("pointermove", show);
+      window.removeEventListener("pointerdown", show);
+      window.removeEventListener("keydown", show);
+    };
+  }, [full]);
 
   useEffect(() => {
     let cancelled = false;
@@ -984,29 +1592,26 @@ function Player({
       const r = el.getBoundingClientRect();
       return { x: r.left, y: r.top, w: r.width, h: r.height };
     };
+    const sendRect = () => {
+      if (!openRef.current) return;
+      const r = measure();
+      void invoke("player_set_rect", { x: r.x, y: r.y, w: r.w, h: r.h }).catch(() => {});
+    };
 
     const raf = requestAnimationFrame(() => {
       const r = measure();
-      invoke<PlayerStatus>("player_open", {
-        path,
-        x: r.x,
-        y: r.y,
-        w: r.w,
-        h: r.h,
-      })
+      invoke<PlayerStatus>("player_open", { path, x: r.x, y: r.y, w: r.w, h: r.h })
         .then((s) => {
           if (!cancelled) {
             setStatus(s);
             lastStatus.current = s;
             openRef.current = true;
-            // Tracks appear a moment after the file opens, so retry briefly.
             void (async () => {
               for (let i = 0; i < 20 && !cancelled; i++) {
                 const m = await invoke<PlayerStatus>("player_track_memory").catch(() => null);
                 if (cancelled || !m || !m.open) return;
                 setStatus(m);
                 if (m.audio.length > 0 || m.subtitle.length > 0) {
-                  // One more pass now that the tracks exist, to apply the match.
                   const applied = await invoke<PlayerStatus>("player_track_memory").catch(() => null);
                   if (!cancelled && applied && applied.open) setStatus(applied);
                   return;
@@ -1015,40 +1620,47 @@ function Player({
               }
             })();
             invoke<number | null>("history_start", { path })
-              .then((id) => {
-                if (!cancelled) session.current = id;
-              })
+              .then((id) => { if (!cancelled) session.current = id; })
               .catch(() => {});
           }
         })
-        .catch((e) => {
-          if (!cancelled) setError(String(e));
-        });
+        .catch((e) => { if (!cancelled) setError(String(e)); });
     });
 
-    const observer = new ResizeObserver(() => {
-      if (!openRef.current) return;
-      const r = measure();
-      invoke("player_set_rect", { x: r.x, y: r.y, w: r.w, h: r.h }).catch(
-        () => {}
-      );
-    });
+    const observer = new ResizeObserver(sendRect);
     observer.observe(el);
+    window.addEventListener("scroll", sendRect, true);
+    window.addEventListener("resize", sendRect);
 
     const timer = window.setInterval(() => {
       if (seeking.current) return;
+      // WebView2 can re-assert its z-order after repaints; keep the native
+      // video surface above it while the player is visible.
+      void invoke("player_raise").catch(() => {});
+      // The video window sits over the page, so moving the mouse over it never
+      // reaches the page. Watch the pointer here to bring the controls back.
+      if (fullRef.current) {
+        void invoke<[number, number] | null>("cursor_position")
+          .then((point) => {
+            if (!point) return;
+            const last = cursor.current;
+            cursor.current = point;
+            if (last && (Math.abs(point[0] - last[0]) > 2 || Math.abs(point[1] - last[1]) > 2)) {
+              lastActivity.current = Date.now();
+              setChrome(true);
+            }
+          })
+          .catch(() => {});
+      }
       invoke<PlayerStatus>("player_status")
         .then((s) => {
           if (cancelled) return;
           setStatus(s);
           lastStatus.current = s;
-          // Resume once, after mpv knows the duration.
           if (!resumed.current && start > 1 && s.duration > 1) {
             resumed.current = true;
             const target = start < s.duration - 0.5 ? start : 0;
-            if (target > 0) {
-              invoke("player_seek", { position: target }).catch(() => {});
-            }
+            if (target > 0) void invoke("player_seek", { position: target }).catch(() => {});
           }
           const now = Date.now();
           const ended = s.ended && !endedSaved.current;
@@ -1056,7 +1668,7 @@ function Player({
             lastSave.current = now;
             if (ended) endedSaved.current = true;
             const position = s.ended ? s.duration : s.position;
-            invoke("progress_save", {
+            void invoke("progress_save", {
               path,
               position: Math.round(position * 1000),
               duration: Math.round(s.duration * 1000),
@@ -1072,36 +1684,32 @@ function Player({
       window.clearInterval(timer);
       askedNext.current = false;
       observer.disconnect();
+      window.removeEventListener("scroll", sendRect, true);
+      window.removeEventListener("resize", sendRect);
       openRef.current = false;
       const last = lastStatus.current;
       if (last && last.duration > 1) {
-        invoke("progress_save", {
+        void invoke("progress_save", {
           path,
           position: Math.round((last.ended ? last.duration : last.position) * 1000),
           duration: Math.round(last.duration * 1000),
         }).catch(() => {});
       }
       if (session.current != null) {
-        invoke("history_end", {
+        void invoke("history_end", {
           sessionId: session.current,
           position: Math.round(((last?.ended ? last.duration : last?.position) || 0) * 1000),
         }).catch(() => {});
       }
-      invoke("player_close").catch(() => {});
+      void invoke("player_close", { path }).catch(() => {});
     };
   }, [path, start]);
 
-  // Ask for the next episode once the file ends, then count down to it.
   useEffect(() => {
     if (!status?.ended || askedNext.current) return;
     askedNext.current = true;
-    invoke<NextEpisode | null>("next_episode_get", { path })
-      .then((n) => {
-        if (n) {
-          setNext(n);
-          setCountdown(10);
-        }
-      })
+    void invoke<NextEpisode | null>("next_episode_get", { path })
+      .then((n) => { if (n) { setNext(n); setCountdown(10); } })
       .catch(() => {});
   }, [status?.ended, path]);
 
@@ -1109,11 +1717,7 @@ function Player({
     if (!next) return;
     const id = window.setInterval(() => {
       setCountdown((c) => {
-        if (c <= 1) {
-          window.clearInterval(id);
-          onNext(next.path);
-          return 0;
-        }
+        if (c <= 1) { window.clearInterval(id); onNext(next.path); return 0; }
         return c - 1;
       });
     }, 1000);
@@ -1123,17 +1727,82 @@ function Player({
   const duration = status?.duration ?? 0;
   const position = dragPos ?? status?.position ?? 0;
   const tags = status ? [...new Set(status.tags)] : [];
+  const episodeText = status?.season != null && status.episode != null
+    ? `S${pad(status.season)}E${pad(status.episode)}` : "";
 
-  async function togglePause() {
+  function flash(text: string) {
+    setNote(text);
+    if (noteTimer.current) window.clearTimeout(noteTimer.current);
+    noteTimer.current = window.setTimeout(() => setNote(null), 2400);
+  }
+
+  async function callStatus(command: string, args: Record<string, unknown> = {}) {
     try {
-      setStatus(await invoke<PlayerStatus>("player_toggle_pause"));
+      const s = await invoke<PlayerStatus>(command, args);
+      setStatus(s);
+      lastStatus.current = s;
+      return s;
     } catch (e) {
       setError(String(e));
+      return null;
     }
   }
 
-  /// Save progress before leaving, so the library reload sees it.
+  const togglePause = () => void callStatus("player_toggle_pause");
+  const seekBy = (delta: number) => void callStatus("player_seek_relative", { delta });
+  const setSpeed = (value: number) => {
+    const nextSpeed = Math.max(0.25, Math.min(4, value));
+    void callStatus("player_set_speed", { speed: nextSpeed }).then(() => flash(`Speed ${nextSpeed}×`));
+  };
+  const cycleSpeed = () => {
+    const steps = [1, 2, 0.25, 0.5];
+    const current = lastStatus.current?.speed ?? 1;
+    const i = steps.findIndex((s) => Math.abs(s - current) < 0.01);
+    setSpeed(steps[(i + 1) % steps.length]);
+  };
+  const toggleMute = () => void callStatus("player_set_mute", { mute: !(lastStatus.current?.muted ?? false) });
+  const cycleTrack = (kind: "audio" | "sub") => void callStatus("player_cycle_track", { kind });
+  const toggleSubs = () => void callStatus("player_toggle_subtitles");
+  const screenshot = () => void invoke<string>("player_screenshot").then((f) => flash(`Saved ${f}`)).catch((e) => setError(String(e)));
+  const frameStep = (back: boolean) => void callStatus("player_frame_step", { back });
+  const chapter = (delta: number) => void callStatus("player_chapter", { delta });
+  const adjust = (kind: string, delta: number) => void callStatus("player_adjust", { kind, delta });
+  const skip = (kind: "intro" | "credits") => void callStatus("player_skip", { kind });
+  const selectTrack = (kind: "audio" | "sub", id: number) => void callStatus("player_track_select", { kind, id });
+  const changeVolume = (value: number) => void callStatus("player_set_volume", { volume: value });
+
+  function commitSeek(value: number) {
+    seeking.current = false;
+    setDragPos(null);
+    void callStatus("player_seek", { position: value });
+  }
+
+  async function toggleFullscreen() {
+    try {
+      const win = getCurrentWindow();
+      const next = !(await win.isFullscreen());
+      await win.setFullscreen(next);
+      setFull(next);
+      setChrome(true);
+      window.setTimeout(() => {
+        const r = surfaceRef.current?.getBoundingClientRect();
+        if (r) void invoke("player_set_rect", { x: r.left, y: r.top, w: r.width, h: r.height });
+      }, 400);
+    } catch (e) { setError(String(e)); }
+  }
+
+  async function fixVideo() {
+    try {
+      const s = await invoke<PlayerStatus>("player_fix_video");
+      setStatus(s);
+      lastStatus.current = s;
+      flash(`Video output: ${s.renderer || "fallback"}.`);
+    } catch (e) { setError(String(e)); }
+  }
+
   async function closePlayer() {
+    if (closing.current) return;
+    closing.current = true;
     const last = lastStatus.current;
     if (last && last.duration > 1) {
       const seconds = last.ended ? last.duration : last.position;
@@ -1143,223 +1812,430 @@ function Player({
         duration: Math.round(last.duration * 1000),
       }).catch(() => {});
       if (session.current != null) {
-        await invoke("history_end", {
-          sessionId: session.current,
-          position: Math.round(seconds * 1000),
-        }).catch(() => {});
+        await invoke("history_end", { sessionId: session.current, position: Math.round(seconds * 1000) }).catch(() => {});
         session.current = null;
       }
     }
+    await invoke("player_close", { path }).catch(() => {});
+    try {
+      const win = getCurrentWindow();
+      if (await win.isFullscreen()) await win.setFullscreen(false);
+    } catch { /* the window may already be gone */ }
+    setFull(false);
     onClose();
   }
 
-  function commitSeek(value: number) {
-    seeking.current = false;
-    setDragPos(null);
-    invoke<PlayerStatus>("player_seek", { position: value })
-      .then(setStatus)
-      .catch((e) => setError(String(e)));
-  }
-
-  async function skip(kind: "intro" | "credits") {
-    try {
-      setStatus(await invoke<PlayerStatus>("player_skip", { kind }));
-    } catch (e) {
-      setError(String(e));
+  async function openPanel(which: typeof panel) {
+    setPanel(which);
+    if (which === "info") {
+      void invoke<string>("player_media_info").then(setInfoText).catch((e) => setError(String(e)));
+    }
+    if (which === "episodes" && episodes.length === 0) {
+      try {
+        const view = await invoke<LibraryOverview>("library_overview");
+        const current = view.entries.find((e) => e.path === path);
+        const key = current?.series_key;
+        setEpisodes(key ? view.entries.filter((e) => e.series_key === key && e.kind === "episode") : []);
+      } catch { /* leave the drawer empty */ }
     }
   }
 
-  async function selectTrack(kind: "audio" | "sub", id: number) {
-    try {
-      setStatus(await invoke<PlayerStatus>("player_track_select", { kind, id }));
-    } catch (e) {
-      setError(String(e));
-    }
-  }
+  useEffect(() => { nextRef.current = next; }, [next]);
 
-  function trackName(t: Track): string {
+  const seekPercent = (fraction: number) => {
+    const total = lastStatus.current?.duration ?? 0;
+    if (total > 0) commitSeek(total * fraction);
+  };
+
+  // Keyboard map follows mpv and VLC conventions. See the in-app "Keys" panel.
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      const el = event.target as HTMLElement | null;
+      if (el && ["INPUT", "SELECT", "TEXTAREA"].includes(el.tagName)) return;
+      let handled = true;
+      const mod = event.shiftKey || event.ctrlKey;
+      switch (event.key) {
+        case " ":
+        case "k":
+        case "K":
+        case "Enter": togglePause(); break;
+        case "ArrowLeft": seekBy(mod ? -60 : -10); break;
+        case "ArrowRight": seekBy(mod ? 60 : 10); break;
+        case "j": case "J": seekBy(-10); break;
+        case "l": case "L": seekBy(10); break;
+        case "ArrowUp": {
+          const v = Math.min(130, (lastStatus.current?.volume ?? 70) + 5);
+          changeVolume(v); flash(`Volume ${Math.round(v)}`); break;
+        }
+        case "ArrowDown": {
+          const v = Math.max(0, (lastStatus.current?.volume ?? 70) - 5);
+          changeVolume(v); flash(`Volume ${Math.round(v)}`); break;
+        }
+        case "m": case "M": toggleMute(); break;
+        case "f": case "F": void toggleFullscreen(); break;
+        case "c": case "C": cycleTrack("sub"); break;
+        case "v": case "V": toggleSubs(); break;
+        case "a": case "A": cycleTrack("audio"); break;
+        case "s": case "S": screenshot(); break;
+        case "t": case "T": cycleSpeed(); break;
+        case ",": setSpeed((lastStatus.current?.speed ?? 1) - 0.25); break;
+        case ".": frameStep(true); break;
+        case ">": frameStep(false); break;
+        case "[": setSpeed((lastStatus.current?.speed ?? 1) - 0.25); break;
+        case "]": setSpeed((lastStatus.current?.speed ?? 1) + 0.25); break;
+        case "z": adjust("sub-delay", -0.1); break;
+        case "Z": adjust("sub-delay", 0.1); break;
+        case "PageDown": chapter(-1); break;
+        case "PageUp": chapter(1); break;
+        case "b": case "B": skip("credits"); break;
+        case "i": case "I": void openPanel("info"); break;
+        case "e": case "E": void openPanel("episodes"); break;
+        case "n": case "N": if (nextRef.current) onNext(nextRef.current.path); break;
+        case "p": case "P": if (episodes.length) {
+          const idx = episodes.findIndex((e) => e.path === path);
+          if (idx > 0) onPrev(episodes[idx - 1].path);
+        } break;
+        case "w": case "W": setMini((m) => !m); break;
+        case "r": case "R": void callStatus("player_reload").then(() => flash("Reloaded")); break;
+        case "?": case "/": void openPanel(panel === "help" ? null : "help"); break;
+        case "Escape":
+          if (panel) setPanel(null);
+          else if (mini) setMini(false);
+          else if (full) void toggleFullscreen();
+          else void closePlayer();
+          break;
+        default:
+          if (/^[0-9]$/.test(event.key)) seekPercent(Number(event.key) / 10);
+          else handled = false;
+      }
+      if (handled) event.preventDefault();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [panel, path, episodes, next]);
+
+  const trackName = (t: Track) => {
     const lang = t.lang ? t.lang.toUpperCase() : "Track";
     return t.title ? `${lang} · ${t.title}` : lang;
-  }
-
-  function changeVolume(value: number) {
-    invoke<PlayerStatus>("player_set_volume", { volume: value })
-      .then(setStatus)
-      .catch(() => {});
-  }
+  };
 
   return (
-    <div className="flex h-full flex-col bg-black">
-      {/* libmpv paints into a native child window placed over this rectangle. */}
-      <div ref={surfaceRef} className="relative min-h-0 flex-1 bg-black" />
-
-      <div className="border-t border-[var(--mf-line)] bg-[var(--mf-panel-2)] px-4 py-3">
-        <div className="flex items-center gap-2">
-          <div className="truncate text-sm font-medium text-[var(--mf-text)]">
-            {status?.title || "Loading…"}
-          </div>
-          <div className="ml-2 flex flex-wrap gap-1">
-            {(status?.quality ?? []).map((t) => (
-              <Badge key={`q-${t}`}>{t}</Badge>
-            ))}
-            {tags.map((t) => (
-              <Badge key={t}>{t}</Badge>
-            ))}
-          </div>
-          <div className="ml-auto flex items-center gap-3 font-mono text-[11px] text-[var(--mf-text-3)]">
-            {status && status.width > 0 && (
-              <span>
-                {status.width}×{status.height}
-              </span>
+    <div
+      className={mini ? "mf-mini" : full ? "mf-player mf-player-full" : "mf-player"}
+      onPointerDownCapture={() => void invoke("player_raise").catch(() => {})}
+    >
+      {(!full || chrome) && (
+        <div className="flex flex-wrap items-center gap-3 border-b border-white/10 bg-[#0b0e18] px-4 py-2">
+          <button className="mf-round" title={mini ? "Close player (Esc)" : "Back to library (Esc)"} onClick={() => void closePlayer()}>
+            <Icon name="back" size={17} />
+          </button>
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-2 truncate text-[13px] font-semibold text-white">
+              <span className="truncate">{status?.title || "Loading…"}</span>
+              {episodeText && <span className="shrink-0 text-[var(--mf-accent)]">{episodeText}</span>}
+              {queueCount > 0 && <span className="mf-queued shrink-0">{queueCount} queued</span>}
+            </div>
+            {!mini && (
+              <div className="mt-0.5 flex flex-wrap gap-1.5">
+                {(status?.quality ?? []).slice(0, 3).map((q) => <span key={q} className="mf-badge">{q}</span>)}
+                {tags.slice(0, 3).map((t) => <span key={t} className="mf-badge">{t}</span>)}
+              </div>
             )}
-            {status?.hwdec && <span>hwdec {status.hwdec}</span>}
-            {status && status.dropped > 0 && (
-              <span className="text-amber-400">dropped {status.dropped}</span>
+          </div>
+          <div className="flex items-center gap-1.5">
+            {!mini && (
+              <>
+                <button className="mf-round" title="Episodes (E)" onClick={() => void openPanel("episodes")}><Icon name="episodes" size={17} /></button>
+                <button className="mf-round" title="Media info (I)" onClick={() => void openPanel("info")}><Icon name="info" size={17} /></button>
+                <button className="mf-round" title="Picture, subtitle and speed controls" onClick={() => void openPanel("adjust")}><Icon name="settings" size={17} /></button>
+                <button className="mf-round" title="Keyboard shortcuts (?)" onClick={() => void openPanel("help")}><Icon name="keys" size={17} /></button>
+                <button className="mf-round" title="Mini player (W)" onClick={() => setMini(true)}><Icon name="list" size={17} /></button>
+              </>
             )}
+            <button className="mf-round" title={full ? "Exit full screen (F)" : "Full screen (F)"} onClick={() => void toggleFullscreen()}>
+              <Icon name={full ? "exitfullscreen" : "fullscreen"} size={17} />
+            </button>
+            <button className="mf-round" title="Close player (Esc)" onClick={() => void closePlayer()}><Icon name="close" size={17} /></button>
+            {!full && <WindowControls />}
           </div>
         </div>
+      )}
 
-        {(status?.intro || status?.credits) && (
-          <div className="mt-2 flex flex-wrap gap-2">
-            {status.intro && (
-              <button
-                onClick={() => void skip("intro")}
-                className="rounded-lg border border-[var(--mf-line-2)] bg-[var(--mf-hover)] px-3 py-1.5 text-xs text-[var(--mf-text)] transition hover:bg-[var(--mf-active)]"
-              >
-                Skip Intro
-              </button>
-            )}
-            {status.credits && (
-              <button
-                onClick={() => void skip("credits")}
-                className="rounded-lg border border-[var(--mf-line-2)] bg-[var(--mf-hover)] px-3 py-1.5 text-xs text-[var(--mf-text)] transition hover:bg-[var(--mf-active)]"
-              >
-                Skip Credits
+      <div className="flex min-h-0 flex-1">
+        <div className="flex min-w-0 flex-1 flex-col">
+          <div
+            ref={surfaceRef}
+            className="mf-video-surface"
+            onDoubleClick={() => void toggleFullscreen()}
+            onClick={() => void invoke("player_raise").catch(() => {})}
+          >
+            {status?.paused && (
+              <button className="mf-center-play" title="Play (Space)" onClick={togglePause}>
+                <Icon name="play" size={34} />
               </button>
             )}
           </div>
-        )}
 
-        {next && status?.ended && (
-          <div className="mt-2 flex flex-wrap items-center gap-3 rounded-lg border border-[var(--mf-line)] bg-[var(--mf-hover)] px-3 py-2">
-            <span className="text-xs text-[var(--mf-text-2)]">
-              Up next: {next.title}{" "}
-              {next.season > 0 ? `S${pad(next.season)}E${pad(next.episode)}` : `E${pad(next.episode)}`} · playing in{" "}
-              {countdown}s
-            </span>
-            <button
-              onClick={() => onNext(next.path)}
-              className="rounded-lg bg-[var(--mf-accent)] px-3 py-1 text-xs font-medium text-[var(--mf-accent-ink)]"
-            >
-              Play next
-            </button>
-            <button
-              onClick={() => {
-                setNext(null);
-                void skip("credits");
-              }}
-              className="rounded-lg border border-[var(--mf-line-2)] px-3 py-1 text-xs text-[var(--mf-text-2)] transition hover:bg-[var(--mf-active)]"
-            >
-              Watch credits
-            </button>
-            <button
-              onClick={() => setNext(null)}
-              className="rounded-lg border border-[var(--mf-line-2)] px-3 py-1 text-xs text-[var(--mf-text-2)] transition hover:bg-[var(--mf-active)]"
-            >
-              Cancel
-            </button>
+          {(!full || chrome) && (
+          <div className="mf-player-bar">
+            {(status?.intro || status?.credits) && (
+              <div className="mb-2 flex flex-wrap gap-2">
+                {status.intro && <button className="mf-btn-icon" onClick={() => skip("intro")}>Skip intro</button>}
+                {status.credits && <button className="mf-btn-icon" onClick={() => skip("credits")}>Skip credits</button>}
+              </div>
+            )}
+            {next && status?.ended && (
+              <div className="mb-2 flex flex-wrap items-center gap-3 rounded-lg border border-[var(--mf-line)] bg-[var(--mf-hover)] px-3 py-2">
+                <span className="text-[11px] text-white/75">Up next: {next.title} S{next.season}E{next.episode} · {countdown}s</span>
+                <button className="mf-btn-primary px-3 py-1 text-[11px]" onClick={() => onNext(next.path)}>Play now</button>
+                <button className="mf-btn-icon px-2 py-1" onClick={() => { setNext(null); skip("credits"); }}>Watch credits</button>
+                <button className="mf-btn-icon px-2 py-1" onClick={() => setNext(null)}>Cancel</button>
+              </div>
+            )}
+
+            <div className="mf-seek-row">
+              <span className="mf-time">{clock(position)}</span>
+              <input
+                type="range"
+                className="mf-range min-w-0 flex-1"
+                min={0}
+                max={Math.max(duration, 1)}
+                step={0.1}
+                value={Math.min(position, Math.max(duration, 1))}
+                onPointerDown={() => { seeking.current = true; setDragPos(status?.position ?? 0); }}
+                onChange={(e) => setDragPos(Number(e.target.value))}
+                onPointerUp={(e) => commitSeek(Number((e.target as HTMLInputElement).value))}
+                title="Seek"
+              />
+              <span className="mf-time end">{clock(duration)}</span>
+            </div>
+
+            <div className="mf-controls">
+              <button className="mf-round mf-round-lg" onClick={togglePause} title="Play or pause (Space)">
+                <Icon name={status?.paused ? "play" : "pause"} size={19} />
+              </button>
+              <button className="mf-round" onClick={() => seekBy(-10)} title="Back 10 seconds (J / ←)">
+                <Icon name="rewind" size={18} />
+              </button>
+              <button className="mf-round" onClick={() => seekBy(10)} title="Forward 10 seconds (L / →)">
+                <Icon name="forward" size={18} />
+              </button>
+              <div className="mf-volume">
+                <button className="mf-round" title="Mute (M)" onClick={toggleMute}>
+                  <Icon name={status?.muted ? "mute" : "volume"} size={17} />
+                </button>
+                <input
+                  type="range" className="mf-range mf-range-vol" min={0} max={100}
+                  value={Math.round(status?.volume ?? 0)}
+                  onChange={(e) => changeVolume(Number(e.target.value))}
+                  title="Volume (↑ / ↓)"
+                />
+              </div>
+
+              <div className="mf-controls-right">
+                <button className="mf-pill" onClick={cycleSpeed} title="Playback speed (T, [ / ])">
+                  {(status?.speed ?? 1)}×
+                </button>
+                {status && status.audio.length > 0 && (
+                  <select
+                    className="mf-select max-w-32 text-[11px]"
+                    value={status.audio.find((t) => t.selected)?.id ?? 0}
+                    onChange={(e) => selectTrack("audio", Number(e.target.value))}
+                    title="Audio track (A)"
+                  >
+                    {status.audio.map((t) => <option key={t.id} value={t.id}>{trackName(t)}</option>)}
+                  </select>
+                )}
+                {status && status.subtitle.length > 0 && (
+                  <select
+                    className="mf-select max-w-32 text-[11px]"
+                    value={status.subtitle.find((t) => t.selected)?.id ?? 0}
+                    onChange={(e) => selectTrack("sub", Number(e.target.value))}
+                    title="Subtitle track (C, V)"
+                  >
+                    <option value={0}>Subtitles off</option>
+                    {status.subtitle.map((t) => <option key={t.id} value={t.id}>{trackName(t)}</option>)}
+                  </select>
+                )}
+                <button className="mf-round" title="Keyboard shortcuts (?)" onClick={() => void openPanel("help")}>
+                  <Icon name="keys" size={17} />
+                </button>
+                <button className="mf-round" title={full ? "Exit full screen (F)" : "Full screen (F)"} onClick={() => void toggleFullscreen()}>
+                  <Icon name={full ? "exitfullscreen" : "fullscreen"} size={17} />
+                </button>
+                {!mini && (
+                  <button className="mf-round" title="Close player (Esc)" onClick={() => void closePlayer()}>
+                    <Icon name="close" size={17} />
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {error && <p className="mt-2 rounded-md border border-red-500/30 bg-red-950/30 px-2 py-1 text-[11px] text-red-300">{error}</p>}
+            {note && <p className="mt-2 rounded-md border border-[var(--mf-line)] bg-[var(--mf-hover)] px-2 py-1 text-[11px] text-[var(--mf-text-2)]">{note}</p>}
+            {!mini && (
+              <div className="mt-2 flex flex-wrap gap-3 font-mono text-[10px] text-[var(--mf-text-4)]">
+                {status && status.width > 0 && <span>{status.width}×{status.height}</span>}
+                {status?.video_codec && <span>{status.video_codec}</span>}
+                {status?.audio_codec && <span>{status.audio_codec}</span>}
+                {status?.output_label && <span>output {status.output_label}</span>}
+                {status?.renderer && <span>vo {status.renderer}</span>}
+                {status?.hwdec && <span>hwdec {status.hwdec}</span>}
+                {(status?.dropped ?? 0) > 0 && <span className="text-amber-400">dropped {status?.dropped}</span>}
+              </div>
+            )}
           </div>
-        )}
-
-        {error && (
-          <p className="mt-2 rounded-md border border-red-500/30 bg-red-950/30 px-2 py-1 text-xs text-red-300">
-            {error}
-          </p>
-        )}
-
-        <div className="mt-2 flex items-center gap-3">
-          <button
-            onClick={togglePause}
-            className="w-16 rounded-lg bg-[var(--mf-accent)] px-3 py-1.5 text-xs font-medium text-[var(--mf-accent-ink)] transition hover:bg-[var(--mf-accent-2)]"
-          >
-            {status?.paused ? "Play" : "Pause"}
-          </button>
-          <span className="w-14 text-right font-mono text-[11px] text-[var(--mf-text-3)]">
-            {clock(position)}
-          </span>
-          <input
-            type="range"
-            min={0}
-            max={Math.max(duration, 1)}
-            step={0.1}
-            value={Math.min(position, Math.max(duration, 1))}
-            onPointerDown={() => {
-              seeking.current = true;
-              setDragPos(status?.position ?? 0);
-            }}
-            onChange={(e) => setDragPos(Number(e.target.value))}
-            onPointerUp={(e) =>
-              commitSeek(Number((e.target as HTMLInputElement).value))
-            }
-            className="h-1 flex-1 cursor-pointer appearance-none rounded bg-white/15 accent-[var(--mf-accent)]"
-          />
-          <span className="w-14 font-mono text-[11px] text-[var(--mf-text-3)]">
-            {clock(duration)}
-          </span>
-          <span className="text-[11px] text-[var(--mf-text-3)]">vol</span>
-          <input
-            type="range"
-            min={0}
-            max={100}
-            step={1}
-            value={Math.round(status?.volume ?? 0)}
-            onChange={(e) => changeVolume(Number(e.target.value))}
-            className="w-24 accent-[var(--mf-accent)]"
-          />
-          {status && status.audio.length > 0 && (
-            <select
-              title="Audio track"
-              value={status.audio.find((t) => t.selected)?.id ?? 0}
-              onChange={(e) => void selectTrack("audio", Number(e.target.value))}
-              className="max-w-36 rounded-lg border border-[var(--mf-line)] bg-[var(--mf-panel)] px-2 py-1.5 text-[11px] text-[var(--mf-text-2)] outline-none"
-            >
-              {status.audio.map((t) => (
-                <option key={t.id} value={t.id}>
-                  {trackName(t)}
-                </option>
-              ))}
-            </select>
           )}
-          {status && status.subtitle.length > 0 && (
-            <select
-              title="Subtitle track"
-              value={status.subtitle.find((t) => t.selected)?.id ?? 0}
-              onChange={(e) => void selectTrack("sub", Number(e.target.value))}
-              className="max-w-36 rounded-lg border border-[var(--mf-line)] bg-[var(--mf-panel)] px-2 py-1.5 text-[11px] text-[var(--mf-text-2)] outline-none"
-            >
-              <option value={0}>Subtitles: off</option>
-              {status.subtitle.map((t) => (
-                <option key={t.id} value={t.id}>
-                  {trackName(t)}
-                </option>
-              ))}
-            </select>
-          )}
-          <button
-            onClick={() => void closePlayer()}
-            className="rounded-lg border border-[var(--mf-line-2)] px-3 py-1.5 text-xs text-[var(--mf-text-2)] transition hover:bg-[var(--mf-hover)]"
-          >
-            Close
-          </button>
         </div>
+
+        {panel && (
+          <aside className="mf-player-drawer">
+            <div className="mf-drawer-head">
+              <h3>
+                {panel === "episodes"
+                  ? "Episodes"
+                  : panel === "info"
+                    ? "Media info"
+                    : panel === "adjust"
+                      ? "Picture, subtitles & speed"
+                      : "Keyboard shortcuts"}
+              </h3>
+              <button className="mf-round" title="Close panel" onClick={() => setPanel(null)}>
+                <Icon name="close" size={15} />
+              </button>
+            </div>
+            <div className="mf-drawer-body">
+              {panel === "episodes" && (
+                <>
+                  {episodes.length === 0 && (
+                    <p className="p-3 text-xs text-[var(--mf-text-3)]">This file is not part of a scanned series.</p>
+                  )}
+                  {episodes.map((e, i) => (
+                    <div key={e.id} className={`mf-episode ${e.path === path ? "focus" : ""}`}>
+                      <span className="w-10 font-mono text-[11px] text-[var(--mf-text-4)]">{i + 1}</span>
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate text-[11px] text-white">{e.meta_title ?? e.title}</div>
+                        <div className="text-[10px] text-[var(--mf-text-4)]">
+                          {episodeLabel(e)} · {e.watched ? "watched" : "unwatched"}
+                        </div>
+                      </div>
+                      <button className="mf-btn-icon px-2 py-1 text-[10px]" onClick={() => onGoSeries(e.series_key, e.id)}>
+                        Series
+                      </button>
+                      <button className="mf-btn-icon px-2 py-1 text-[10px]" onClick={() => onPlayPath(e.path)}>
+                        Play
+                      </button>
+                    </div>
+                  ))}
+                </>
+              )}
+
+              {panel === "info" && (
+                <pre className="whitespace-pre-wrap font-mono text-[11px] leading-relaxed text-[var(--mf-text-2)]">
+                  {infoText || "Reading…"}
+                </pre>
+              )}
+
+              {panel === "adjust" && (
+                <div className="space-y-2">
+                  {[
+                    ["Subtitle timing", "sub-delay"],
+                    ["Audio timing", "audio-delay"],
+                    ["Brightness", "brightness"],
+                    ["Contrast", "contrast"],
+                    ["Gamma", "gamma"],
+                    ["Saturation", "saturation"],
+                  ].map(([label, key]) => (
+                    <div key={key} className="flex items-center justify-between rounded-lg border border-[var(--mf-line)] px-3 py-2">
+                      <span className="text-xs text-[var(--mf-text-2)]">{label}</span>
+                      <span className="flex gap-1">
+                        <button className="mf-btn-icon px-2 py-1" onClick={() => adjust(key, -0.1)}>−</button>
+                        <button className="mf-btn-icon px-2 py-1" onClick={() => adjust(key, 0.1)}>+</button>
+                      </span>
+                    </div>
+                  ))}
+                  <div className="flex flex-col gap-2 pt-2">
+                    <button className="mf-btn-icon" onClick={toggleSubs}>
+                      <Icon name="subs" size={14} /> Toggle subtitles
+                    </button>
+                    <button
+                      className="mf-btn-icon"
+                      title="Load an external .srt / .ass / .vtt file"
+                      onClick={() =>
+                        void openDialog({
+                          multiple: false,
+                          filters: [{ name: "Subtitles", extensions: ["srt", "ass", "ssa", "vtt"] }],
+                        })
+                          .then((file) => {
+                            if (typeof file === "string") {
+                              void invoke("player_add_subtitle", { path: file }).then(() => flash("Subtitle loaded"));
+                            }
+                          })
+                          .catch(() => {})
+                      }
+                    >
+                      <Icon name="plus" size={14} /> Load subtitle…
+                    </button>
+                    <button
+                      className="mf-btn-icon"
+                      onClick={() => void invoke<string>("player_ab_loop").then(flash).catch((e) => setError(String(e)))}
+                    >
+                      A–B loop
+                    </button>
+                    <button
+                      className="mf-btn-icon"
+                      onClick={() => void invoke("player_reload").then(() => flash("Reloaded"))}
+                    >
+                      Reload file
+                    </button>
+                    <button
+                      className="mf-btn-icon"
+                      onClick={() => void fixVideo()}
+                      title="Switch video output if the picture is black"
+                    >
+                      <Icon name="fix" size={14} /> Fix video
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {panel === "help" && (
+                <div className="mf-keys-grid text-[11px] text-[var(--mf-text-2)]">
+                  {[
+                    ["Space / K", "Play or pause"], ["← / →", "Seek 10s (Shift/Ctrl 60s)"],
+                    ["J / L", "Seek 10s back / forward"], ["↑ / ↓", "Volume"],
+                    ["M", "Mute"], ["F", "Full screen"],
+                    ["C / A", "Subtitle / audio track"], ["V", "Subtitles on/off"],
+                    ["S", "Save screenshot"], ["T", "Cycle speed"],
+                    ["[ / ]", "Slower / faster"], ["Z / Shift+Z", "Subtitle delay"],
+                    ["PgUp / PgDn", "Next / previous chapter"], [". / >", "Frame step back / forward"],
+                    ["0–9", "Jump to 0–90%"], ["N / P", "Next / previous episode"],
+                    ["E / I", "Episodes / media info"], ["B", "Skip credits"],
+                    ["W", "Mini player"], ["R", "Reload video"],
+                    ["Esc", "Close panel or player"],
+                  ].map(([key, what]) => (
+                    <div key={key} className="flex items-center gap-2"><kbd>{key}</kbd><span>{what}</span></div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </aside>
+        )}
       </div>
     </div>
   );
+
+  function onPlayPath(p: string) {
+    onNext(p);
+  }
 }
 
 const PAGES: { id: Page; label: string; glyph: string }[] = [
   { id: "home", label: "Home", glyph: "⌂" },
   { id: "library", label: "Library", glyph: "▦" },
+  { id: "movies", label: "Movies", glyph: "▷" },
+  { id: "series", label: "TV Shows", glyph: "▤" },
   { id: "history", label: "Recently Watched", glyph: "◷" },
   { id: "list", label: "My List", glyph: "♥" },
   { id: "recap", label: "Recap", glyph: "▤" },
@@ -1664,104 +2540,149 @@ function shuffle<T>(items: T[]): T[] {
   return out;
 }
 
-function HomeRow({
-  title,
-  entries,
-  onPlay,
-}: {
-  title: string;
-  entries: LibEntry[];
-  onPlay: (path: string, start: number) => void;
-}) {
-  if (entries.length === 0) return null;
-  return (
-    <section>
-      <h3 className="text-sm font-semibold text-[var(--mf-text)]">{title}</h3>
-      <div className="mt-2 flex gap-3 overflow-x-auto pb-2">
-        {entries.map((e) => (
-          <button
-            key={e.id}
-            onClick={() => onPlay(e.path, resumeAt(e))}
-            className="w-44 shrink-0 overflow-hidden rounded-lg border border-[var(--mf-line)] bg-[var(--mf-panel)] text-left transition hover:border-[var(--mf-accent)]/60"
-          >
-            <div className="relative flex aspect-video items-center justify-center overflow-hidden bg-gradient-to-br from-[#1b2340] to-[#0a0d17]">
-              {e.meta_poster ? (
-                <img
-                  src={e.meta_poster}
-                  alt=""
-                  className="absolute inset-0 h-full w-full object-cover opacity-80"
-                  referrerPolicy="no-referrer"
-                />
-              ) : (
-                <span className="text-lg text-white/25">
-                  {(e.meta_title ?? e.title ?? "?").slice(0, 1).toUpperCase()}
-                </span>
-              )}
-              {resumeAt(e) > 0 && (
-                <div className="absolute bottom-0 left-0 h-1 bg-[var(--mf-accent)]" style={{ width: `${Math.min(100, (e.position_ms / Math.max(1, e.duration_ms)) * 100)}%` }} />
-              )}
-            </div>
-            <div className="truncate p-2 text-xs text-[var(--mf-text-2)]">
-              {e.meta_title ?? e.title ?? e.relative_path}
-            </div>
-          </button>
-        ))}
-      </div>
-    </section>
-  );
-}
-
 function HomePage({
   profileId,
   onPlay,
   onInfo,
   onGo,
+  onGoTab,
+  onOpenSeries,
 }: {
   profileId: number | null;
   onPlay: (path: string, start: number) => void;
   onInfo: (path: string) => void;
   onGo: (page: Page) => void;
+  onGoTab: (tab: LibraryTab) => void;
+  onOpenSeries: (title: string, focusEpisodeId: number | null) => void;
 }) {
   const [view, setView] = useState<LibraryOverview | null>(null);
-  const [picks, setPicks] = useState<LibEntry[]>([]);
-  const [slide, setSlide] = useState(0);
-  const [paused, setPaused] = useState(false);
+  const [picks, setPicks] = useState<HeroSlide[]>([]);
 
   useEffect(() => {
     invoke<LibraryOverview>("library_overview")
       .then((v) => {
         setView(v);
-        setPicks(shuffle(v.entries).slice(0, 5));
-        setSlide(0);
+        const shows = buildSeries(v.entries);
+        const films = v.entries.filter((e) => e.kind === "movie");
+        const heroes: HeroSlide[] = [
+          ...shows
+            .slice()
+            .sort((a, b) => seriesProgress(b) - seriesProgress(a))
+            .slice(0, 4)
+            .map((g) => ({
+              key: `s:${g.key}`,
+              title: g.title,
+              image: g.poster,
+              eyebrow: seriesProgress(g) > 0 ? "Continue watching" : "New in your library",
+              badges: ["Series", ...g.entries[0].quality.slice(0, 2)],
+              meta: [
+                String(g.year ?? ""),
+                `${g.seasons.length} ${g.seasons.length === 1 ? "season" : "seasons"}`,
+                `${g.entries.length} episodes`,
+                ...g.entries[0].quality.slice(0, 2),
+              ],
+              overview: g.overview,
+              primaryLabel: resumeAt(g.next) > 0 ? "Resume series" : "Play series",
+              onPrimary: () => onOpenSeries(g.key, null),
+              onInfo: () => onInfo(g.next.path),
+            })),
+          ...films.slice(0, 4).map((m) => ({
+            key: `m:${m.id}`,
+            title: m.meta_title ?? m.title,
+            image: m.meta_poster,
+            eyebrow: resumeAt(m) > 0 ? "Continue watching" : "New movie",
+            badges: ["Movie", ...m.quality.slice(0, 2)],
+            meta: [String(m.meta_year ?? m.year ?? ""), clock(m.duration_ms / 1000), ...m.quality.slice(0, 2)],
+            overview: m.meta_overview,
+            primaryLabel: resumeAt(m) > 0 ? `Resume ${clock(resumeAt(m))}` : "Play movie",
+            onPrimary: () => onPlay(m.path, resumeAt(m)),
+            onInfo: () => onInfo(m.path),
+          })),
+        ];
+        setPicks(shuffle(heroes).slice(0, 5));
       })
       .catch(() => setView(null));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [profileId]);
 
-  const count = picks.length;
-  useEffect(() => {
-    if (paused || count < 2) return;
-    const id = window.setInterval(() => setSlide((s) => (s + 1) % count), 8000);
-    return () => window.clearInterval(id);
-  }, [paused, count]);
-
   const entries = view?.entries ?? [];
-  const hero = picks[slide] ?? null;
-  const resume = entries.filter((e) => resumeAt(e) > 0);
-  const recent = entries
-    .slice()
-    .sort((a, b) => b.added_at.localeCompare(a.added_at))
-    .slice(0, 12);
-  const movies = entries.filter((e) => e.kind === "movie");
-  const episodes = entries.filter((e) => e.kind === "episode");
+  const series = buildSeries(entries);
+  const films = entries.filter((e) => e.kind === "movie");
+  const scoreOf = (g: SeriesGroup) => seriesProgress(g) + g.watchedCount * 2;
+  const favorite = series.slice().sort((a, b) => scoreOf(b) - scoreOf(a))[0];
+
+  const seriesCard = (g: SeriesGroup, rank?: number): MediaCardData => ({
+    key: `s:${g.key}`,
+    title: g.title,
+    image: g.poster,
+    meta: `${g.entries.length} episodes · ${g.watchedCount} watched`,
+    badges: g.entries[0].quality.slice(0, 2),
+    progress: seriesProgress(g),
+    rank,
+    onClick: () => onOpenSeries(g.key, null),
+    preview: {
+      title: g.title,
+      image: g.poster,
+      meta: [g.year, `${g.entries.length} episodes`, `${g.seasons.length} ${g.seasons.length === 1 ? "season" : "seasons"}`].filter(Boolean).join(" · "),
+      overview: g.overview,
+      badges: g.entries[0].quality,
+      progress: seriesProgress(g),
+      note: `Next: ${episodeLabel(g.next)}`,
+      episodes: g.entries.slice(0, 3).map((e) => ({ label: episodeLabel(e), title: e.meta_title ?? e.title })),
+      actions: [
+        { label: resumeAt(g.next) > 0 ? "Resume" : "Play", icon: "play", primary: true, onClick: () => onOpenSeries(g.key, null) },
+        { label: "More info", icon: "info", onClick: () => onInfo(g.next.path) },
+      ],
+    },
+  });
+  const filmCard = (e: LibEntry, rank?: number): MediaCardData => ({
+    key: `m:${e.id}`,
+    title: e.meta_title ?? e.title,
+    image: e.meta_poster,
+    meta: e.watched ? "Watched" : resumeAt(e) > 0 ? `Resume ${clock(resumeAt(e))}` : String(e.meta_year ?? e.year ?? e.kind),
+    badges: e.quality.slice(0, 2),
+    progress: e.duration_ms > 0 ? Math.min(100, (e.position_ms / e.duration_ms) * 100) : 0,
+    rank,
+    onClick: () => onPlay(e.path, resumeAt(e)),
+    preview: {
+      title: e.meta_title ?? e.title,
+      image: e.meta_poster,
+      meta: [e.meta_year ?? e.year, e.watched ? "Watched" : e.kind, ...e.quality.slice(0, 2)].filter(Boolean).join(" · "),
+      overview: e.meta_overview,
+      badges: e.quality,
+      progress: e.duration_ms > 0 ? Math.min(100, (e.position_ms / e.duration_ms) * 100) : 0,
+      note: resumeAt(e) > 0 ? `Resume from ${clock(resumeAt(e))}` : clock(e.duration_ms / 1000),
+      actions: [
+        { label: resumeAt(e) > 0 ? "Resume" : "Play", icon: "play", primary: true, onClick: () => onPlay(e.path, resumeAt(e)) },
+        { label: "More info", icon: "info", onClick: () => onInfo(e.path) },
+      ],
+    },
+  });
+
+  const continueItems: MediaCardData[] = [
+    ...series.filter((g) => seriesProgress(g) > 0 && seriesProgress(g) < 100).map((g) => seriesCard(g)),
+    ...films.filter((e) => resumeAt(e) > 0).map((e) => filmCard(e)),
+  ];
+  const recent = [
+    ...series.slice().sort((a, b) => b.addedAt.localeCompare(a.addedAt)).map((g) => seriesCard(g)),
+    ...films.slice().sort((a, b) => b.added_at.localeCompare(a.added_at)).map((e) => filmCard(e)),
+  ].slice(0, 14);
+  const top = [
+    ...series.slice().sort((a, b) => scoreOf(b) - scoreOf(a)).map((g) => seriesCard(g)),
+    ...films.slice().sort((a, b) => Number(b.watched) - Number(a.watched)).map((e) => filmCard(e)),
+  ].slice(0, 10).map((item, i) => ({ ...item, rank: i + 1 }));
+  const because = favorite
+    ? series.filter((g) => g.key !== favorite.key && g.entries.some((e) => e.tags.some((t) => favorite.entries[0].tags.includes(t)))).map((g) => seriesCard(g))
+    : [];
 
   if (entries.length === 0) {
     return (
-      <div className="mx-auto max-w-6xl space-y-4">
-        <h2 className="text-2xl font-semibold">Home</h2>
+      <div className="mf-page space-y-5">
+        <div className="mf-page-title"><h2>Home</h2></div>
         <EmptyState
           title="Your library is empty."
-          note="Add a folder of video files in Settings and scan it. Then Home fills with your titles."
-          action="Open Settings"
+          note="Add a folder of movies or TV shows and scan it. Home will fill with your titles."
+          action="Open settings"
           onAction={() => onGo("settings")}
         />
       </div>
@@ -1769,77 +2690,16 @@ function HomePage({
   }
 
   return (
-    <div className="mx-auto max-w-6xl space-y-6">
-      {hero && (
-        <section
-          title="Hero"
-          onMouseEnter={() => setPaused(true)}
-          onMouseLeave={() => setPaused(false)}
-          className="relative overflow-hidden rounded-xl border border-[var(--mf-line)] bg-[var(--mf-panel)]"
-        >
-          <div className="relative flex min-h-[240px] items-end">
-            {hero.meta_poster ? (
-              <img
-                src={hero.meta_poster}
-                alt=""
-                className="absolute inset-0 h-full w-full object-cover opacity-40"
-                referrerPolicy="no-referrer"
-              />
-            ) : (
-              <div className="absolute inset-0 bg-gradient-to-br from-[#1b2340] to-[#0a0d17]" />
-            )}
-            <div className="relative w-full bg-gradient-to-t from-black/70 to-transparent p-6">
-              <div className="font-mono text-[11px] uppercase tracking-widest text-white/50">
-                Pick {slide + 1} of {count}
-              </div>
-              <h2 className="mt-1 max-w-xl text-2xl font-semibold text-white">
-                {hero.meta_title ?? hero.title ?? hero.relative_path}
-              </h2>
-              <p className="mt-1 text-xs text-white/60">
-                {[hero.meta_year ?? hero.year, hero.duration_ms > 0 ? clock(hero.duration_ms / 1000) : null, hero.meta_provider]
-                  .filter(Boolean)
-                  .join(" · ")}
-              </p>
-              {hero.meta_overview && (
-                <p className="mt-2 max-w-xl text-xs leading-relaxed text-white/55">
-                  {hero.meta_overview.length > 220 ? `${hero.meta_overview.slice(0, 220)}…` : hero.meta_overview}
-                </p>
-              )}
-              <div className="mt-4 flex flex-wrap gap-2">
-                <button
-                  onClick={() => onPlay(hero.path, resumeAt(hero))}
-                  className="rounded-lg bg-[var(--mf-accent)] px-4 py-2 text-xs font-medium text-[var(--mf-accent-ink)] transition hover:bg-[var(--mf-accent-2)]"
-                >
-                  Play
-                </button>
-                <button
-                  onClick={() => onInfo(hero.path)}
-                  className="rounded-lg border border-white/25 px-4 py-2 text-xs text-white/80 transition hover:bg-white/10"
-                >
-                  More info
-                </button>
-              </div>
-              {count > 1 && (
-                <div className="mt-4 flex gap-1.5">
-                  {picks.map((p, i) => (
-                    <button
-                      key={p.id}
-                      title={`Slide ${i + 1}`}
-                      onClick={() => setSlide(i)}
-                      className={`h-1.5 w-6 rounded-full transition ${i === slide ? "bg-[var(--mf-accent)]" : "bg-white/25"}`}
-                    />
-                  ))}
-                </div>
-              )}
-            </div>
-          </div>
-        </section>
+    <div className="mf-page space-y-2">
+      <Hero slides={picks} />
+      <MediaRow title="Continue watching" items={continueItems} variant="landscape" subtitle="Pick up where you left off" />
+      <MediaRow title="Top 10 in your library" items={top} variant="ranked" />
+      <MediaRow title="TV shows" items={series.map((g) => seriesCard(g))} onSeeAll={() => onGoTab("series")} />
+      <MediaRow title="Movies" items={films.map((e) => filmCard(e))} onSeeAll={() => onGoTab("movies")} />
+      <MediaRow title="Recently added" items={recent} />
+      {because.length > 0 && (
+        <MediaRow title={`Because you watched ${favorite.title}`} items={because} />
       )}
-
-      <HomeRow title="Continue watching" entries={resume} onPlay={onPlay} />
-      <HomeRow title="Recently added" entries={recent} onPlay={onPlay} />
-      <HomeRow title="Movies" entries={movies} onPlay={onPlay} />
-      <HomeRow title="Episodes" entries={episodes} onPlay={onPlay} />
     </div>
   );
 }
@@ -1884,7 +2744,7 @@ function HistoryPage({
   }
 
   return (
-    <div className="mx-auto max-w-6xl space-y-4">
+    <div className="mf-page-inner space-y-4">
       <PageTitle
         title="Recently Watched"
         note="Watch sessions for the active profile, newest first."
@@ -1977,7 +2837,7 @@ function MyListPage({
   }
 
   return (
-    <div className="mx-auto max-w-6xl space-y-4">
+    <div className="mf-page-inner space-y-4">
       <PageTitle
         title="My List"
         note="Saved titles for the active profile. Press Add to my list on any item's Info panel."
@@ -1998,7 +2858,7 @@ function MyListPage({
             >
               <div className="h-12 w-20 shrink-0 overflow-hidden rounded bg-gradient-to-br from-[#1b2340] to-[#0a0d17]">
                 {r.poster && (
-                  <img src={r.poster} alt="" className="h-full w-full object-cover" referrerPolicy="no-referrer" />
+                  <img src={artwork(r.poster) ?? undefined} alt="" className="h-full w-full object-cover" referrerPolicy="no-referrer" />
                 )}
               </div>
               <span className="min-w-0 flex-1 truncate text-xs text-[var(--mf-text-2)]">{r.title}</span>
@@ -2129,7 +2989,7 @@ function RecapPage({
   }, [profileId]);
 
   return (
-    <div className="mx-auto max-w-6xl space-y-4">
+    <div className="mf-page-inner space-y-4">
       <PageTitle title="Recap" note="Watch time for the active profile, from its sessions." />
       {failed ? (
         <p className="text-sm text-[var(--mf-text-3)]">Could not read watch time.</p>
@@ -2176,6 +3036,57 @@ function SettingsPage({
   const [backupPath, setBackupPath] = useState("");
   const [backupMsg, setBackupMsg] = useState<string | null>(null);
   const [backupBusy, setBackupBusy] = useState(false);
+  const [offline, setOffline] = useState<ArtworkStatus | null>(null);
+  const [offlineMsg, setOfflineMsg] = useState<string | null>(null);
+  const [offlineBusy, setOfflineBusy] = useState(false);
+
+  const refreshOffline = useCallback(() => {
+    invoke<ArtworkStatus>("artwork_status")
+      .then(setOffline)
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    refreshOffline();
+  }, [refreshOffline]);
+
+  async function downloadAll() {
+    setOfflineBusy(true);
+    setOfflineMsg(null);
+    try {
+      const r = await invoke<OfflineReport>("offline_cache_all");
+      const art = r.artwork;
+      const parts = [
+        `${r.matched} of ${r.items} files matched metadata`,
+        `${art.downloaded} new pictures, ${art.cached} already saved`,
+        `${Math.max(1, Math.round(art.bytes / 1024))} KB on disk`,
+      ];
+      if (r.failed > 0) parts.push(`${r.failed} could not be matched`);
+      if (art.failed > 0) parts.push(`${art.failed} pictures failed`);
+      setOfflineMsg(`Saved for offline use: ${parts.join(", ")}.`);
+      refreshOffline();
+    } catch (e) {
+      setOfflineMsg(String(e));
+    } finally {
+      setOfflineBusy(false);
+    }
+  }
+
+  async function downloadArtwork() {
+    setOfflineBusy(true);
+    setOfflineMsg(null);
+    try {
+      const r = await invoke<ArtworkReport>("artwork_cache_all");
+      setOfflineMsg(
+        `Pictures: ${r.downloaded} downloaded, ${r.cached} already saved, ${r.failed} failed. ${Math.max(1, Math.round(r.bytes / 1024))} KB on disk.`
+      );
+      refreshOffline();
+    } catch (e) {
+      setOfflineMsg(String(e));
+    } finally {
+      setOfflineBusy(false);
+    }
+  }
 
   useEffect(() => {
     if (!db?.path) return;
@@ -2228,7 +3139,19 @@ function SettingsPage({
       await invoke("set_tmdb_key", { key: keyInput });
       setTmdbSet(true);
       setKeyInput("");
-      setKeyMsg("Key saved.");
+      setKeyMsg("Key saved. Use Test key to confirm TMDB accepts it.");
+    } catch (e) {
+      setKeyMsg(String(e));
+    } finally {
+      setKeyBusy(false);
+    }
+  }
+
+  async function testKey() {
+    setKeyBusy(true);
+    setKeyMsg(null);
+    try {
+      setKeyMsg(await invoke<string>("metadata_test_key"));
     } catch (e) {
       setKeyMsg(String(e));
     } finally {
@@ -2237,11 +3160,43 @@ function SettingsPage({
   }
 
   return (
-    <div className="mx-auto max-w-6xl space-y-4">
+    <div className="mf-page-inner space-y-4">
       <PageTitle
         title="Settings"
         note="Theme, accent, metadata and backups are saved in the database."
       />
+      <section className="rounded-xl border border-[var(--mf-line)] bg-[var(--mf-panel)] p-4">
+        <h3 className="text-sm font-semibold text-[var(--mf-text)]">Offline use</h3>
+        <p className="mt-1 text-xs leading-relaxed text-[var(--mf-text-3)]">
+          Titles, summaries and pictures are saved on this PC. Playback, browsing and
+          search work with no internet. Download the library once to keep every poster
+          and every missing match.
+        </p>
+        <p className="mt-2 font-mono text-[11px] text-[var(--mf-text-4)]">
+          {offline
+            ? `pictures saved: ${offline.saved} of ${offline.shows} · ${Math.max(1, Math.round(offline.bytes / 1024))} KB`
+            : "pictures saved: reading…"}
+        </p>
+        <div className="mt-3 flex flex-wrap gap-2">
+          <button
+            onClick={() => void downloadAll()}
+            disabled={offlineBusy}
+            className="rounded-lg bg-[var(--mf-accent)] px-3 py-2 text-xs font-medium text-[var(--mf-accent-ink)] transition hover:bg-[var(--mf-accent-2)] disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            {offlineBusy ? "Downloading…" : "Download library for offline"}
+          </button>
+          <button
+            onClick={() => void downloadArtwork()}
+            disabled={offlineBusy}
+            className="rounded-lg border border-[var(--mf-line-2)] px-3 py-2 text-xs text-[var(--mf-text-2)] transition hover:bg-[var(--mf-hover)] disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            Pictures only
+          </button>
+        </div>
+        {offlineMsg && (
+          <p className="mt-2 break-all text-xs text-[var(--mf-text-3)]">{offlineMsg}</p>
+        )}
+      </section>
       <section className="rounded-xl border border-[var(--mf-line)] bg-[var(--mf-panel)] p-4">
         <h3 className="text-sm font-semibold text-[var(--mf-text)]">Backup</h3>
         <p className="mt-1 text-xs text-[var(--mf-text-3)]">
@@ -2330,9 +3285,17 @@ function SettingsPage({
           >
             {keyBusy ? "Saving…" : "Save key"}
           </button>
+          <button
+            onClick={() => void testKey()}
+            disabled={keyBusy || !tmdbSet}
+            className="mf-btn-icon"
+            title="Check that TMDB accepts the saved key"
+          >
+            Test key
+          </button>
         </div>
-        <p className="mt-2 text-[11px] text-[var(--mf-text-4)]">
-          {keyMsg ?? (tmdbSet ? "A TMDB key is set." : "No TMDB key yet. Anime matching still works.")}
+        <p className="mf-subtle mt-2">
+          {keyMsg ?? (tmdbSet ? "A TMDB key is set. Anime uses AniList and needs no key." : "No TMDB key yet. Anime matching still works.")}
         </p>
       </section>
 
@@ -2346,9 +3309,134 @@ function SettingsPage({
   );
 }
 
+/// A full page for movies or for TV shows, so each one is its own section
+/// instead of a tab inside the library.
+function CategoryPage({
+  kind,
+  profileId,
+  version,
+  onPlay,
+  onOpenSeries,
+  onInfo,
+  onAddFolder,
+}: {
+  kind: "movies" | "series";
+  profileId: number | null;
+  version: number;
+  onPlay: (path: string, start: number) => void;
+  onOpenSeries: (title: string, focus: number | null) => void;
+  onInfo: (path: string) => void;
+  onAddFolder: () => void;
+}) {
+  const [view, setView] = useState<LibraryOverview | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [query, setQuery] = useState("");
+  const [sort, setSort] = useState<"title" | "year" | "added">("title");
+
+  useEffect(() => {
+    setError(null);
+    invoke<LibraryOverview>("library_overview")
+      .then(setView)
+      .catch((e) => setError(String(e)));
+  }, [profileId, version]);
+
+  const entries = view?.entries ?? [];
+  const needle = query.trim().toLowerCase();
+  const matchesText = (text: string) => !needle || text.toLowerCase().includes(needle);
+
+  const movies = entries
+    .filter((e) => e.kind === "movie")
+    .filter((e) => matchesText(`${e.meta_title ?? e.title} ${e.relative_path}`))
+    .slice()
+    .sort((a, b) => {
+      if (sort === "year") return (b.meta_year ?? b.year ?? 0) - (a.meta_year ?? a.year ?? 0);
+      if (sort === "added") return b.added_at.localeCompare(a.added_at);
+      return (a.meta_title ?? a.title).localeCompare(b.meta_title ?? b.title, undefined, {
+        sensitivity: "base",
+      });
+    });
+
+  const shows = buildSeries(entries)
+    .filter((g) => matchesText(g.title) || g.entries.some((e) => matchesText(e.relative_path)))
+    .slice()
+    .sort((a, b) => {
+      if (sort === "year") return (b.year ?? 0) - (a.year ?? 0);
+      if (sort === "added") return b.addedAt.localeCompare(a.addedAt);
+      return a.title.localeCompare(b.title, undefined, { sensitivity: "base" });
+    });
+
+  const count = kind === "movies" ? movies.length : shows.length;
+  const heading = kind === "movies" ? "Movies" : "TV Shows";
+
+  return (
+    <div className="mf-page-inner space-y-4">
+      <PageTitle
+        title={heading}
+        note={
+          kind === "movies"
+            ? "Every movie in your library, with its poster, year and progress."
+            : "Every series in your library. Open one to see its seasons and episodes."
+        }
+      />
+      <div className="flex flex-wrap items-center gap-2">
+        <input
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          placeholder={`Search ${heading.toLowerCase()}`}
+          className="min-w-0 flex-1 rounded-lg border border-[var(--mf-line)] bg-[var(--mf-input)] px-3 py-2 text-xs text-[var(--mf-text-2)] outline-none focus:border-[var(--mf-accent)]"
+        />
+        <select
+          value={sort}
+          onChange={(e) => setSort(e.target.value as "title" | "year" | "added")}
+          className="rounded-lg border border-[var(--mf-line)] bg-[var(--mf-panel)] px-2 py-2 text-xs text-[var(--mf-text-2)] outline-none"
+          title="Sort"
+        >
+          <option value="title">Title</option>
+          <option value="year">Year (newest)</option>
+          <option value="added">Recently added</option>
+        </select>
+        <span className="text-[11px] text-[var(--mf-text-4)]">{count} shown</span>
+      </div>
+      {error && <p className="text-xs text-red-400">{error}</p>}
+      {!view && !error && <p className="mf-subtle text-xs">Loading…</p>}
+      {view && count === 0 && (
+        <EmptyState
+          title={needle ? `No ${heading.toLowerCase()} match “${query}”.` : `No ${heading.toLowerCase()} yet.`}
+          note={
+            needle
+              ? "Try fewer words, or search a file name."
+              : "Add a folder with your video files, then scan it in Settings."
+          }
+          action={needle ? undefined : "Add a folder"}
+          onAction={needle ? undefined : onAddFolder}
+        />
+      )}
+      {kind === "series" && shows.length > 0 && (
+        <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
+          {shows.map((g) => (
+            <SeriesCard
+              key={g.key}
+              group={g}
+              onOpen={(group) => onOpenSeries(group.key, null)}
+              onInfo={onInfo}
+            />
+          ))}
+        </div>
+      )}
+      {kind === "movies" && movies.length > 0 && (
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          {movies.map((e) => (
+            <EntryCard key={e.id} entry={e} onPlay={onPlay} onInfo={onInfo} />
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function Shell() {
   const [page, setPage] = useState<Page>(readPage);
-  const [collapsed, setCollapsed] = useState(false);
+  const [libTab, setLibTab] = useState<LibraryTab>("all");
   const [look, setLook] = useState<Appearance>({ theme: "dark", accent: "#7aa2ff" });
   const [profiles, setProfiles] = useState<Profile[]>([]);
   const [activeId, setActiveId] = useState<number | null>(null);
@@ -2356,12 +3444,46 @@ function Shell() {
   const [error, setError] = useState<string | null>(null);
   const [play, setPlay] = useState<{ path: string; start: number } | null>(null);
   const [playCount, setPlayCount] = useState(0);
+  const [refreshKey, setRefreshKey] = useState(0);
   const [pendingInfo, setPendingInfo] = useState<string | null>(null);
+  const [series, setSeries] = useState<{ title: string; focus: number | null } | null>(null);
   const [onboarding, setOnboarding] = useState<boolean | null>(null);
+  const [library, setLibrary] = useState<LibraryOverview | null>(null);
+  const [showKeys, setShowKeys] = useState(false);
 
   const openPlayer = useCallback((path: string, start: number) => {
+    setSeries(null);
     setPlay({ path, start });
   }, []);
+
+  // Videos that arrived while another one plays, oldest first.
+  const [queue, setQueue] = useState<string[]>([]);
+  const playRef = useRef(play);
+  useEffect(() => { playRef.current = play; }, [play]);
+
+  /// A video opened from Explorer, or from a second app launch. If something
+  /// is already playing it waits in the queue.
+  const openExternal = useCallback((file: string) => {
+    const next = file.trim();
+    if (!next) return;
+    if (playRef.current) {
+      setQueue((q) => (q.includes(next) ? q : [...q, next]));
+      return;
+    }
+    setSeries(null);
+    setPlay({ path: next, start: 0 });
+  }, []);
+
+  useEffect(() => {
+    let stop: (() => void) | undefined;
+    void listen<string>("open-file", (event) => openExternal(event.payload)).then((un) => {
+      stop = un;
+    });
+    void invoke<string | null>("opened_file")
+      .then((file) => { if (file) openExternal(file); })
+      .catch(() => {});
+    return () => stop?.();
+  }, [openExternal]);
 
   const loadProfiles = useCallback(async () => {
     try {
@@ -2369,32 +3491,29 @@ function Shell() {
       setProfiles(list);
       const active = list.find((p) => p.active);
       if (active) setActiveId(active.id);
-    } catch (e) {
-      setError(String(e));
-    }
+    } catch (e) { setError(String(e)); }
+  }, []);
+
+  const loadLibrary = useCallback(async () => {
+    try {
+      setLibrary(await invoke<LibraryOverview>("library_overview"));
+    } catch { /* the Library page shows its own errors */ }
   }, []);
 
   useEffect(() => {
     const onHash = () => setPage(readPage());
     window.addEventListener("hashchange", onHash);
-    invoke<DbStatus>("db_status")
-      .then(setDb)
-      .catch((e) => setError(String(e)));
-    invoke<Appearance>("appearance_get")
-      .then((l) => {
-        setLook(l);
-        paintLook(l);
-      })
-      .catch(() => {});
-    // Old on-screen tests start on a fresh data dir; only the P8 tests want the wizard.
+    void invoke<DbStatus>("db_status").then(setDb).catch((e) => setError(String(e)));
+    void invoke<Appearance>("appearance_get").then((l) => { setLook(l); paintLook(l); }).catch(() => {});
     const testMode = (window as unknown as { __MF_UITEST_MODE?: string }).__MF_UITEST_MODE;
     const wizardAllowed = !testMode || testMode === "p8" || testMode === "p8e";
-    invoke<OnboardingStatus>("onboarding_status")
+    void invoke<OnboardingStatus>("onboarding_status")
       .then((s) => setOnboarding(!s.complete && wizardAllowed))
       .catch(() => setOnboarding(false));
     void loadProfiles();
+    void loadLibrary();
     return () => window.removeEventListener("hashchange", onHash);
-  }, [loadProfiles]);
+  }, [loadProfiles, loadLibrary]);
 
   useEffect(() => {
     if (look.theme !== "system") return;
@@ -2404,9 +3523,26 @@ function Shell() {
     return () => media.removeEventListener("change", onChange);
   }, [look]);
 
+  useEffect(() => { void loadLibrary(); }, [activeId, playCount, refreshKey, loadLibrary]);
+
   function go(next: Page) {
     window.location.hash = `#/${next}`;
     setPage(next);
+    setSeries(null);
+    if (next === "library") setLibTab("all");
+  }
+
+  function goTab(tab: LibraryTab) {
+    setLibTab(tab);
+    setPage("library");
+    setSeries(null);
+    window.location.hash = "#/library";
+  }
+
+  function openSeries(title: string, focus: number | null) {
+    window.location.hash = "#/library";
+    setPage("library");
+    setSeries({ title, focus });
   }
 
   async function saveLook(next: Appearance) {
@@ -2414,41 +3550,81 @@ function Shell() {
     paintLook(next);
     try {
       setLook(await invoke<Appearance>("appearance_set", { theme: next.theme, accent: next.accent }));
-    } catch (e) {
-      setError(String(e));
-    }
+    } catch (e) { setError(String(e)); }
   }
 
   async function switchProfile(id: number) {
     try {
       await invoke("profile_set_active", { id });
       setActiveId(id);
+      setSeries(null);
       await loadProfiles();
-    } catch (e) {
-      setError(String(e));
-    }
+    } catch (e) { setError(String(e)); }
   }
 
   async function newProfile() {
     try {
       await invoke<Profile>("profile_create", { name: `Profile ${profiles.length + 1}` });
       await loadProfiles();
-    } catch (e) {
-      setError(String(e));
-    }
+    } catch (e) { setError(String(e)); }
   }
 
-  const current = PAGES.find((p) => p.id === page) ?? PAGES[1];
+  async function addFolder() {
+    try {
+      const dir = await openDialog({ directory: true, multiple: false });
+      if (typeof dir === "string" && dir) {
+        await invoke("library_scan", { path: dir });
+        setRefreshKey((n) => n + 1);
+        goTab("all");
+      }
+    } catch (e) { setError(String(e)); }
+  }
+
+  const entries = library?.entries ?? [];
+  const groups = buildSeries(entries);
+  const searchItems: SearchItem[] = [
+    ...groups.map((g) => ({
+      key: `s:${g.key}`,
+      title: g.title,
+      subtitle: `${g.entries.length} episodes · series`,
+      image: g.poster,
+      onSelect: () => openSeries(g.key, null),
+    })),
+    ...entries.filter((e) => e.kind === "movie").map((e) => ({
+      key: `m:${e.id}`,
+      title: e.meta_title ?? e.title,
+      subtitle: `Movie · ${e.meta_year ?? e.year ?? "?"}`,
+      image: e.meta_poster,
+      onSelect: () => openPlayer(e.path, resumeAt(e)),
+    })),
+    ...entries.filter((e) => e.kind === "episode").map((e) => ({
+      key: `e:${e.id}`,
+      title: `${e.meta_title ?? e.series_title ?? e.title} · ${episodeLabel(e)}`,
+      subtitle: e.relative_path,
+      image: e.meta_poster,
+      onSelect: () => openSeries(e.series_key || e.title.toLowerCase(), e.id),
+    })),
+  ];
+
+  const navItems: { id: string; label: string; icon: IconName }[] = [
+    { id: "home", label: "Home", icon: "home" },
+    { id: "series", label: "TV Shows", icon: "tv" },
+    { id: "movies", label: "Movies", icon: "film" },
+    { id: "list", label: "My List", icon: "heart" },
+    { id: "history", label: "Recently Watched", icon: "clock" },
+    { id: "recap", label: "Recap", icon: "star" },
+    { id: "library", label: "Library", icon: "folder" },
+    { id: "settings", label: "Settings", icon: "settings" },
+  ];
+  const activeNav =
+    page === "library" ? (libTab === "series" ? "series" : libTab === "movies" ? "movies" : "library") : page;
 
   if (onboarding && !play) {
     return (
       <Wizard
         profiles={profiles}
-        onRenamed={(renamed) =>
-          setProfiles((list) => list.map((p) => (p.id === renamed.id ? renamed : p)))
-        }
+        onRenamed={(renamed) => setProfiles((list) => list.map((p) => (p.id === renamed.id ? renamed : p)))}
         onDone={() => {
-          // Reload first, so the header never renders with the old name.
           void loadProfiles().then(() => {
             setOnboarding(false);
             go("library");
@@ -2463,119 +3639,132 @@ function Shell() {
       <Player
         path={play.path}
         start={play.start}
+        queueCount={queue.length}
         onClose={() => {
-          setPlay(null);
           setPlayCount((n) => n + 1);
+          const nextUp = queue[0] ?? null;
+          if (nextUp) {
+            setQueue((q) => q.slice(1));
+            setPlay({ path: nextUp, start: 0 });
+          } else {
+            setPlay(null);
+            void loadLibrary();
+          }
         }}
         onNext={(nextPath) => setPlay({ path: nextPath, start: 0 })}
+        onPrev={(nextPath) => setPlay({ path: nextPath, start: 0 })}
+        onGoSeries={(key, focus) => {
+          setQueue([]);
+          setPlay(null);
+          openSeries(key, focus);
+        }}
       />
     );
   }
 
   return (
-    <div className="flex h-full bg-[var(--mf-bg)] text-[var(--mf-text)]">
-      <aside
-        className={`flex shrink-0 flex-col border-r border-[var(--mf-line)] bg-[var(--mf-panel)] py-4 transition-[width] ${
-          collapsed ? "w-16" : "w-56"
-        }`}
-      >
-        <div className="px-4">
-          <div className="truncate text-base font-semibold">
-            {collapsed ? "M" : brand.name}
-          </div>
-          {!collapsed && (
-            <div className="mt-0.5 truncate text-[11px] text-[var(--mf-text-3)]">{brand.maker}</div>
-          )}
-        </div>
-        <nav className="mt-5 flex flex-col gap-1 px-2">
-          {PAGES.map((p) => (
-            <button
-              key={p.id}
-              onClick={() => go(p.id)}
-              title={p.label}
-              className={`flex items-center gap-3 rounded-lg px-3 py-2 text-left text-sm transition ${
-                page === p.id
-                  ? "bg-[var(--mf-hover)] text-white/90"
-                  : "text-[var(--mf-text-3)] hover:bg-[var(--mf-hover)] hover:text-[var(--mf-text)]"
-              }`}
-            >
-              <span className="w-4 text-center text-[var(--mf-accent)]">{p.glyph}</span>
-              {!collapsed && <span className="truncate">{p.label}</span>}
-            </button>
-          ))}
-        </nav>
-        <button
-          onClick={() => setCollapsed(!collapsed)}
-          className="mx-2 mt-auto rounded-lg px-3 py-2 text-left text-xs text-[var(--mf-text-3)] transition hover:bg-[var(--mf-hover)]"
-        >
-          {collapsed ? "»" : "« Collapse"}
-        </button>
-      </aside>
+    <AppChrome
+      items={navItems}
+      active={activeNav}
+      onNavigate={(id) => go(id as Page)}
+      searchItems={searchItems}
+      profiles={profiles}
+      activeProfile={activeId}
+      onProfile={(id) => void switchProfile(id)}
+      onNewProfile={() => void newProfile()}
+      onAddFolder={() => void addFolder()}
+      onOpenPlayerHelp={() => setShowKeys(true)}
+    >
+      {error && <p className="mx-8 mt-3 text-xs text-red-400">{error}</p>}
+      {series && (
+        <SeriesPage
+          title={series.title}
+          focusEpisodeId={series.focus}
+          onBack={() => setSeries(null)}
+          onPlay={openPlayer}
+          onInfo={(path) => { setSeries(null); setPendingInfo(path); }}
+        />
+      )}
+      {!series && page === "movies" && (
+        <CategoryPage
+          kind="movies"
+          profileId={activeId}
+          version={playCount + refreshKey}
+          onPlay={openPlayer}
+          onOpenSeries={openSeries}
+          onInfo={(path) => setPendingInfo(path)}
+          onAddFolder={() => void addFolder()}
+        />
+      )}
+      {!series && page === "series" && (
+        <CategoryPage
+          kind="series"
+          profileId={activeId}
+          version={playCount + refreshKey}
+          onPlay={openPlayer}
+          onOpenSeries={openSeries}
+          onInfo={(path) => setPendingInfo(path)}
+          onAddFolder={() => void addFolder()}
+        />
+      )}
+      {!series && page === "library" && (
+        <Library
+          db={db}
+          dbError={error}
+          profileId={activeId}
+          onPlay={openPlayer}
+          playVersion={playCount}
+          refreshKey={refreshKey}
+          tab={libTab}
+          onTab={setLibTab}
+          infoPath={pendingInfo}
+          onInfoHandled={() => setPendingInfo(null)}
+          onGo={go}
+          onOpenSeries={openSeries}
+        />
+      )}
+      {!series && page === "home" && (
+        <HomePage
+          profileId={activeId}
+          onPlay={openPlayer}
+          onInfo={(path) => { setPendingInfo(path); }}
+          onGo={go}
+          onGoTab={goTab}
+          onOpenSeries={openSeries}
+        />
+      )}
+      {!series && page === "history" && <HistoryPage profileId={activeId} onPlay={openPlayer} onGo={go} />}
+      {!series && page === "list" && <MyListPage profileId={activeId} onPlay={openPlayer} onGo={go} />}
+      {!series && page === "recap" && <RecapPage profileId={activeId} onGo={go} />}
+      {!series && page === "settings" && <SettingsPage look={look} onLook={saveLook} db={db} dbError={error} />}
 
-      <div className="flex min-w-0 flex-1 flex-col">
-        <header className="flex items-center gap-3 border-b border-[var(--mf-line)] px-6 py-3">
-          <h1 className="text-sm font-semibold">{current.label}</h1>
-          <div className="ml-auto flex items-center gap-2">
-            <select
-              value={activeId ?? ""}
-              onChange={(e) => void switchProfile(Number(e.target.value))}
-              title="Profile"
-              className="rounded-lg border border-[var(--mf-line-2)] bg-[var(--mf-panel-2)] px-2 py-1.5 text-xs text-[var(--mf-text-2)] outline-none"
-            >
-              {profiles.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name}
-                </option>
+      {showKeys && (
+        <div className="mf-modal-backdrop" onClick={() => setShowKeys(false)}>
+          <div className="mf-modal max-w-xl p-5" onClick={(e) => e.stopPropagation()}>
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-bold">Player shortcuts</h3>
+              <button className="mf-round" onClick={() => setShowKeys(false)}><Icon name="close" size={15} /></button>
+            </div>
+            <p className="mf-subtle mt-2">Open any video to use these. The same list is available in the player with <kbd>?</kbd>.</p>
+            <div className="mf-keys-grid mt-4 text-[11px] text-[var(--mf-text-2)]">
+              {[
+                ["Space / K", "Play or pause"], ["← / →", "Seek 10s (Shift/Ctrl 60s)"],
+                ["J / L", "Seek 10s back / forward"], ["↑ / ↓", "Volume"],
+                ["M", "Mute"], ["F", "Full screen"],
+                ["C / A", "Subtitle / audio track"], ["V", "Subtitles on/off"],
+                ["S", "Save screenshot"], ["T", "Cycle speed"],
+                ["[ / ]", "Slower / faster"], ["Z / Shift+Z", "Subtitle delay"],
+                ["PgUp / PgDn", "Next / previous chapter"], ["0–9", "Jump to 0–90%"],
+                ["N / P", "Next / previous episode"], ["E / I", "Episodes / media info"],
+                ["W", "Mini player"], ["Esc", "Close player"],
+              ].map(([key, what]) => (
+                <div key={key} className="flex items-center gap-2"><kbd>{key}</kbd><span>{what}</span></div>
               ))}
-            </select>
-            <button
-              onClick={newProfile}
-              className="rounded-lg border border-[var(--mf-line-2)] px-3 py-1.5 text-xs text-[var(--mf-text-2)] transition hover:bg-[var(--mf-hover)]"
-            >
-              New profile
-            </button>
+            </div>
           </div>
-        </header>
-        {error && (
-          <p className="px-6 pt-3 text-xs text-red-400">{error}</p>
-        )}
-        <main className="flex-1 overflow-auto px-6 py-5">
-          {page === "library" && (
-            <Library
-              db={db}
-              dbError={error}
-              profileId={activeId}
-              onPlay={openPlayer}
-              playVersion={playCount}
-              infoPath={pendingInfo}
-              onInfoHandled={() => setPendingInfo(null)}
-              onGo={go}
-            />
-          )}
-          {page === "home" && (
-            <HomePage
-              profileId={activeId}
-              onPlay={openPlayer}
-              onInfo={(path) => {
-                setPendingInfo(path);
-                go("library");
-              }}
-              onGo={go}
-            />
-          )}
-          {page === "history" && (
-            <HistoryPage profileId={activeId} onPlay={openPlayer} onGo={go} />
-          )}
-          {page === "list" && (
-            <MyListPage profileId={activeId} onPlay={openPlayer} onGo={go} />
-          )}
-          {page === "recap" && <RecapPage profileId={activeId} onGo={go} />}
-          {page === "settings" && (
-            <SettingsPage look={look} onLook={saveLook} db={db} dbError={error} />
-          )}
-        </main>
-      </div>
-    </div>
+        </div>
+      )}
+    </AppChrome>
   );
 }
 

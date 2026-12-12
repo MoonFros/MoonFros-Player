@@ -2,6 +2,7 @@
 
 mod app_paths;
 mod appearance;
+mod artwork;
 mod logging;
 mod library;
 mod mpv;
@@ -11,11 +12,111 @@ mod providers;
 mod storage;
 
 // Brings `App::manage` and `AppHandle::run_on_main_thread` into scope.
-use tauri::Manager;
+use tauri::{Emitter, Manager};
+
+/// Video files the app knows how to open from the shell or a file manager.
+const VIDEO_EXTENSIONS: &[&str] = &[
+    "mkv", "mp4", "m4v", "avi", "mov", "webm", "wmv", "flv", "mpg", "mpeg",
+    "ts", "m2ts", "ogv", "3gp",
+];
+
+/// The video passed on the command line when the app started, until the screen
+/// asks for it.
+static STARTUP_FILE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// The first argument that is a video file on disk.
+fn video_from_args(args: impl Iterator<Item = String>) -> Option<String> {
+    args.skip(1).find(|arg| {
+        let lower = arg.to_ascii_lowercase();
+        let known = VIDEO_EXTENSIONS
+            .iter()
+            .any(|ext| lower.ends_with(&format!(".{ext}")));
+        known && std::path::Path::new(arg).is_file()
+    })
+}
+
+/// Gives the screen the video the app was started with. Called once at startup.
+#[tauri::command]
+fn opened_file() -> Option<String> {
+    STARTUP_FILE.lock().ok().and_then(|mut guard| guard.take())
+}
+
+/// Windows mutex that marks this app as the one running copy.
+#[cfg(windows)]
+fn claim_single_instance() -> bool {
+    use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+
+    let name: Vec<u16> = "Local\\MoonFrosPlayerInstance\0".encode_utf16().collect();
+    let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+    if handle.is_null() {
+        return true;
+    }
+    // Held until the process ends on purpose: dropping it lets a twin in.
+    std::mem::forget(handle);
+    unsafe { GetLastError() != ERROR_ALREADY_EXISTS }
+}
+
+#[cfg(not(windows))]
+fn claim_single_instance() -> bool {
+    true
+}
+
+/// Leaves a note for the running copy: open this video, or just come to front.
+fn ask_running_instance(file: Option<&str>) -> std::io::Result<()> {
+    use std::io::Write;
+    let dir = app_paths::data_dir();
+    std::fs::create_dir_all(&dir)?;
+    let mut note = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("open-request.txt"))?;
+    writeln!(note, "f:{}", file.unwrap_or_default())
+}
+
+/// Watches for notes from later launches and hands each video to the screen.
+fn watch_open_requests(app: tauri::AppHandle) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        let path = app_paths::data_dir().join("open-request.txt");
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let _ = std::fs::remove_file(&path);
+        for line in text.lines() {
+            let file = line.strip_prefix("f:").unwrap_or(line).trim().to_string();
+            let handle = app.clone();
+            let inner = handle.clone();
+            let _ = handle.run_on_main_thread(move || {
+                if let Some(window) = inner.get_webview_window("main") {
+                    let _ = window.show();
+                    let _ = window.unminimize();
+                    let _ = window.set_focus();
+                }
+                if !file.is_empty() {
+                    let _ = inner.emit("open-file", file);
+                }
+            });
+        }
+    });
+}
 
 fn main() {
     // Held for the whole process so buffered log lines reach the file on exit.
     let _log_guard = logging::init();
+    let requested = video_from_args(std::env::args());
+
+    // Only one copy may run. A later launch tells the running copy what to do
+    // and then quits, so a video always opens in the player that is already up.
+    if !claim_single_instance() {
+        if let Err(e) = ask_running_instance(requested.as_deref()) {
+            tracing::warn!(error = %e, "could not pass the file to the running app");
+        }
+        return;
+    }
+    if let Ok(mut guard) = STARTUP_FILE.lock() {
+        *guard = requested;
+    }
 
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
@@ -29,6 +130,7 @@ fn main() {
             let database = storage::open()?;
             app.manage(database);
             tracing::info!("startup complete");
+            watch_open_requests(app.handle().clone());
             run_spike_if_requested(app);
             run_player_if_requested(app);
             run_ui_test_if_requested(app);
@@ -38,15 +140,32 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             mpv::spike_play,
+            opened_file,
             storage::            db_status,
             storage::backup_create,
             storage::backup_restore,
             player::player_open,
             player::player_close,
             player::player_status,
+            player::cursor_position,
             player::player_toggle_pause,
             player::player_seek,
+            player::player_seek_relative,
             player::player_set_volume,
+            player::player_set_speed,
+            player::player_set_mute,
+            player::player_cycle_track,
+            player::player_screenshot,
+            player::player_fix_video,
+            player::player_raise,
+            player::player_adjust,
+            player::player_frame_step,
+            player::player_ab_loop,
+            player::player_chapter,
+            player::player_toggle_subtitles,
+            player::player_add_subtitle,
+            player::player_reload,
+            player::player_media_info,
             player::player_set_rect,
             player::player_skip,
             player::player_track_select,
@@ -79,13 +198,20 @@ fn main() {
             profiles::onboarding_complete,
             providers::metadata_status,
             providers::set_tmdb_key,
-            providers::metadata_fetch
+            providers::metadata_test_key,
+            providers::metadata_fetch,
+            providers::metadata_search,
+            providers::metadata_apply,
+            providers::offline_cache_all,
+            artwork::artwork_fetch,
+            artwork::artwork_status,
+            artwork::artwork_cache_all
         ])
         .run(tauri::generate_context!())
         .expect("failed to start MoonFros Player");
 }
 
-/// Headless metadata fetch used to prove Phase 4 from a terminal.
+/// Headless metadata fetch, for checking a match from a terminal.
 ///
 /// `MOONFROS_META=<path>` parses the path, asks AniList (anime) or TMDB
 /// (everything else), prints the best match, then exits.
@@ -140,7 +266,7 @@ fn run_meta_if_requested(app: &tauri::App) {
     });
 }
 
-/// Headless library scan used to prove Phase 3 from a terminal.
+/// Headless library scan, for checking a folder from a terminal.
 ///
 /// `MOONFROS_SCAN=<folder>` scans the folder into the app database, prints the
 /// report and the first entries, then exits.
@@ -515,12 +641,19 @@ const UI_PROGRESS_TEST_SCRIPT: &str = r#"
     const b = buttons().find((e) => (e.textContent || '').includes(needle));
     return b ? b.closest('.group') : null;
   };
-  const playCard = (needle) => {
+  const playCard = async (needle) => {
     const card = cardWith(needle);
     if (!card) return false;
     const b = Array.from(card.querySelectorAll('button')).find((e) => (e.textContent || '').trim() !== 'Info');
     if (!b) return false;
     b.click();
+    // A series card opens the series page first; press its Play button.
+    await sleep(700);
+    const st = await inv('player_status');
+    if (st.open) return true;
+    const play = buttons().find((e) => /^(Play|Resume)/.test((e.textContent || '').trim()));
+    if (!play) return false;
+    play.click();
     return true;
   };
   const fails = [];
@@ -547,7 +680,7 @@ const UI_PROGRESS_TEST_SCRIPT: &str = r#"
     const card = cardWith('Sousou no Frieren');
     const path = card ? card.getAttribute('title') || '' : '';
     log('path=' + path.slice(-40));
-    if (!playCard('Sousou no Frieren')) { log('FAIL no play button'); return; }
+    if (!(await playCard('Sousou no Frieren'))) { log('FAIL no play button'); return; }
     let st = null;
     for (let i = 0; i < 40; i++) {
       await sleep(300);
@@ -571,7 +704,7 @@ const UI_PROGRESS_TEST_SCRIPT: &str = r#"
     log('continue row=' + hasRow + ' resume label=' + hasResume);
     if (!hasRow) fails.push('no Continue watching');
     if (!hasResume) fails.push('no Resume label');
-    if (!playCard('Sousou no Frieren')) { log('FAIL no second play'); return; }
+    if (!(await playCard('Sousou no Frieren'))) { log('FAIL no second play'); return; }
     let openedAgain = false;
     for (let i = 0; i < 40; i++) {
       await sleep(300);
@@ -725,6 +858,167 @@ const UI_POSTERS_TEST_SCRIPT: &str = r#"
 })();
 "#;
 
+/// Checks that a card poster loads from the local artwork folder.
+const UI_LOCALART_TEST_SCRIPT: &str = r#"
+(async () => {
+  const log = (m) => {
+    try { window.__TAURI_INTERNALS__.invoke('ui_test_log', { message: String(m) }); }
+    catch (e) { console.log('localart ' + m); }
+  };
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  try {
+    log('start internals=' + !!window.__TAURI_INTERNALS__);
+    await sleep(1500);
+    log('body=' + (document.body.innerText || '').replace(/\s+/g, ' ').slice(0, 160));
+    let img = null;
+    for (let i = 0; i < 60 && !img; i++) {
+      await sleep(300);
+      img = document.querySelector('.group img');
+    }
+    if (!img) { log('FAIL no card image'); return; }
+    for (let i = 0; i < 80; i++) {
+      await sleep(250);
+      const now = document.querySelector('.group img');
+      if (!now) continue;
+      if (now.complete && now.naturalWidth > 0) {
+        log('src=' + now.getAttribute('src'));
+        log('natural=' + now.naturalWidth + 'x' + now.naturalHeight);
+        log('DONE');
+        return;
+      }
+    }
+    const last = document.querySelector('.group img');
+    log('FAIL picture did not load, src=' + (last ? last.getAttribute('src') : 'gone'));
+  } catch (e) { log('ERROR ' + (e && e.message ? e.message : e)); }
+})();
+"#;
+
+/// Checks the player controls and the full-screen auto-hide.
+const UI_PLAYERUI_TEST_SCRIPT: &str = r#"
+(async () => {
+  const log = (m) => {
+    try { window.__TAURI_INTERNALS__.invoke('ui_test_log', { message: String(m) }); }
+    catch (e) { console.log('playerui ' + m); }
+  };
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const bar = () => document.querySelector('.mf-player-bar');
+  try {
+    for (let i = 0; i < 80 && !bar(); i++) await sleep(250);
+    if (!bar()) { log('FAIL no player bar'); return; }
+    log('controls=' + document.querySelectorAll('.mf-controls button').length);
+    log('play button=' + (document.querySelector('.mf-round-lg') ? 'yes' : 'no'));
+    log('speed=' + (document.querySelector('.mf-pill') ? document.querySelector('.mf-pill').textContent : 'none'));
+    const fs = Array.from(document.querySelectorAll('button')).find((b) => (b.getAttribute('title') || '').indexOf('Full screen') === 0);
+    if (!fs) { log('FAIL no full screen button'); return; }
+    fs.click();
+    await sleep(4200);
+    log('bars while idle=' + (bar() ? 'shown' : 'hidden'));
+    log('surface height=' + Math.round(document.querySelector('.mf-video-surface').getBoundingClientRect().height));
+    window.dispatchEvent(new PointerEvent('pointermove', { bubbles: true }));
+    await sleep(500);
+    log('bars after move=' + (bar() ? 'shown' : 'hidden'));
+    log('DONE');
+  } catch (e) { log('ERROR ' + (e && e.message ? e.message : e)); }
+})();
+"#;
+
+/// Checks the movies and TV shows pages open as their own sections.
+const UI_PAGES_TEST_SCRIPT: &str = r#"
+(async () => {
+  const log = (m) => {
+    try { window.__TAURI_INTERNALS__.invoke('ui_test_log', { message: String(m) }); }
+    catch (e) { console.log('pages ' + m); }
+  };
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const nav = (label) => Array.from(document.querySelectorAll('button')).find((b) => (b.textContent || '').trim() === label);
+  try {
+    await sleep(1500);
+    const movies = nav('Movies');
+    if (!movies) { log('FAIL no Movies nav'); return; }
+    movies.click();
+    await sleep(1800);
+    log('movies heading=' + ((document.body.innerText || '').indexOf('Every movie in your library') >= 0));
+    log('movie cards=' + document.querySelectorAll('.mf-card, .group').length);
+    const shows = nav('TV Shows');
+    if (!shows) { log('FAIL no TV Shows nav'); return; }
+    shows.click();
+    await sleep(1800);
+    log('shows heading=' + ((document.body.innerText || '').indexOf('Every series in your library') >= 0));
+    log('shows empty=' + ((document.body.innerText || '').indexOf('No tv shows yet') >= 0));
+    log('DONE');
+  } catch (e) { log('ERROR ' + (e && e.message ? e.message : e)); }
+})();
+"#;
+
+/// Opens one video, waits for a second launch to queue another, then closes the
+/// player and checks that the queued video starts by itself.
+const UI_QUEUE_TEST_SCRIPT: &str = r#"
+(async () => {
+  const inv = (cmd, args) => window.__TAURI_INTERNALS__.invoke(cmd, args || {});
+  const log = (m) => {
+    try { inv('ui_test_log', { message: String(m) }); }
+    catch (e) { console.log('queue ' + m); }
+  };
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  // Polls a check every 250 ms until it returns something truthy.
+  const waitFor = async (check, tries) => {
+    for (let i = 0; i < tries; i++) {
+      const hit = await check();
+      if (hit) return hit;
+      await sleep(250);
+    }
+    return null;
+  };
+  const status = () => inv('player_status').catch(() => null);
+  const bar = () => document.querySelector('.mf-player-bar');
+  try {
+    const first = await waitFor(async () => {
+      const s = await status();
+      return s && s.path ? s : null;
+    }, 180);
+    log('player open=' + !!bar());
+    log('first path=' + (first && first.path));
+    if (!first) { log('FAIL first video did not load'); return; }
+    const queued = await waitFor(() => (document.body.innerText || '').indexOf('queued') >= 0, 80);
+    log('queued badge=' + !!queued);
+    if (!queued) { log('FAIL no queued video arrived'); return; }
+    await sleep(1200);
+    const close = document.querySelector('button[title="Close player (Esc)"]');
+    log('close button=' + !!close);
+    if (!close) { log('FAIL no close button'); return; }
+    close.click();
+    const next = await waitFor(async () => {
+      const s = await status();
+      return s && s.open && s.path && s.path !== first.path ? s : null;
+    }, 80);
+    log('next path=' + (next && next.path));
+    log('player reopened=' + !!bar());
+    log(next ? 'DONE' : 'FAIL queued video did not start');
+  } catch (e) { log('ERROR ' + (e && e.message ? e.message : e)); }
+})();
+"#;
+
+/// Prints the colours the player header really uses.
+const UI_PROBE_TEST_SCRIPT: &str = r#"
+(async () => {
+  const log = (m) => {
+    try { window.__TAURI_INTERNALS__.invoke('ui_test_log', { message: String(m) }); }
+    catch (e) { console.log('probe ' + m); }
+  };
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  try {
+    for (let i = 0; i < 40 && !document.querySelector('.mf-player-bar'); i++) await sleep(250);
+    const head = document.querySelector('.mf-player > div');
+    log('head class=' + (head ? head.className : 'none'));
+    log('head bg=' + (head ? getComputedStyle(head).backgroundColor : 'none'));
+    log('theme=' + document.documentElement.getAttribute('data-theme'));
+    log('body bg=' + getComputedStyle(document.body).backgroundColor);
+    log('bar bg=' + getComputedStyle(document.querySelector('.mf-player-bar')).backgroundColor);
+    log('DONE');
+  } catch (e) { log('ERROR ' + (e && e.message ? e.message : e)); }
+})();
+"#;
+
 /// Shell version of the on-screen test: every route opens, and the theme and
 /// accent change the painted colors and persist.
 const UI_SHELL_TEST_SCRIPT: &str = r#"
@@ -799,8 +1093,8 @@ const UI_SHELL_TEST_SCRIPT: &str = r#"
 })();
 "#;
 
-/// P9 on-screen test: back up, change data, restore, get the old data back.
-const UI_P9_TEST_SCRIPT: &str = r#"
+/// Backup and restore on-screen test.
+const UI_BACKUP_TEST_SCRIPT: &str = r#"
 (async () => {
   const inv = window.__TAURI_INTERNALS__.invoke;
   const log = (m) => inv('ui_test_log', { message: String(m) }).catch(() => {});
@@ -905,8 +1199,8 @@ const UI_P9_TEST_SCRIPT: &str = r#"
 })();
 "#;
 
-/// P8 on-screen test: the first-run wizard on a fresh data dir.
-const UI_P8_TEST_SCRIPT: &str = r#"
+/// First-run wizard on-screen test.
+const UI_WIZARD_TEST_SCRIPT: &str = r#"
 (async () => {
   const inv = window.__TAURI_INTERNALS__.invoke;
   const log = (m) => inv('ui_test_log', { message: String(m) }).catch(() => {});
@@ -989,8 +1283,8 @@ const UI_P8_TEST_SCRIPT: &str = r#"
 })();
 "#;
 
-/// P8c on-screen test: a second launch does not show the wizard again.
-const UI_P8KEEP_TEST_SCRIPT: &str = r#"
+/// Second launch on-screen test: the wizard must not reappear.
+const UI_WIZARD_KEEP_TEST_SCRIPT: &str = r#"
 (async () => {
   const inv = window.__TAURI_INTERNALS__.invoke;
   const log = (m) => inv('ui_test_log', { message: String(m) }).catch(() => {});
@@ -1011,8 +1305,8 @@ const UI_P8KEEP_TEST_SCRIPT: &str = r#"
 })();
 "#;
 
-/// P8b on-screen test: empty pages and their next-action buttons, no folder.
-const UI_P8E_TEST_SCRIPT: &str = r#"
+/// Empty pages on-screen test.
+const UI_EMPTY_TEST_SCRIPT: &str = r#"
 (async () => {
   const inv = window.__TAURI_INTERNALS__.invoke;
   const log = (m) => inv('ui_test_log', { message: String(m) }).catch(() => {});
@@ -1676,7 +1970,7 @@ fn run_ui_test_if_requested(app: &tauri::App) {
         return;
     }
     let mode = std::env::var("MOONFROS_UITEST").unwrap_or_default();
-    if mode != "1" && mode != "library" && mode != "meta" && mode != "progress" && mode != "search" && mode != "posters" && mode != "profiles" && mode != "shell" && mode != "p3" && mode != "home" && mode != "p5" && mode != "p6" && mode != "p7" && mode != "p8" && mode != "p8e" && mode != "p8keep" && mode != "p9" {
+    if mode != "1" && mode != "library" && mode != "meta" && mode != "progress" && mode != "search" && mode != "posters" && mode != "profiles" && mode != "shell" && mode != "p3" && mode != "home" && mode != "p5" && mode != "p6" && mode != "p7" && mode != "p8" && mode != "p8e" && mode != "p8keep" && mode != "p9" && mode != "localart" && mode != "playerui" && mode != "pages" && mode != "probe" && mode != "queuecheck" {
         return;
     }
     let handle = app.handle().clone();
@@ -1714,10 +2008,15 @@ fn run_ui_test_if_requested(app: &tauri::App) {
             "p5" => UI_P5_TEST_SCRIPT,
             "p6" => UI_P6_TEST_SCRIPT,
             "p7" => UI_P7_TEST_SCRIPT,
-            "p8" => UI_P8_TEST_SCRIPT,
-            "p8e" => UI_P8E_TEST_SCRIPT,
-            "p8keep" => UI_P8KEEP_TEST_SCRIPT,
-            "p9" => UI_P9_TEST_SCRIPT,
+            "p8" => UI_WIZARD_TEST_SCRIPT,
+            "p8e" => UI_EMPTY_TEST_SCRIPT,
+            "p8keep" => UI_WIZARD_KEEP_TEST_SCRIPT,
+            "p9" => UI_BACKUP_TEST_SCRIPT,
+            "localart" => UI_LOCALART_TEST_SCRIPT,
+            "playerui" => UI_PLAYERUI_TEST_SCRIPT,
+            "pages" => UI_PAGES_TEST_SCRIPT,
+            "probe" => UI_PROBE_TEST_SCRIPT,
+            "queuecheck" => UI_QUEUE_TEST_SCRIPT,
             _ => UI_TEST_SCRIPT,
         };
         if let Err(e) = window.eval(script) {
@@ -1727,19 +2026,19 @@ fn run_ui_test_if_requested(app: &tauri::App) {
         }
         let wait = if mode == "meta" {
             90
-        } else if mode == "progress" || mode == "search" || mode == "posters" || mode == "profiles" || mode == "shell" || mode == "p3" || mode == "home" || mode == "p5" || mode == "p6" || mode == "p7" || mode == "p8" || mode == "p8e" || mode == "p8keep" || mode == "p9" {
+        } else if mode == "progress" || mode == "search" || mode == "posters" || mode == "profiles" || mode == "shell" || mode == "p3" || mode == "home" || mode == "p5" || mode == "p6" || mode == "p7" || mode == "p8" || mode == "p8e" || mode == "p8keep" || mode == "p9" || mode == "localart" || mode == "playerui" || mode == "pages" || mode == "probe" || mode == "queuecheck" {
             60
         } else {
             30
         };
         std::thread::sleep(std::time::Duration::from_secs(wait));
         println!("[uitest] TIMEOUT");
-        let _ = player::player_close(handle.clone()).await;
+        let _ = player::player_close(handle.clone(), None).await;
         handle.exit(2);
     });
 }
 
-/// Headless player mode used to prove Phase 2 from a terminal.
+/// Headless player mode for checking playback from a terminal.
 ///
 /// Set `MOONFROS_PLAY=<path>` to open the real player, play for a few seconds,
 /// print position/codec lines, and quit. `MOONFROS_PLAY_SECONDS` controls how
@@ -1806,12 +2105,12 @@ fn run_player_if_requested(app: &tauri::App) {
                 } else {
                     println!("[player] FAIL — playback did not advance");
                 }
-                let _ = player::player_close(handle.clone()).await;
+                let _ = player::player_close(handle.clone(), None).await;
                 if ok { 0 } else { 1 }
             }
             Err(e) => {
                 println!("[player] ERROR {e}");
-                let _ = player::player_close(handle.clone()).await;
+                let _ = player::player_close(handle.clone(), None).await;
                 1
             }
         };
