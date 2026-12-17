@@ -26,6 +26,16 @@ a streaming service.
   episode drawer, media info, picture/subtitle/audio timing controls, A–B loop,
   frame stepping, screenshots, mini player, speed control and a full mpv/VLC-style
   keyboard map (press `?` in the player).
+- **Details, discovery and health** — an offline cache of genres, cast, crew,
+  keywords, ratings, runtime and status for each title; explained “Because you
+  watched” rows with reasons; similar titles on each details page; smart
+  filters (genre, decade, rating) and a details page with backdrops, cast and
+  file facts; a library health report for missing files, duplicates and
+  unmatched titles; and a Recap with movies vs episodes, top genres, actors,
+  directors, titles and a viewing personality.
+- **Profile bookmarks and subtitle look** — save moments in a file and jump
+  back to them, and change subtitle size and position from the player panel
+  (the setting is remembered).
 - **Profiles and history** — separate progress, ratings, My List and watch time
   per profile, with grouped history and a yearly/monthly Recap.
 - **Your data stays yours** — one SQLite database, one-file backup and restore,

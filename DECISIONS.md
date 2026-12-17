@@ -524,3 +524,67 @@ back door.
   next to the installed exe, because the app loads it from its own folder.
 - **Not checked:** a restore of a real multi-terabyte library, and a restore that
   is interrupted halfway.
+
+## D28 — Details upgrade: offline details, discovery, filters, health, bookmarks
+
+- **Details are a cached JSON column, not a new set of tables.** Migration 0009
+  adds `shows.details_json`, `shows.enriched_at` and `shows.enrich_attempts`,
+  plus a `bookmarks` table. `TitleDetails` (genres, cast, directors, writers,
+  studios, keywords, ratings, runtime, episode counts, language, country,
+  content rating, network, anime format and status) is parsed by pure functions
+  in `moonfros-core` (`details.rs`) and stored as one JSON document per show.
+  Old databases upgrade in place; the library view and all features keep
+  working with `details: null`.
+- **Enrichment never rescans and never changes matches.** `metadata_enrich_batch`
+  fills details only for shows that already have a provider id, in small
+  batches, and stops retrying a title after 5 attempts. Refresh all resets
+  `enriched_at` without deleting the old details first, so offline users keep
+  what they had until fresh data replaces it. Enrichment never touches provider
+  ids, titles, posters or watch data.
+- **Recommendations are explainable and pure.** `recommend.rs` scores titles by
+  genres 25, keywords 25, cast 15, director/writer 10, era 10, studio 5,
+  language/country 5, viewing 5, and returns the reasons and a strength label
+  (“Strong match”, “Good match”, “Similar”). Both the “More like this” rows and
+  the Home “Because you watched” rows show those reasons on the card.
+- **Discovery rows are built from cached data only.** `discover_get` builds
+  “Because you watched”, “Your next episode”, “Hidden gems”, “Top rated”, “Anime
+  corner”, “Watch again” and “Recently added”. Rows with nothing meaningful to
+  show are left out, so the Home page never shows an empty shelf.
+- **Library health is read-only.** `library_health` lists missing files,
+  duplicate episodes or movies, titles without metadata, and counts of matched
+  titles with and without details. Nothing is deleted or changed.
+- **Filters run locally.** Movies and TV pages filter by genre, decade and
+  rating using the cached details; text search also matches cast, crew, genres
+  and keywords. Filters show only options the library has.
+- **Filename cleanup removes only zero-padded ordering numbers.**
+  `01 Silent Voice` becomes `Silent Voice`, while `The 100`, `12 Angry Men`
+  and `01` stay as they are.
+- **Bookmarks live per profile; subtitle look lives on the device.** Bookmarks
+  are stored in the database against the active profile. Subtitle size and
+  position are saved in the webview's local storage and applied through
+  `player_subtitle_style` (mpv `sub-font-size` and `sub-pos`) when a video
+  opens. If mpv refuses a property, the error is ignored and playback continues.
+- **Player safety.** The only player change is the added subtitle-style command
+  and UI controls in the existing adjust panel; `player_open`, seeking, audio,
+  subtitle tracks, chapter skip and next-episode logic were not changed.
+- **Test hook.** `uitest_seed_details` exists only for on-screen tests in debug
+  builds and refuses to run in release builds.
+- **Not built yet (kept for later):** watch party, watch calendar, multiple
+  watchlists, reviews, title compare, custom artwork, collections and trivia.
+  The mobile app comes after the PC app.
+- **Proof.** 231 core tests and 62 app tests pass; `npm run build` passes (0
+  errors). The new on-screen mode `upgrade` (debug build, temp data folder)
+  exited 0: it seeded details for 4 titles without the network, then checked:
+  Home rows Because you watched / Hidden gems / Top rated / Watch again / Anime
+  corner / Recently added; Movies filters (2 → 1 by genre + 1990s, Clear
+  filters → 2); the movie details page (Cast, Director, More like this,
+  Resume); the player opened The Matrix (40.0 s), saved a bookmark at 10.7 s,
+  jumped back to it, removed it, changed subtitle size to 60 (saved, and a
+  screenshot still worked); Settings showed Details and recommendations and
+  Library health (`details saved: 4 of 4 matched titles`); Recap showed Your
+  viewing personality, Favourite genre, Top titles, Most-watched genres and
+  actors.
+- **Not checked:** the live TMDB/AniList enrichment calls (no key and network in
+  the test run); the on-screen run used seeded details instead. The older
+  on-screen modes were not re-run this session; the Rust suites cover the
+  parser, matching, database, scanner, player helpers and recap logic.
