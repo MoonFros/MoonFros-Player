@@ -3,6 +3,8 @@
 mod app_paths;
 mod appearance;
 mod artwork;
+mod details;
+mod discover;
 mod logging;
 mod library;
 mod mpv;
@@ -52,8 +54,8 @@ fn claim_single_instance() -> bool {
     if handle.is_null() {
         return true;
     }
-    // Held until the process ends on purpose: dropping it lets a twin in.
-    std::mem::forget(handle);
+    // The OS releases the mutex when the process ends; no close is needed.
+    let _ = handle;
     unsafe { GetLastError() != ERROR_ALREADY_EXISTS }
 }
 
@@ -159,6 +161,7 @@ fn main() {
             player::player_fix_video,
             player::player_raise,
             player::player_adjust,
+            player::player_subtitle_style,
             player::player_frame_step,
             player::player_ab_loop,
             player::player_chapter,
@@ -175,6 +178,7 @@ fn main() {
             player::demo_media_path,
             player::ui_test_log,
             library::library_scan,
+            library::library_reparse,
             library::library_overview,
             library::progress_save,
             library::progress_get,
@@ -194,6 +198,8 @@ fn main() {
             profiles::profile_create,
             profiles::profile_set_active,
             profiles::profile_rename,
+            profiles::profile_delete,
+            profiles::profile_set_style,
             profiles::onboarding_status,
             profiles::onboarding_complete,
             providers::metadata_status,
@@ -202,9 +208,22 @@ fn main() {
             providers::metadata_fetch,
             providers::metadata_search,
             providers::metadata_apply,
+            providers::metadata_apply_item,
+            providers::metadata_clear_item,
             providers::offline_cache_all,
+            details::metadata_enrich_batch,
+            details::metadata_enrich_reset,
+            details::metadata_enrich_status,
+            discover::discover_get,
+            discover::similar_titles,
+            discover::library_health,
+            discover::uitest_seed_details,
+            library::bookmarks_list,
+            library::bookmark_add,
+            library::bookmark_remove,
             artwork::artwork_fetch,
             artwork::artwork_status,
+            artwork::artwork_clear,
             artwork::artwork_cache_all
         ])
         .run(tauri::generate_context!())
@@ -1964,13 +1983,252 @@ const UI_PROFILES_TEST_SCRIPT: &str = r#"
 
 /// Debug-only on-screen test: injects `UI_TEST_SCRIPT` and waits for it to exit
 /// the app. The script clicks the real React buttons, so it exercises the same
+/// On-screen test for the details upgrade: discovery rows, smart filters,
+/// details page, player bookmarks and subtitle look, Settings panels and Recap.
+const UI_UPGRADE_TEST_SCRIPT: &str = r#"
+(async () => {
+  const inv = window.__TAURI_INTERNALS__.invoke;
+  const log = (m) => inv('ui_test_log', { message: String(m) }).catch(() => {});
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const buttons = () => Array.from(document.querySelectorAll('button'));
+  const click = (text) => {
+    const b = buttons().find((e) => (e.textContent || '').trim() === text);
+    if (!b) return false;
+    b.click();
+    return true;
+  };
+  const clickTitle = (prefix) => {
+    const b = buttons().find((e) => (e.getAttribute('title') || '').startsWith(prefix));
+    if (!b) return false;
+    b.click();
+    return true;
+  };
+  const nav = (label) => {
+    const b = buttons().find((e) => {
+      const t = (e.getAttribute('title') || '').trim();
+      const x = (e.textContent || '').trim();
+      return t === label || x === label || x.startsWith(label);
+    });
+    if (!b) return false;
+    b.click();
+    return true;
+  };
+  const text = () => (document.body.innerText || '').replace(/\s+/g, ' ');
+  const setInput = (el, value) => {
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+    setter.call(el, String(value));
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+  };
+  const setSelect = (el, value) => {
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, 'value').set;
+    setter.call(el, String(value));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+  };
+  const fails = [];
+  try {
+    // 1. Scan the test folder from the Library page.
+    let onLibrary = false;
+    for (let i = 0; i < 240 && !onLibrary; i++) {
+      await sleep(500);
+      const b = buttons().find((e) => e.getAttribute('title') === 'Library');
+      if (b) {
+        b.click();
+        await sleep(400);
+        onLibrary = !!document.querySelector('input[placeholder^="Folder path"]');
+      }
+    }
+    const folder = window.__MF_TEST_FOLDER;
+    const input = document.querySelector('input[placeholder^="Folder path"]');
+    log('scan form: hash=' + location.hash + ' input=' + !!input + ' text=' + text().slice(0, 140));
+    if (!input) { log('FAIL no folder field on the Library page'); return; }
+    if (folder) { setInput(input, folder); await sleep(200); }
+    let scanned = false;
+    for (let i = 0; i < 15 && !scanned; i++) {
+      scanned = click('Scan folder');
+      await sleep(350);
+    }
+    if (!scanned) { log('FAIL no Scan folder'); return; }
+    await sleep(3500);
+
+    // 2. Seed details without the network and give one title progress.
+    const seeded = await inv('uitest_seed_details').catch((e) => 'ERR ' + e);
+    log('seeded details=' + seeded);
+    if (typeof seeded !== 'number' || seeded < 1) fails.push('seed details failed: ' + seeded);
+    const view = await inv('library_overview');
+    log('entries=' + view.entries.length + ' with details=' + view.entries.filter((e) => e.details).length);
+    if (!view.entries.some((e) => e.details)) fails.push('overview carries no details');
+    const matrix = view.entries.find((e) => /matrix/i.test(e.meta_title || e.title));
+    if (!matrix) { log('FAIL no Matrix entry in ' + JSON.stringify(view.entries.map((e) => e.title))); return; }
+    const reloaded = view.entries.find((e) => /reloaded/i.test(e.meta_title || e.title));
+    if (!reloaded) { log('FAIL no Matrix Reloaded entry in ' + JSON.stringify(view.entries.map((e) => e.title))); return; }
+    const okA = await inv('progress_save', { path: matrix.path, position: 10000, duration: 40000 }).catch((e) => 'ERR ' + e);
+    const okB = await inv('progress_save', { path: reloaded.path, position: 39000, duration: 40000 }).catch((e) => 'ERR ' + e);
+    log('progress saved: matrix=' + okA + ' reloaded=' + okB);
+    if (okA !== true || okB !== true) fails.push('progress_save failed');
+    const sid = await inv('history_start', { path: matrix.path }).catch(() => null);
+    if (sid) await inv('history_end', { sessionId: sid, position: 5000 }).catch(() => {});
+
+    // 3. Home discovery rows.
+    if (!nav('Home')) fails.push('no Home nav');
+    await sleep(2500);
+    const home = text();
+    log('home rows=' + ['Because you watched', 'Hidden gems', 'Top rated', 'Watch again', 'Anime corner', 'Recently added'].filter((h) => home.includes(h)).join('|'));
+    if (!home.includes('Because you watched The Matrix')) fails.push('no explained Because you watched row');
+    if (!home.includes('Shared genres')) fails.push('recommended cards show no reason');
+    if (!home.includes('Top rated')) fails.push('no Top rated row');
+    if (!home.includes('Watch again')) fails.push('no Watch again row');
+
+    // 4. Movies page with smart filters.
+    if (!nav('Movies')) fails.push('no Movies nav');
+    await sleep(1500);
+    const shown = () => { const m = text().match(/(\d+) shown/); return m ? m[1] : '?'; };
+    log('movies before filters=' + shown());
+    if (shown() !== '2') fails.push('expected 2 movies before filters');
+    const genreSel = document.querySelector('select[title="Filter by genre"]');
+    if (!genreSel) fails.push('no genre filter');
+    else {
+      const opt = Array.from(genreSel.options).find((o) => /Science Fiction/i.test(o.textContent || ''));
+      if (!opt) fails.push('genre options have no seeded genre');
+      else {
+        setSelect(genreSel, opt.value);
+        await sleep(500);
+        if (shown() !== '2') fails.push('genre filter gave ' + shown() + ' instead of 2');
+      }
+    }
+    const decadeSel = document.querySelector('select[title="Filter by release decade"]');
+    if (!decadeSel) fails.push('no decade filter');
+    else {
+      const opt = Array.from(decadeSel.options).find((o) => (o.textContent || '').trim() === '1990s');
+      if (!opt) fails.push('no 1990s decade option');
+      else {
+        setSelect(decadeSel, opt.value);
+        await sleep(500);
+        log('after genre+decade=' + shown() + ' shown');
+        if (shown() !== '1') fails.push('decade filter did not narrow to 1 movie');
+      }
+    }
+    const ratingSel = document.querySelector('select[title="Filter by rating"]');
+    if (!ratingSel) fails.push('no rating filter');
+    else { setSelect(ratingSel, '8'); await sleep(400); }
+    if (shown() !== '1') fails.push('rating filter changed the 1 shown result');
+    if (!click('Clear filters')) fails.push('no Clear filters button');
+    await sleep(500);
+    log('after clear filters=' + shown());
+    if (shown() !== '2') fails.push('Clear filters did not restore both movies');
+
+    // 5. Movie details page.
+    if (!click('Details')) fails.push('no Details button on a movie card');
+    await sleep(1800);
+    const detail = text();
+    log('details page=' + ['Movie', 'Cast:', 'Director:', 'More like this', 'Play movie', 'Resume'].filter((h) => detail.includes(h)).join('|'));
+    if (!detail.includes('Cast:')) fails.push('details page has no cast');
+    if (!detail.includes('More like this')) fails.push('details page has no similar titles');
+    if (!click('Back')) fails.push('no Back from details');
+    let backOk = false;
+    let card = null;
+    for (let i = 0; i < 60 && !backOk; i++) {
+      await sleep(250);
+      const cards = Array.from(document.querySelectorAll('.mf-card'));
+      card = cards.find((c) => c.getAttribute('title') === matrix.path) || null;
+      backOk = !!card && !text().includes('More like this');
+    }
+    if (!backOk || !card) { log('FAIL did not return to the movies grid; page=' + text().slice(0, 160)); return; }
+
+    // 6. Player: bookmarks and subtitle look.
+    const cardBtn = card.querySelector('button');
+    if (!cardBtn) { log('FAIL no movie card button'); return; }
+    cardBtn.click();
+    let st = null;
+    for (let i = 0; i < 150; i++) {
+      await sleep(400);
+      st = await inv('player_status').catch(() => null);
+      if (st && st.open && st.duration > 1) break;
+    }
+    if (!st || !st.open) {
+      log('FAIL player did not open; status=' + JSON.stringify(st && { open: st.open, duration: st.duration }) + ' page=' + text().slice(0, 220));
+      return;
+    }
+    for (let i = 0; i < 60 && !(st && st.duration > 1); i++) {
+      await sleep(400);
+      st = await inv('player_status').catch(() => null);
+    }
+    if (!st || !(st.duration > 1)) {
+      log('FAIL player opened but never reported a duration; page=' + text().slice(0, 220));
+      return;
+    }
+    log('player open title=' + st.title + ' dur=' + (st.duration || 0).toFixed(1));
+    if (!clickTitle('Picture, subtitle')) fails.push('no player settings button');
+    await sleep(900);
+    const adj = text();
+    if (!adj.includes('Bookmarks')) fails.push('player panel has no Bookmarks');
+    if (!adj.includes('Subtitle size')) fails.push('player panel has no subtitle size');
+    if (!adj.includes('Subtitle position')) fails.push('player panel has no subtitle position');
+    if (!click('+ Bookmark here')) fails.push('no bookmark button');
+    await sleep(700);
+    let marks = await inv('bookmarks_list', { path: matrix.path }).catch(() => []);
+    log('bookmarks=' + marks.length + ' at ' + (marks[0] ? marks[0].position_ms : '?'));
+    if (marks.length !== 1) fails.push('bookmark was not saved');
+    if (!clickTitle('Larger subtitles')) fails.push('no subtitle size button');
+    await sleep(600);
+    const storedSize = window.localStorage.getItem('mf.subSize');
+    log('subtitle size stored=' + storedSize);
+    if (Number(storedSize) !== 60) fails.push('subtitle size was not saved');
+    const shot = await inv('player_screenshot').catch((e) => 'ERR ' + e);
+    log('screenshot bytes=' + String(shot).length);
+    if (!shot || String(shot).startsWith('ERR')) fails.push('player broke after subtitle style change');
+    if (marks[0]) {
+      if (!clickTitle('Jump to this bookmark')) fails.push('no bookmark jump button');
+      await sleep(900);
+      const after = await inv('player_status');
+      const want = marks[0].position_ms / 1000;
+      log('bookmark jump position=' + after.position.toFixed(2) + ' want=' + want.toFixed(2));
+      if (Math.abs(after.position - want) > 3) fails.push('bookmark jump did not seek');
+    }
+    if (!click('Remove')) fails.push('no Remove bookmark button');
+    await sleep(600);
+    marks = await inv('bookmarks_list', { path: matrix.path }).catch(() => []);
+    if (marks.length !== 0) fails.push('bookmark was not removed');
+    if (!clickTitle('Close player')) fails.push('no player close button');
+    await sleep(1800);
+
+    // 7. Settings: details panel and library health.
+    if (!nav('Settings')) fails.push('no Settings nav');
+    await sleep(1800);
+    const settings = text();
+    log('settings panels=' + ['Details and recommendations', 'Library health', 'Update missing details', 'Refresh all details'].filter((h) => settings.includes(h)).join('|'));
+    if (!settings.includes('Details and recommendations')) fails.push('no details panel in Settings');
+    if (!settings.includes('Library health')) fails.push('no library health panel');
+    const card2 = text();
+    if (!click('Check again')) fails.push('no Check again button');
+    await sleep(900);
+    const health = text();
+    const healthLine = (/details saved: \d+ of \d+ matched titles/.exec(health) || [''])[0];
+    log('health=' + healthLine + ' bookmarkCard=' + card2.length);
+    if (!healthLine) fails.push('health shows no details counts');
+
+    // 8. Recap with taste and personality.
+    if (!nav('Recap')) fails.push('no Recap nav');
+    await sleep(1600);
+    const recap = text().toLowerCase();
+    log('recap=' + ['your viewing personality', 'favourite genre', 'top titles', 'most-watched genres', 'most-watched actors'].filter((h) => recap.includes(h)).join('|'));
+    if (!recap.includes('favourite genre')) fails.push('recap has no genre personality');
+    if (!recap.includes('top titles')) fails.push('recap has no top titles');
+    if (!recap.includes('most-watched genres')) fails.push('recap has no genre breakdown');
+
+    if (fails.length) log('FAIL ' + fails.join(', ')); else log('DONE');
+  } catch (e) {
+    log('ERROR ' + (e && e.message ? e.message : e));
+  }
+})();
+"#;
+
 /// handlers a user does.
 fn run_ui_test_if_requested(app: &tauri::App) {
     if !cfg!(debug_assertions) {
         return;
     }
     let mode = std::env::var("MOONFROS_UITEST").unwrap_or_default();
-    if mode != "1" && mode != "library" && mode != "meta" && mode != "progress" && mode != "search" && mode != "posters" && mode != "profiles" && mode != "shell" && mode != "p3" && mode != "home" && mode != "p5" && mode != "p6" && mode != "p7" && mode != "p8" && mode != "p8e" && mode != "p8keep" && mode != "p9" && mode != "localart" && mode != "playerui" && mode != "pages" && mode != "probe" && mode != "queuecheck" {
+    if mode != "1" && mode != "library" && mode != "meta" && mode != "progress" && mode != "search" && mode != "posters" && mode != "profiles" && mode != "shell" && mode != "p3" && mode != "home" && mode != "p5" && mode != "p6" && mode != "p7" && mode != "p8" && mode != "p8e" && mode != "p8keep" && mode != "p9" && mode != "localart" && mode != "playerui" && mode != "pages" && mode != "probe" && mode != "queuecheck" && mode != "upgrade" {
         return;
     }
     let handle = app.handle().clone();
@@ -2017,6 +2275,7 @@ fn run_ui_test_if_requested(app: &tauri::App) {
             "pages" => UI_PAGES_TEST_SCRIPT,
             "probe" => UI_PROBE_TEST_SCRIPT,
             "queuecheck" => UI_QUEUE_TEST_SCRIPT,
+            "upgrade" => UI_UPGRADE_TEST_SCRIPT,
             _ => UI_TEST_SCRIPT,
         };
         if let Err(e) = window.eval(script) {
@@ -2026,8 +2285,8 @@ fn run_ui_test_if_requested(app: &tauri::App) {
         }
         let wait = if mode == "meta" {
             90
-        } else if mode == "progress" || mode == "search" || mode == "posters" || mode == "profiles" || mode == "shell" || mode == "p3" || mode == "home" || mode == "p5" || mode == "p6" || mode == "p7" || mode == "p8" || mode == "p8e" || mode == "p8keep" || mode == "p9" || mode == "localart" || mode == "playerui" || mode == "pages" || mode == "probe" || mode == "queuecheck" {
-            60
+        } else if mode == "progress" || mode == "search" || mode == "posters" || mode == "profiles" || mode == "shell" || mode == "p3" || mode == "home" || mode == "p5" || mode == "p6" || mode == "p7" || mode == "p8" || mode == "p8e" || mode == "p8keep" || mode == "p9" || mode == "localart" || mode == "playerui" || mode == "pages" || mode == "probe" || mode == "queuecheck" || mode == "upgrade" {
+            300
         } else {
             30
         };

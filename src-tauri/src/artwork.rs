@@ -263,6 +263,56 @@ pub async fn artwork_cache_all(
         .map_err(|e| format!("artwork task failed: {e}"))?
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct ArtworkClearReport {
+    pub removed: i64,
+    pub bytes: i64,
+}
+
+/// Deletes the cached pictures and forgets where they were, so the next
+/// online pass downloads them again. Metadata and watch data are untouched.
+pub(crate) fn clear(
+    dir: &Path,
+    conn: Option<&rusqlite::Connection>,
+) -> ArtworkClearReport {
+    let mut removed = 0i64;
+    let mut bytes = 0i64;
+    if let Ok(items) = std::fs::read_dir(dir) {
+        for item in items.filter_map(|i| i.ok()) {
+            if let Ok(meta) = item.metadata() {
+                if meta.is_file() && std::fs::remove_file(item.path()).is_ok() {
+                    removed += 1;
+                    bytes += meta.len() as i64;
+                }
+            }
+        }
+    }
+    if let Some(conn) = conn {
+        let _ = conn.execute(
+            "UPDATE shows SET poster_local = NULL WHERE poster_local IS NOT NULL",
+            [],
+        );
+        let _ = conn.execute(
+            "UPDATE shows SET backdrop_path = NULL WHERE backdrop_path IS NOT NULL AND backdrop_path NOT LIKE 'http%'",
+            [],
+        );
+    }
+    ArtworkClearReport { removed, bytes }
+}
+
+#[tauri::command]
+pub async fn artwork_clear(
+    state: tauri::State<'_, crate::storage::Database>,
+) -> Result<ArtworkClearReport, String> {
+    let db_path = state.path.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = moonfros_core::db::open(&db_path).ok();
+        Ok(clear(&crate::app_paths::artwork_dir(), conn.as_ref()))
+    })
+    .await
+    .map_err(|e| format!("artwork task failed: {e}"))?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -289,5 +339,39 @@ mod tests {
     fn remote_urls_only() {
         assert!(cached("C:\\artwork\\a.jpg").is_none());
         assert!(cached("https://example.com/a.jpg").is_none());
+    }
+
+    #[test]
+    fn clearing_removes_cache_files_and_forgets_local_paths() {
+        let dir = std::env::temp_dir().join(format!("moonfros_art_clear_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.jpg"), b"12345").unwrap();
+        std::fs::write(dir.join("b.png"), b"123").unwrap();
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        moonfros_core::db::migrate(&mut conn).unwrap();
+        conn.execute(
+            "INSERT INTO shows (title, provider, provider_id, poster_path, poster_local, backdrop_path)
+             VALUES ('A', 'tmdb', '1', 'https://x/a.jpg', ?1, ?2), ('B', 'tmdb', '2', 'https://x/b.jpg', NULL, 'https://x/back.jpg')",
+            rusqlite::params![dir.join("a.jpg").display().to_string(), dir.join("b.png").display().to_string()],
+        )
+        .unwrap();
+        let report = clear(&dir, Some(&conn));
+        assert_eq!(report.removed, 2);
+        assert_eq!(report.bytes, 8);
+        assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
+        let poster_local: Option<String> = conn
+            .query_row("SELECT poster_local FROM shows WHERE provider_id = '1'", [], |r| r.get(0))
+            .unwrap();
+        let backdrop: Option<String> = conn
+            .query_row("SELECT backdrop_path FROM shows WHERE provider_id = '1'", [], |r| r.get(0))
+            .unwrap();
+        let remote_backdrop: Option<String> = conn
+            .query_row("SELECT backdrop_path FROM shows WHERE provider_id = '2'", [], |r| r.get(0))
+            .unwrap();
+        assert!(poster_local.is_none());
+        assert!(backdrop.is_none());
+        assert_eq!(remote_backdrop.as_deref(), Some("https://x/back.jpg"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -19,7 +19,7 @@ pub struct Tmdb {
 
 const SETTING_TMDB_KEY: &str = "tmdb_api_key";
 
-fn encode(input: &str) -> String {
+pub(crate) fn encode(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for b in input.bytes() {
         match b {
@@ -86,7 +86,7 @@ fn clean_query(input: &str) -> String {
         "dual", "audio", "multi", "mkv", "mp4", "proper", "repack", "extended", "anime",
         "group", "ggroup",
     ];
-    let words: Vec<String> = out
+    let mut words: Vec<String> = out
         .replace(['.', '_', '+'], " ")
         .split_whitespace()
         .filter(|w| {
@@ -99,6 +99,17 @@ fn clean_query(input: &str) -> String {
         .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_string())
         .filter(|w| !w.is_empty())
         .collect();
+    // A zero-padded leading ordering number (`01 Silent Voice`) is never part
+    // of a title. Numbers like `12 Angry Men` and `The 100` are kept.
+    if words.len() > 1 {
+        let first = &words[0];
+        let zero_padded = first.len() == 2
+            && first.starts_with('0')
+            && first.chars().all(|c| c.is_ascii_digit());
+        if zero_padded {
+            words.remove(0);
+        }
+    }
     words.join(" ")
 }
 
@@ -286,6 +297,10 @@ impl MetadataProvider for AniList {
                     .pointer("/coverImage/large")
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_string()),
+                backdrop_url: item
+                    .get("bannerImage")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string()),
                 aliases,
             });
         }
@@ -390,7 +405,12 @@ impl MetadataProvider for Tmdb {
                 poster_url: item
                     .get("poster_path")
                     .and_then(|v| v.as_str())
-                    .map(|p| format!("https://image.tmdb.org/t/p/w500{p}")),
+                    .map(|p| format!("https://image.tmdb.org/t/p/w780{p}")),
+                backdrop_url: item
+                    .get("backdrop_path")
+                    .and_then(|v| v.as_str())
+                    .filter(|p| !p.is_empty())
+                    .map(|p| format!("https://image.tmdb.org/t/p/w1280{p}")),
                 aliases,
             });
         }
@@ -406,6 +426,7 @@ pub struct MetadataResult {
     pub year: Option<i64>,
     pub overview: String,
     pub poster_url: Option<String>,
+    pub backdrop_url: Option<String>,
     pub score: f64,
     pub query: String,
 }
@@ -528,6 +549,7 @@ pub fn fetch(conn: &mut Connection, path: &str) -> Result<MetadataResult, String
         year: best.year,
         overview: best.overview.clone(),
         poster_url: best.poster_url.clone(),
+        backdrop_url: best.backdrop_url.clone(),
         score,
         query: title,
     };
@@ -541,6 +563,7 @@ pub fn fetch(conn: &mut Connection, path: &str) -> Result<MetadataResult, String
             year: result.year,
             overview: result.overview.clone(),
             poster_url: result.poster_url.clone(),
+            backdrop_url: result.backdrop_url.clone(),
         },
     );
     cache_poster(conn, &result);
@@ -605,6 +628,7 @@ pub fn search(
                 year: c.year,
                 overview: c.overview,
                 poster_url: c.poster_url,
+                backdrop_url: c.backdrop_url,
                 score,
                 query: trimmed.to_string(),
             };
@@ -763,6 +787,7 @@ fn store(conn: &mut Connection, path: &str, result: &MetadataResult) -> Result<(
             year: result.year,
             overview: result.overview.clone(),
             poster_url: result.poster_url.clone(),
+            backdrop_url: result.backdrop_url.clone(),
         },
     )?;
     if !saved {
@@ -788,16 +813,33 @@ pub(crate) fn cache_poster(conn: &Connection, result: &MetadataResult) {
         }
         Err(e) => tracing::warn!(url = %url, error = %e, "poster was not cached"),
     }
+    if let Some(backdrop) = result.backdrop_url.as_deref().filter(|u| !u.trim().is_empty()) {
+        match crate::artwork::ensure(backdrop) {
+            Ok(path) => {
+                let _ = conn.execute(
+                    "UPDATE shows SET backdrop_path = ?1 WHERE provider = ?2 AND provider_id = ?3",
+                    params![path, result.provider, result.provider_id],
+                );
+            }
+            Err(e) => tracing::warn!(url = %backdrop, error = %e, "backdrop was not cached"),
+        }
+    }
 }
 
 /// Metadata already saved for this file, used when the network is unreachable.
 pub(crate) fn stored(conn: &Connection, path: &str) -> Result<Option<MetadataResult>, String> {
     conn.query_row(
-        "SELECT sh.provider, sh.provider_id, sh.title, sh.year, sh.overview, sh.poster_path
+        "SELECT COALESCE(im.provider, sh.provider), COALESCE(im.provider_id, sh.provider_id),
+                COALESCE(im.title, sh.title), COALESCE(im.year, sh.year),
+                COALESCE(im.overview, sh.overview),
+                COALESCE(im.poster_local, im.poster_path, sh.poster_local, sh.poster_path),
+                sh.backdrop_path
          FROM media_items mi
          JOIN file_identities fi ON fi.media_item_id = mi.id
-         JOIN shows sh ON sh.id = mi.show_id
-         WHERE fi.absolute_path = ?1 AND sh.provider_id IS NOT NULL",
+         LEFT JOIN shows sh ON sh.id = mi.show_id
+         LEFT JOIN item_metadata im ON im.media_item_id = mi.id
+         WHERE fi.absolute_path = ?1
+           AND (im.media_item_id IS NOT NULL OR sh.provider_id IS NOT NULL)",
         params![path],
         |r| {
             Ok(MetadataResult {
@@ -807,6 +849,7 @@ pub(crate) fn stored(conn: &Connection, path: &str) -> Result<Option<MetadataRes
                 year: r.get(3)?,
                 overview: r.get(4)?,
                 poster_url: r.get(5)?,
+                backdrop_url: r.get(6)?,
                 score: 1.0,
                 query: String::new(),
             })
@@ -838,6 +881,7 @@ pub async fn metadata_apply(
             year,
             overview,
             poster_url,
+            backdrop_url: None,
             score: 1.0,
             query: String::new(),
         };
@@ -915,6 +959,100 @@ pub async fn offline_cache_all(
         .map_err(|e| format!("offline download failed: {e}"))?
 }
 
+/// Applies metadata to one file only. A choice made for a file inside a show
+/// folder does not touch its siblings: that file becomes an independent item.
+#[tauri::command]
+pub async fn metadata_apply_item(
+    state: tauri::State<'_, crate::storage::Database>,
+    path: String,
+    provider: String,
+    provider_id: String,
+    title: String,
+    year: Option<i64>,
+    overview: String,
+    poster_url: Option<String>,
+) -> Result<(), String> {
+    let db_path = state.path.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = moonfros_core::db::open(&db_path).map_err(|e| e.to_string())?;
+        let media_id = crate::library::media_item_for_path(&conn, &path)?
+            .ok_or_else(|| "that file is not in the library".to_string())?;
+        let local = poster_url
+            .as_deref()
+            .filter(|u| !u.trim().is_empty())
+            .and_then(|u| crate::artwork::ensure(u).ok());
+        conn.execute(
+            "INSERT INTO item_metadata
+                (media_item_id, title, year, overview, poster_path, poster_local,
+                 provider, provider_id, standalone)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1)
+             ON CONFLICT(media_item_id) DO UPDATE SET
+                title = excluded.title,
+                year = excluded.year,
+                overview = excluded.overview,
+                poster_path = excluded.poster_path,
+                poster_local = excluded.poster_local,
+                provider = excluded.provider,
+                provider_id = excluded.provider_id,
+                standalone = 1,
+                updated_at = datetime('now')",
+            params![
+                media_id,
+                title,
+                year,
+                overview,
+                poster_url,
+                local,
+                provider,
+                provider_id
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE media_items
+             SET title = ?1, metadata_provider = ?2, metadata_provider_id = ?3,
+                 updated_at = datetime('now')
+             WHERE id = ?4",
+            params![title, provider, provider_id, media_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("metadata task failed: {e}"))?
+}
+
+/// Removes a per-file override so the item rejoins its folder's series.
+#[tauri::command]
+pub async fn metadata_clear_item(
+    state: tauri::State<'_, crate::storage::Database>,
+    path: String,
+) -> Result<(), String> {
+    let db_path = state.path.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = moonfros_core::db::open(&db_path).map_err(|e| e.to_string())?;
+        let Some(media_id) = crate::library::media_item_for_path(&conn, &path)? else {
+            return Ok(());
+        };
+        conn.execute(
+            "DELETE FROM item_metadata WHERE media_item_id = ?1",
+            params![media_id],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE media_items
+             SET title = parsed_title, metadata_provider = NULL, metadata_provider_id = NULL,
+                 updated_at = datetime('now')
+             WHERE id = ?1",
+            params![media_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("metadata task failed: {e}"))?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -929,6 +1067,20 @@ mod tests {
             clean_query("[SubsPlease] Sousou no Frieren - 12 (1080p) [ABCD1234]"),
             "Sousou no Frieren 12"
         );
+    }
+
+    #[test]
+    fn leading_order_number_is_removed_without_hurting_real_numbers() {
+        assert_eq!(clean_query("01 Silent Voice"), "Silent Voice");
+        assert_eq!(clean_query("02 Breaking Bad"), "Breaking Bad");
+        assert_eq!(clean_query("01. Silent Voice (1080p)"), "Silent Voice");
+        assert_eq!(clean_query("The 100"), "The 100");
+        assert_eq!(clean_query("12 Angry Men"), "12 Angry Men");
+        assert_eq!(clean_query("01"), "01");
+        // A bare year is dropped by clean_query, but the original title is
+        // still searched as a fallback variant.
+        let variants = query_variants("1917", Some(2019));
+        assert!(variants.iter().any(|(q, _)| q == "1917"));
     }
 
     #[test]

@@ -15,6 +15,8 @@ pub struct Profile {
     pub name: String,
     pub is_kids: bool,
     pub active: bool,
+    pub accent: Option<String>,
+    pub avatar: Option<String>,
 }
 
 fn row_to_profile(r: &rusqlite::Row<'_>) -> rusqlite::Result<Profile> {
@@ -23,6 +25,8 @@ fn row_to_profile(r: &rusqlite::Row<'_>) -> rusqlite::Result<Profile> {
         name: r.get(1)?,
         is_kids: r.get::<_, i64>(2)? != 0,
         active: false,
+        accent: r.get(3)?,
+        avatar: r.get(4)?,
     })
 }
 
@@ -53,7 +57,7 @@ pub(crate) fn active_id(conn: &Connection) -> Result<i64, String> {
 pub(crate) fn list(conn: &Connection) -> Result<Vec<Profile>, String> {
     let active = active_id(conn)?;
     let mut stmt = conn
-        .prepare("SELECT id, name, is_kids FROM profiles ORDER BY id")
+        .prepare("SELECT id, name, is_kids, accent, avatar FROM profiles ORDER BY id")
         .map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map([], row_to_profile)
@@ -82,6 +86,8 @@ pub(crate) fn create(conn: &Connection, name: &str) -> Result<Profile, String> {
         name: name.to_string(),
         is_kids: false,
         active: true,
+        accent: None,
+        avatar: None,
     })
 }
 
@@ -117,11 +123,23 @@ pub(crate) fn rename(conn: &Connection, id: i64, name: &str) -> Result<Profile, 
     if changed == 0 {
         return Err(format!("profile {id} does not exist"));
     }
+    let accent: Option<String> = conn
+        .query_row("SELECT accent FROM profiles WHERE id = ?1", params![id], |r| r.get(0))
+        .optional()
+        .map_err(|e| e.to_string())?
+        .flatten();
+    let avatar: Option<String> = conn
+        .query_row("SELECT avatar FROM profiles WHERE id = ?1", params![id], |r| r.get(0))
+        .optional()
+        .map_err(|e| e.to_string())?
+        .flatten();
     Ok(Profile {
         id,
         name: name.to_string(),
         is_kids: false,
         active: id == active_id(conn)?,
+        accent,
+        avatar,
     })
 }
 
@@ -171,6 +189,49 @@ pub fn profile_rename(
     rename(&conn, id, &name)
 }
 
+
+/// Deletes a profile. The active one and the last remaining profile are kept.
+#[tauri::command]
+pub fn profile_delete(
+    state: tauri::State<'_, crate::storage::Database>,
+    id: i64,
+) -> Result<(), String> {
+    let conn = state
+        .conn
+        .lock()
+        .map_err(|_| "database lock was poisoned".to_string())?;
+    let count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM profiles", [], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    if count <= 1 {
+        return Err("the last profile cannot be deleted".to_string());
+    }
+    if id == active_id(&conn)? {
+        return Err("switch to another profile before deleting this one".to_string());
+    }
+    conn.execute("DELETE FROM profiles WHERE id = ?1", params![id])
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn profile_set_style(
+    state: tauri::State<'_, crate::storage::Database>,
+    id: i64,
+    accent: String,
+    avatar: String,
+) -> Result<(), String> {
+    let conn = state
+        .conn
+        .lock()
+        .map_err(|_| "database lock was poisoned".to_string())?;
+    conn.execute(
+        "UPDATE profiles SET accent = ?1, avatar = ?2 WHERE id = ?3",
+        params![accent, avatar, id],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
 
 #[tauri::command]
 pub fn profiles_list(

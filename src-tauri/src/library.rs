@@ -57,6 +57,7 @@ pub struct LibEntry {
     pub meta_year: Option<i64>,
     pub meta_overview: Option<String>,
     pub meta_poster: Option<String>,
+    pub meta_backdrop: Option<String>,
     pub meta_provider: Option<String>,
     pub position_ms: i64,
     pub duration_ms: i64,
@@ -64,10 +65,18 @@ pub struct LibEntry {
     pub watched_at: Option<String>,
     pub rating: Option<i64>,
     pub in_list: bool,
+    /// A per-file metadata choice: this item is deliberately independent of
+    /// its folder's series and is shown as a movie.
+    pub standalone: bool,
+    pub has_override: bool,
     /// Short quality labels for the card: 4K, 1080p, 720p, HDR, Dual Audio.
     pub quality: Vec<String>,
     pub width: i64,
     pub height: i64,
+    /// Richer metadata from the last enrichment pass, when available.
+    /// Genres, cast, crew, studios, keywords, rating and runtime come from
+    /// here for discovery, advanced search and the title details page.
+    pub details: Option<moonfros_core::TitleDetails>,
 }
 
 /// Human-readable quality labels from a file's size and filename.
@@ -239,6 +248,13 @@ pub(crate) fn scan(conn: &mut Connection, root: &Path) -> Result<ScanReport, Str
             |r| r.get(0),
         )
         .map_err(|e| e.to_string())?;
+    // Scanning while a profile is active gives that profile access to the folder.
+    let profile = crate::profiles::active_id(&tx)?;
+    tx.execute(
+        "INSERT OR IGNORE INTO profile_folders (profile_id, folder_id) VALUES (?1, ?2)",
+        params![profile, folder_id],
+    )
+    .map_err(|e| e.to_string())?;
 
     // Everything under this folder starts as missing; each file we see clears it.
     tx.execute(
@@ -384,8 +400,57 @@ fn upsert(tx: &Transaction, folder_id: i64, root: &Path, path: &Path) -> Result<
     }
 }
 
+/// Re-parses every scanned file with the current parser. Used after a parser
+/// upgrade so existing rows get the new episode detection without a full rescan.
+pub(crate) fn reparse_all(conn: &mut Connection) -> Result<u64, String> {
+    let paths: Vec<(i64, String)> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT mi.id, fi.absolute_path FROM media_items mi
+                 JOIN file_identities fi ON fi.media_item_id = mi.id",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+    };
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let mut changed = 0u64;
+    for (id, path) in paths {
+        let parsed = moonfros_core::parse_path(&path);
+        let title = if parsed.title.is_empty() {
+            parsed.file_name.clone()
+        } else {
+            parsed.title.clone()
+        };
+        let updated = tx
+            .execute(
+                "UPDATE media_items SET kind = ?1, parsed_title = ?2, parsed_year = ?3,
+                     season = ?4, episode = ?5, absolute_number = ?6,
+                     title = CASE WHEN title IS parsed_title OR title IS NULL THEN ?2 ELSE title END,
+                     updated_at = datetime('now')
+                 WHERE id = ?7",
+                params![
+                    parsed.kind.as_str(),
+                    title,
+                    parsed.year.map(i64::from),
+                    parsed.season.map(i64::from),
+                    parsed.episode.map(i64::from),
+                    parsed.absolute_episode.map(i64::from),
+                    id
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        changed += updated as u64;
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(changed)
+}
+
 /// Reads the whole library for the browse screen.
 pub(crate) fn overview(conn: &Connection) -> Result<LibraryOverview, String> {
+    let active_profile = crate::profiles::active_id(conn)?;
     let mut folders = Vec::new();
     {
         let mut stmt = conn
@@ -394,6 +459,7 @@ pub(crate) fn overview(conn: &Connection) -> Result<LibraryOverview, String> {
                         COUNT(CASE WHEN fi.missing = 0 THEN 1 END),
                         COUNT(CASE WHEN fi.missing = 1 THEN 1 END)
                  FROM library_folders lf
+                 JOIN profile_folders pf ON pf.folder_id = lf.id AND pf.profile_id = ?1
                  LEFT JOIN media_items mi ON mi.library_folder_id = lf.id
                  LEFT JOIN file_identities fi ON fi.media_item_id = mi.id
                  GROUP BY lf.id
@@ -401,7 +467,7 @@ pub(crate) fn overview(conn: &Connection) -> Result<LibraryOverview, String> {
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map([], |r| {
+            .query_map(params![active_profile], |r| {
                 let path: String = r.get(1)?;
                 Ok(FolderInfo {
                     id: r.get(0)?,
@@ -423,19 +489,27 @@ pub(crate) fn overview(conn: &Connection) -> Result<LibraryOverview, String> {
             .prepare(
                 "SELECT mi.id, fi.absolute_path, fi.relative_path,
                         COALESCE(mi.title, mi.parsed_title, fi.relative_path),
-                        mi.kind, mi.parsed_year, mi.season, mi.episode,
+                        CASE WHEN COALESCE(im.standalone, 0) = 1 THEN 'movie' ELSE mi.kind END,
+                        mi.parsed_year, mi.season, mi.episode,
                         mi.absolute_number, fi.size_bytes, lf.path,
                         mi.created_at,
-                        sh.title, sh.year, sh.overview,
-                        COALESCE(sh.poster_local, sh.poster_path), sh.provider,
+                        COALESCE(im.title, sh.title), COALESCE(im.year, sh.year),
+                        COALESCE(im.overview, sh.overview),
+                        COALESCE(im.poster_local, im.poster_path, sh.poster_local, sh.poster_path),
+                        sh.backdrop_path,
+                        COALESCE(im.provider, sh.provider),
                         COALESCE(pp.position_ms, 0), COALESCE(pp.duration_ms, 0),
                         COALESCE(pp.watched, 0), pp.updated_at,
                         ra.value, ml.id IS NOT NULL,
-                        COALESCE(fi.width, 0), COALESCE(fi.height, 0)
+                        COALESCE(fi.width, 0), COALESCE(fi.height, 0),
+                        COALESCE(im.standalone, 0), im.media_item_id IS NOT NULL,
+                        COALESCE(sh.id, 0), sh.details_json
                  FROM media_items mi
                  JOIN file_identities fi ON fi.media_item_id = mi.id AND fi.missing = 0
                  JOIN library_folders lf ON lf.id = mi.library_folder_id
+                 JOIN profile_folders pf ON pf.folder_id = lf.id AND pf.profile_id = ?1
                  LEFT JOIN shows sh ON sh.id = mi.show_id
+                 LEFT JOIN item_metadata im ON im.media_item_id = mi.id
                  LEFT JOIN playback_progress pp
                         ON pp.media_item_id = mi.id AND pp.profile_id = ?1
                  LEFT JOIN ratings ra
@@ -447,10 +521,9 @@ pub(crate) fn overview(conn: &Connection) -> Result<LibraryOverview, String> {
                           fi.relative_path COLLATE NOCASE",
             )
             .map_err(|e| e.to_string())?;
-        let active_profile = crate::profiles::active_id(conn)?;
         let rows = stmt
             .query_map(params![active_profile], |r| {
-                Ok(LibEntry {
+                Ok((LibEntry {
                     id: r.get(0)?,
                     path: r.get(1)?,
                     relative_path: r.get(2)?,
@@ -470,27 +543,42 @@ pub(crate) fn overview(conn: &Connection) -> Result<LibraryOverview, String> {
                     meta_year: r.get(13)?,
                     meta_overview: r.get(14)?,
                     meta_poster: r.get(15)?,
-                    meta_provider: r.get(16)?,
-                    position_ms: r.get(17)?,
-                    duration_ms: r.get(18)?,
-                    watched: r.get::<_, i64>(19)? != 0,
-                    watched_at: r.get(20)?,
-                    rating: r.get(21)?,
-                    in_list: r.get::<_, i64>(22)? != 0,
+                    meta_backdrop: r.get(16)?,
+                    meta_provider: r.get(17)?,
+                    position_ms: r.get(18)?,
+                    duration_ms: r.get(19)?,
+                    watched: r.get::<_, i64>(20)? != 0,
+                    watched_at: r.get(21)?,
+                    rating: r.get(22)?,
+                    in_list: r.get::<_, i64>(23)? != 0,
+                    standalone: r.get::<_, i64>(26)? != 0,
+                    has_override: r.get::<_, i64>(27)? != 0,
                     quality: Vec::new(),
-                    width: r.get::<_, i64>(23)?,
-                    height: r.get::<_, i64>(24)?,
-                })
+                    width: r.get::<_, i64>(24)?,
+                    height: r.get::<_, i64>(25)?,
+                    details: None,
+                }, r.get::<_, i64>(28)?, r.get::<_, Option<String>>(29)?))
             })
             .map_err(|e| e.to_string())?;
+        // Details belong to the show, so parse each show's JSON once.
+        let mut details_cache: std::collections::HashMap<i64, Option<moonfros_core::TitleDetails>> =
+            std::collections::HashMap::new();
         for row in rows {
-            let mut entry = row.map_err(|e| e.to_string())?;
+            let (mut entry, show_id, raw_details) = row.map_err(|e| e.to_string())?;
             let (series_key, series_title) =
                 series_identity(&entry.folder, &entry.relative_path, &entry.title);
             entry.series_key = series_key;
             entry.series_title = series_title;
             entry.tags = moonfros_core::parse_path(&entry.path).tags();
             entry.quality = quality_badges(entry.width, entry.height, &entry.tags, 0);
+            entry.details = details_cache
+                .entry(show_id)
+                .or_insert_with(|| {
+                    raw_details
+                        .as_deref()
+                        .and_then(|raw| serde_json::from_str::<moonfros_core::TitleDetails>(raw).ok())
+                })
+                .clone();
             entries.push(entry);
         }
     }
@@ -602,6 +690,7 @@ pub struct ItemMetadata {
     pub year: Option<i64>,
     pub overview: String,
     pub poster_url: Option<String>,
+    pub backdrop_url: Option<String>,
 }
 
 /// Stores fetched metadata for the library item that owns `path`.
@@ -615,8 +704,8 @@ pub(crate) fn save_metadata(
         return Ok(false);
     };
     conn.execute(
-        "INSERT INTO shows (title, year, provider, provider_id, overview, poster_path)
-         VALUES(?1, ?2, ?3, ?4, ?5, ?6)
+        "INSERT INTO shows (title, year, provider, provider_id, overview, poster_path, backdrop_path)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)
          ON CONFLICT(provider, provider_id) WHERE provider_id IS NOT NULL DO UPDATE SET
              title = excluded.title,
              year = excluded.year,
@@ -627,6 +716,7 @@ pub(crate) fn save_metadata(
                  ELSE NULL
              END,
              poster_path = excluded.poster_path,
+             backdrop_path = excluded.backdrop_path,
              updated_at = datetime('now')",
         params![
             meta.title,
@@ -635,6 +725,7 @@ pub(crate) fn save_metadata(
             meta.provider_id,
             meta.overview,
             meta.poster_url,
+            meta.backdrop_url,
         ],
     )
     .map_err(|e| e.to_string())?;
@@ -645,13 +736,51 @@ pub(crate) fn save_metadata(
             |r| r.get(0),
         )
         .map_err(|e| e.to_string())?;
-    conn.execute(
-        "UPDATE media_items
-         SET show_id = ?1, updated_at = datetime('now')
-         WHERE id = ?2",
-        params![show_id, media_id],
-    )
-    .map_err(|e| e.to_string())?;
+    // Metadata found for one episode belongs to the whole show folder. Items
+    // with their own per-file override stay out of this group on purpose.
+    let (target_key, _) = {
+        let (folder, relative, title): (String, String, String) = conn
+            .query_row(
+                "SELECT lf.path, fi.relative_path, COALESCE(mi.title, mi.parsed_title, '')
+                 FROM media_items mi
+                 JOIN file_identities fi ON fi.media_item_id = mi.id
+                 JOIN library_folders lf ON lf.id = mi.library_folder_id
+                 WHERE mi.id = ?1",
+                params![media_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .map_err(|e| e.to_string())?;
+        series_identity(&folder, &relative, &title)
+    };
+    let candidates: Vec<(i64, String, String, String)> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT mi.id, lf.path, fi.relative_path,
+                        COALESCE(mi.title, mi.parsed_title, '')
+                 FROM media_items mi
+                 JOIN file_identities fi ON fi.media_item_id = mi.id
+                 JOIN library_folders lf ON lf.id = mi.library_folder_id
+                 LEFT JOIN item_metadata im ON im.media_item_id = mi.id
+                 WHERE im.media_item_id IS NULL",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+    };
+    for (id, folder, relative, title) in candidates {
+        let (key, _) = series_identity(&folder, &relative, &title);
+        if key == target_key {
+            conn.execute(
+                "UPDATE media_items SET show_id = ?1, updated_at = datetime('now') WHERE id = ?2",
+                params![show_id, id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+    }
     Ok(true)
 }
 
@@ -900,6 +1029,108 @@ pub struct Recap {
     pub months: Vec<RecapBucket>,
     /// `YYYY` keys, newest first.
     pub years: Vec<RecapBucket>,
+    pub movies_seconds: i64,
+    pub episodes_seconds: i64,
+    pub movies_sessions: i64,
+    pub episodes_sessions: i64,
+    pub average_seconds: i64,
+    pub active_month: Option<String>,
+    pub active_weekday: Option<String>,
+    pub longest_streak_days: i64,
+    pub top_genres: Vec<RecapCount>,
+    pub top_cast: Vec<RecapCount>,
+    pub top_directors: Vec<RecapCount>,
+    pub top_titles: Vec<RecapTitle>,
+    /// Short "label: value" lines for the viewing personality card.
+    pub personality: Vec<RecapLine>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct RecapCount {
+    pub label: String,
+    pub seconds: i64,
+    pub count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct RecapTitle {
+    pub title: String,
+    pub seconds: i64,
+    pub sessions: i64,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct RecapLine {
+    pub label: String,
+    pub value: String,
+}
+
+const WEEKDAYS: [&str; 7] = [
+    "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday",
+];
+const MONTH_NAMES: [&str; 12] = [
+    "January", "February", "March", "April", "May", "June", "July", "August",
+    "September", "October", "November", "December",
+];
+
+/// Days since 1970-01-01 for a `YYYY-MM-DD` date (civil calendar).
+fn day_number(date: &str) -> Option<i64> {
+    let mut parts = date.split('-');
+    let y: i64 = parts.next()?.parse().ok()?;
+    let m: i64 = parts.next()?.parse().ok()?;
+    let d: i64 = parts.next()?.parse().ok()?;
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    let y = y - if m <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146097 + doe - 719468)
+}
+
+type CounterMap = std::collections::HashMap<String, (String, i64, i64)>;
+
+fn bump(map: &mut CounterMap, label: &str, seconds: i64) {
+    let label = label.trim();
+    if label.is_empty() {
+        return;
+    }
+    let entry = map
+        .entry(label.to_lowercase())
+        .or_insert_with(|| (label.to_string(), 0, 0));
+    entry.1 += seconds;
+    entry.2 += 1;
+}
+
+fn top_counts(map: &CounterMap, limit: usize) -> Vec<RecapCount> {
+    let mut out: Vec<RecapCount> = map
+        .values()
+        .map(|(label, seconds, count)| RecapCount {
+            label: label.clone(),
+            seconds: *seconds,
+            count: *count,
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        b.seconds
+            .cmp(&a.seconds)
+            .then_with(|| b.count.cmp(&a.count))
+            .then_with(|| a.label.cmp(&b.label))
+    });
+    out.truncate(limit);
+    out
+}
+
+fn month_name(key: &str) -> String {
+    let mut parts = key.split('-');
+    let year = parts.next().unwrap_or("");
+    let month: usize = parts.next().and_then(|m| m.parse().ok()).unwrap_or(0);
+    match MONTH_NAMES.get(month.wrapping_sub(1)) {
+        Some(name) if !year.is_empty() => format!("{name} {year}"),
+        _ => key.to_string(),
+    }
 }
 
 fn buckets(conn: &Connection, profile_id: i64, pattern: &str) -> Result<Vec<RecapBucket>, String> {
@@ -941,12 +1172,203 @@ pub(crate) fn recap(conn: &Connection) -> Result<Recap, String> {
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .map_err(|e| e.to_string())?;
+    let months = buckets(conn, profile_id, "%Y-%m")?;
+    let years = buckets(conn, profile_id, "%Y")?;
+
+    // One pass over the profile's sessions with the title each one belongs to.
+    let sessions: Vec<(i64, String, String, String, Option<String>, Option<String>)> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT MAX(ws.seconds_watched, 0), ws.started_at,
+                        CASE WHEN COALESCE(im.standalone, 0) = 1 THEN 'movie' ELSE mi.kind END,
+                        COALESCE(NULLIF(im.title, ''), NULLIF(sh.title, ''), NULLIF(mi.title, ''),
+                                 NULLIF(mi.parsed_title, ''), 'Untitled'),
+                        sh.details_json,
+                        strftime('%w', ws.started_at)
+                 FROM watch_sessions ws
+                 JOIN media_items mi ON mi.id = ws.media_item_id
+                 LEFT JOIN shows sh ON sh.id = mi.show_id
+                 LEFT JOIN item_metadata im ON im.media_item_id = mi.id
+                 WHERE ws.profile_id = ?1",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![profile_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+    };
+
+    let mut movies_seconds = 0i64;
+    let mut episodes_seconds = 0i64;
+    let mut movies_sessions = 0i64;
+    let mut episodes_sessions = 0i64;
+    let mut weekday_seconds = [0i64; 7];
+    let mut decade_seconds: std::collections::HashMap<i64, i64> = std::collections::HashMap::new();
+    let mut day_marks: Vec<i64> = Vec::new();
+    let mut genres: CounterMap = CounterMap::new();
+    let mut cast: CounterMap = CounterMap::new();
+    let mut directors: CounterMap = CounterMap::new();
+    let mut title_totals: std::collections::HashMap<String, (i64, i64)> = std::collections::HashMap::new();
+    let mut details_cache: std::collections::HashMap<String, moonfros_core::TitleDetails> =
+        std::collections::HashMap::new();
+
+    for (seconds, started_at, kind, title, details_json, weekday) in &sessions {
+        let seconds = (*seconds).max(0);
+        if kind == "movie" {
+            movies_seconds += seconds;
+            movies_sessions += 1;
+        } else {
+            episodes_seconds += seconds;
+            episodes_sessions += 1;
+        }
+        if let Some(w) = weekday.as_deref().and_then(|w| w.parse::<usize>().ok()) {
+            if w < 7 {
+                weekday_seconds[w] += seconds;
+            }
+        }
+        if let Some(day) = day_number(started_at.get(..10).unwrap_or("")) {
+            day_marks.push(day);
+        }
+        let entry = title_totals.entry(title.clone()).or_insert((0, 0));
+        entry.0 += seconds;
+        entry.1 += 1;
+        let Some(raw) = details_json.as_deref().filter(|r| !r.trim().is_empty()) else {
+            continue;
+        };
+        let details = details_cache.entry(raw.to_string()).or_insert_with(|| {
+            serde_json::from_str::<moonfros_core::TitleDetails>(raw).unwrap_or_default()
+        });
+        for g in details.genres.iter().take(6) {
+            bump(&mut genres, g, seconds);
+        }
+        for c in details.cast.iter().take(5) {
+            bump(&mut cast, c, seconds);
+        }
+        for d in details.directors.iter().take(3) {
+            bump(&mut directors, d, seconds);
+        }
+        if let Some(year) = details
+            .first_air_date
+            .as_deref()
+            .and_then(|d| d.get(..4))
+            .and_then(|y| y.parse::<i64>().ok())
+        {
+            *decade_seconds.entry(year / 10 * 10).or_insert(0) += seconds;
+        }
+    }
+
+    // Longest run of consecutive days with at least one session.
+    day_marks.sort_unstable();
+    day_marks.dedup();
+    let mut longest_streak = 0i64;
+    let mut run = 0i64;
+    let mut prev: Option<i64> = None;
+    for day in day_marks {
+        run = if prev.map(|p| day == p + 1).unwrap_or(false) { run + 1 } else { 1 };
+        longest_streak = longest_streak.max(run);
+        prev = Some(day);
+    }
+
+    let active_month = months
+        .iter()
+        .max_by_key(|b| b.seconds)
+        .filter(|b| b.seconds > 0)
+        .map(|b| month_name(&b.label));
+    let active_weekday = weekday_seconds
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, seconds)| **seconds)
+        .filter(|(_, seconds)| **seconds > 0)
+        .map(|(i, _)| WEEKDAYS[i].to_string());
+
+    let mut top_titles: Vec<RecapTitle> = title_totals
+        .iter()
+        .map(|(title, (seconds, count))| RecapTitle {
+            title: title.clone(),
+            seconds: *seconds,
+            sessions: *count,
+        })
+        .collect();
+    top_titles.sort_by(|a, b| {
+        b.seconds
+            .cmp(&a.seconds)
+            .then_with(|| b.sessions.cmp(&a.sessions))
+            .then_with(|| a.title.cmp(&b.title))
+    });
+    top_titles.truncate(10);
+
+    let top_genres = top_counts(&genres, 5);
+    let top_cast = top_counts(&cast, 5);
+    let top_directors = top_counts(&directors, 5);
+    let average_seconds = if totals.1 > 0 { totals.0 / totals.1 } else { 0 };
+
+    // Viewing personality: plain lines built only from the numbers above.
+    let mut personality: Vec<RecapLine> = Vec::new();
+    if let Some(g) = top_genres.first() {
+        personality.push(RecapLine {
+            label: "Favourite genre".to_string(),
+            value: g.label.clone(),
+        });
+    }
+    if movies_seconds + episodes_seconds > 0 {
+        personality.push(RecapLine {
+            label: "Most-watched category".to_string(),
+            value: if movies_seconds >= episodes_seconds {
+                "Movies".to_string()
+            } else {
+                "Episodes".to_string()
+            },
+        });
+    }
+    if let Some((decade, _)) = decade_seconds.iter().max_by_key(|(_, seconds)| **seconds) {
+        personality.push(RecapLine {
+            label: "Favourite decade".to_string(),
+            value: format!("{decade}s"),
+        });
+    }
+    if let Some(d) = top_directors.first() {
+        personality.push(RecapLine {
+            label: "Most-watched director".to_string(),
+            value: d.label.clone(),
+        });
+    }
+    if average_seconds > 0 {
+        let value = if average_seconds < 30 * 60 {
+            "Under 30 minutes"
+        } else if average_seconds < 60 * 60 {
+            "30–60 minutes"
+        } else if average_seconds < 120 * 60 {
+            "1–2 hours"
+        } else {
+            "Over 2 hours"
+        };
+        personality.push(RecapLine {
+            label: "Preferred length".to_string(),
+            value: value.to_string(),
+        });
+    }
+
     Ok(Recap {
         total_seconds: totals.0,
         total_sessions: totals.1,
         titles: totals.2,
-        months: buckets(conn, profile_id, "%Y-%m")?,
-        years: buckets(conn, profile_id, "%Y")?,
+        months,
+        years,
+        movies_seconds,
+        episodes_seconds,
+        movies_sessions,
+        episodes_sessions,
+        average_seconds,
+        active_month,
+        active_weekday,
+        longest_streak_days: longest_streak,
+        top_genres,
+        top_cast,
+        top_directors,
+        top_titles,
+        personality,
     })
 }
 
@@ -956,12 +1378,14 @@ pub(crate) fn my_list(conn: &Connection) -> Result<Vec<ListEntry>, String> {
     let mut stmt = conn
         .prepare(
             "SELECT mi.id, fi.absolute_path,
-                    COALESCE(sh.title, mi.title, mi.parsed_title, fi.relative_path),
-                    mi.kind, COALESCE(sh.poster_local, sh.poster_path), ra.value
+                    COALESCE(im.title, sh.title, mi.title, mi.parsed_title, fi.relative_path),
+                    CASE WHEN COALESCE(im.standalone, 0) = 1 THEN 'movie' ELSE mi.kind END,
+                    COALESCE(im.poster_local, im.poster_path, sh.poster_local, sh.poster_path), ra.value
              FROM my_list ml
              JOIN media_items mi ON mi.id = ml.media_item_id
              JOIN file_identities fi ON fi.media_item_id = mi.id AND fi.missing = 0
              LEFT JOIN shows sh ON sh.id = mi.show_id
+             LEFT JOIN item_metadata im ON im.media_item_id = mi.id
              LEFT JOIN ratings ra
                     ON ra.media_item_id = mi.id AND ra.profile_id = ml.profile_id
              WHERE ml.profile_id = ?1 AND ml.kind = 'favorite'
@@ -1177,6 +1601,17 @@ pub fn history_end(
 }
 
 #[tauri::command]
+pub fn library_reparse(
+    state: tauri::State<'_, crate::storage::Database>,
+) -> Result<u64, String> {
+    let mut conn = state
+        .conn
+        .lock()
+        .map_err(|_| "database lock was poisoned".to_string())?;
+    reparse_all(&mut conn)
+}
+
+#[tauri::command]
 pub fn library_overview(
     state: tauri::State<'_, crate::storage::Database>,
 ) -> Result<LibraryOverview, String> {
@@ -1185,6 +1620,153 @@ pub fn library_overview(
         .lock()
         .map_err(|_| "database lock was poisoned".to_string())?;
     overview(&conn)
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct Bookmark {
+    pub id: i64,
+    pub position_ms: i64,
+    pub note: String,
+    pub created_at: String,
+}
+
+/// Bookmarks for the active profile on one library file, by position.
+pub(crate) fn bookmarks(conn: &Connection, path: &str) -> Result<Vec<Bookmark>, String> {
+    let Some(media_id) = media_item_for_path(conn, path)? else {
+        return Ok(Vec::new());
+    };
+    let profile_id = crate::profiles::active_id(conn)?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, position_ms, note, created_at FROM bookmarks
+             WHERE profile_id = ?1 AND media_item_id = ?2
+             ORDER BY position_ms ASC, id ASC",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![profile_id, media_id], |r| {
+            Ok(Bookmark {
+                id: r.get(0)?,
+                position_ms: r.get(1)?,
+                note: r.get(2)?,
+                created_at: r.get(3)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(|e| e.to_string())?);
+    }
+    Ok(out)
+}
+
+/// Saves a moment in a library file. Adding again within the same second
+/// updates the note instead of stacking duplicates.
+pub(crate) fn add_bookmark(
+    conn: &Connection,
+    path: &str,
+    position_ms: i64,
+    note: &str,
+) -> Result<Bookmark, String> {
+    if position_ms < 0 {
+        return Err("bookmark position cannot be negative".to_string());
+    }
+    let Some(media_id) = media_item_for_path(conn, path)? else {
+        return Err("that file is not in the library".to_string());
+    };
+    let profile_id = crate::profiles::active_id(conn)?;
+    let note = note.trim();
+    let existing: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM bookmarks
+             WHERE profile_id = ?1 AND media_item_id = ?2 AND ABS(position_ms - ?3) < 1000
+             ORDER BY id LIMIT 1",
+            params![profile_id, media_id, position_ms],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let id = match existing {
+        Some(id) => {
+            conn.execute(
+                "UPDATE bookmarks SET note = ?1, position_ms = ?2 WHERE id = ?3",
+                params![note, position_ms, id],
+            )
+            .map_err(|e| e.to_string())?;
+            id
+        }
+        None => {
+            conn.execute(
+                "INSERT INTO bookmarks (profile_id, media_item_id, position_ms, note)
+                 VALUES(?1, ?2, ?3, ?4)",
+                params![profile_id, media_id, position_ms, note],
+            )
+            .map_err(|e| e.to_string())?;
+            conn.last_insert_rowid()
+        }
+    };
+    conn.query_row(
+        "SELECT id, position_ms, note, created_at FROM bookmarks WHERE id = ?1",
+        params![id],
+        |r| {
+            Ok(Bookmark {
+                id: r.get(0)?,
+                position_ms: r.get(1)?,
+                note: r.get(2)?,
+                created_at: r.get(3)?,
+            })
+        },
+    )
+    .map_err(|e| e.to_string())
+}
+
+pub(crate) fn remove_bookmark(conn: &Connection, id: i64) -> Result<bool, String> {
+    let profile_id = crate::profiles::active_id(conn)?;
+    let changed = conn
+        .execute(
+            "DELETE FROM bookmarks WHERE id = ?1 AND profile_id = ?2",
+            params![id, profile_id],
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(changed > 0)
+}
+
+#[tauri::command]
+pub fn bookmarks_list(
+    state: tauri::State<'_, crate::storage::Database>,
+    path: String,
+) -> Result<Vec<Bookmark>, String> {
+    let conn = state
+        .conn
+        .lock()
+        .map_err(|_| "database lock was poisoned".to_string())?;
+    bookmarks(&conn, &path)
+}
+
+#[tauri::command]
+pub fn bookmark_add(
+    state: tauri::State<'_, crate::storage::Database>,
+    path: String,
+    position: i64,
+    note: Option<String>,
+) -> Result<Bookmark, String> {
+    let conn = state
+        .conn
+        .lock()
+        .map_err(|_| "database lock was poisoned".to_string())?;
+    add_bookmark(&conn, &path, position, note.as_deref().unwrap_or(""))
+}
+
+#[tauri::command]
+pub fn bookmark_remove(
+    state: tauri::State<'_, crate::storage::Database>,
+    id: i64,
+) -> Result<bool, String> {
+    let conn = state
+        .conn
+        .lock()
+        .map_err(|_| "database lock was poisoned".to_string())?;
+    remove_bookmark(&conn, id)
 }
 
 #[cfg(test)]
@@ -1486,6 +2068,7 @@ mod tests {
                 "https://s4.anilist.co/file/anilistcdn/media/anime/cover/medium/bx154587.jpg"
                     .to_string(),
             ),
+            backdrop_url: None,
         }
     }
 
@@ -1509,6 +2092,24 @@ mod tests {
             .unwrap_or("")
             .contains("bx154587"));
         assert_eq!(entry.meta_overview.as_deref(), Some("An elf mage walks a long road."));
+    }
+
+    #[test]
+    fn metadata_applies_to_the_whole_show_folder() {
+        let dir = TempDir::new("series_meta");
+        touch(dir.path(), "Show/Season 1/E01.mkv");
+        touch(dir.path(), "Show/Season 1/E02.mkv");
+        let mut conn = db();
+        scan(&mut conn, dir.path()).unwrap();
+        let path = overview(&conn).unwrap().entries[0].path.clone();
+
+        assert!(save_metadata(&conn, &path, &sample_metadata()).unwrap());
+        let view = overview(&conn).unwrap();
+        assert_eq!(view.entries.len(), 2);
+        for entry in &view.entries {
+            assert_eq!(entry.meta_title.as_deref(), Some("Frieren: Beyond Journey's End"));
+            assert_eq!(entry.kind, "episode");
+        }
     }
 
     #[test]
@@ -1640,6 +2241,11 @@ mod tests {
         assert_eq!(overview(&conn).unwrap().entries[0].rating, Some(1));
 
         let kid = crate::profiles::create(&conn, "Kid").unwrap();
+        conn.execute(
+            "INSERT INTO profile_folders (profile_id, folder_id) SELECT ?1, id FROM library_folders",
+            params![kid.id],
+        )
+        .unwrap();
         assert_eq!(overview(&conn).unwrap().entries[0].rating, None);
         assert_eq!(set_rating(&conn, &path, -1).unwrap(), Some(-1));
 
@@ -1649,6 +2255,34 @@ mod tests {
         assert_eq!(overview(&conn).unwrap().entries[0].rating, Some(-1));
 
         assert_eq!(set_rating(&conn, &path, 0).unwrap(), None);
+    }
+
+    #[test]
+    fn an_item_override_only_affects_that_file() {
+        let dir = TempDir::new("item_override");
+        touch(dir.path(), "Show/Season 1/E01.mkv");
+        touch(dir.path(), "Show/Season 1/E02.mkv");
+        let mut conn = db();
+        scan(&mut conn, dir.path()).unwrap();
+        let path = overview(&conn).unwrap().entries[0].path.clone();
+        conn.execute(
+            "INSERT INTO item_metadata
+                (media_item_id, title, year, overview, poster_path, standalone)
+             VALUES ((SELECT media_item_id FROM file_identities WHERE absolute_path = ?1),
+                     'Different Movie', 2020, 'A different film', NULL, 1)",
+            params![path],
+        )
+        .unwrap();
+
+        let view = overview(&conn).unwrap();
+        let changed = view.entries.iter().find(|e| e.path == path).unwrap();
+        let sibling = view.entries.iter().find(|e| e.path != path).unwrap();
+        assert!(changed.standalone);
+        assert!(changed.has_override);
+        assert_eq!(changed.kind, "movie");
+        assert_eq!(changed.meta_title.as_deref(), Some("Different Movie"));
+        assert_eq!(sibling.kind, "episode");
+        assert!(!sibling.has_override);
     }
 
     #[test]
@@ -1751,5 +2385,132 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM shows", [], |r| r.get(0))
             .unwrap();
         assert_eq!(shows, 0);
+    }
+
+    #[test]
+    fn bookmarks_are_ordered_deduped_and_per_profile() {
+        let dir = TempDir::new("bookmarks");
+        touch(dir.path(), "The.Matrix.1999.1080p.BluRay.x264-GROUP.mkv");
+        let mut conn = db();
+        scan(&mut conn, dir.path()).unwrap();
+        let path = overview(&conn).unwrap().entries[0].path.clone();
+
+        let b1 = add_bookmark(&conn, &path, 120_000, "second").unwrap();
+        let b0 = add_bookmark(&conn, &path, 60_000, "first").unwrap();
+        assert_eq!(b0.note, "first");
+        assert_eq!(b1.position_ms, 120_000);
+        let list = bookmarks(&conn, &path).unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].position_ms, 60_000);
+        assert_eq!(list[1].position_ms, 120_000);
+
+        // Adding again in the same second updates the note, not the count.
+        let again = add_bookmark(&conn, &path, 60_400, "updated").unwrap();
+        assert_eq!(again.id, b0.id);
+        assert_eq!(again.note, "updated");
+        assert_eq!(bookmarks(&conn, &path).unwrap().len(), 2);
+
+        // Another profile does not see or delete these.
+        let kid = crate::profiles::create(&conn, "Kid").unwrap();
+        conn.execute(
+            "INSERT INTO profile_folders (profile_id, folder_id) SELECT ?1, id FROM library_folders",
+            params![kid.id],
+        )
+        .unwrap();
+        assert!(bookmarks(&conn, &path).unwrap().is_empty());
+        assert!(!remove_bookmark(&conn, b0.id).unwrap());
+        crate::profiles::set_active(&conn, 1).unwrap();
+        assert!(remove_bookmark(&conn, b0.id).unwrap());
+        assert_eq!(bookmarks(&conn, &path).unwrap().len(), 1);
+
+        assert!(add_bookmark(&conn, &path, -5, "bad").is_err());
+        assert!(add_bookmark(&conn, r"C:\nowhere\Movie.mkv", 1000, "").is_err());
+        assert!(bookmarks(&conn, r"C:\nowhere\Movie.mkv").unwrap().is_empty());
+    }
+
+    #[test]
+    fn recap_breaks_down_genres_people_titles_and_streaks() {
+        let dir = TempDir::new("recap_extra");
+        touch(dir.path(), "The.Matrix.1999.1080p.BluRay.x264-GROUP.mkv");
+        touch(dir.path(), "Shows/Severance/Season 1/Severance.S01E01.mkv");
+        let mut conn = db();
+        scan(&mut conn, dir.path()).unwrap();
+        let entries = overview(&conn).unwrap().entries;
+        let movie = entries.iter().find(|e| e.kind == "movie").unwrap().clone();
+        let episode = entries.iter().find(|e| e.kind == "episode").unwrap().clone();
+
+        let movie_details = moonfros_core::TitleDetails {
+            genres: vec!["Science Fiction".into(), "Action".into()],
+            cast: vec!["Keanu Reeves".into()],
+            directors: vec!["Lana Wachowski".into()],
+            first_air_date: Some("1999-03-31".into()),
+            ..Default::default()
+        };
+        let show_details = moonfros_core::TitleDetails {
+            genres: vec!["Science Fiction".into(), "Drama".into()],
+            cast: vec!["Adam Scott".into()],
+            directors: vec!["Ben Stiller".into()],
+            first_air_date: Some("2022-02-18".into()),
+            ..Default::default()
+        };
+        let json = |d: &moonfros_core::TitleDetails| serde_json::to_string(d).unwrap();
+        conn.execute(
+            "INSERT INTO shows (title, year, provider, provider_id, details_json, enriched_at)
+             VALUES ('The Matrix', 1999, 'tmdb', '603', ?1, datetime('now'))",
+            params![json(&movie_details)],
+        )
+        .unwrap();
+        let movie_show = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO shows (title, year, provider, provider_id, details_json, enriched_at)
+             VALUES ('Severance', 2022, 'tmdb', '95396', ?1, datetime('now'))",
+            params![json(&show_details)],
+        )
+        .unwrap();
+        let series_show = conn.last_insert_rowid();
+        conn.execute(
+            "UPDATE media_items SET show_id = ?1 WHERE id = ?2",
+            params![movie_show, movie.id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE media_items SET show_id = ?1 WHERE id = ?2",
+            params![series_show, episode.id],
+        )
+        .unwrap();
+        // Two sessions on consecutive days (Mon 5 Jan and Tue 6 Jan 2026).
+        conn.execute(
+            "INSERT INTO watch_sessions (profile_id, media_item_id, started_at, seconds_watched)
+             VALUES (1, ?1, '2026-01-05 10:00:00', 1200), (1, ?2, '2026-01-06 11:00:00', 600),
+                    (1, ?2, '2026-01-06 12:00:00', 300)",
+            params![episode.id, movie.id],
+        )
+        .unwrap();
+
+        let r = recap(&conn).unwrap();
+        assert_eq!(r.episodes_seconds, 1200);
+        assert_eq!(r.episodes_sessions, 1);
+        assert_eq!(r.movies_seconds, 900);
+        assert_eq!(r.movies_sessions, 2);
+        assert_eq!(r.average_seconds, 700);
+        assert_eq!(r.active_month.as_deref(), Some("January 2026"));
+        assert_eq!(r.active_weekday.as_deref(), Some("Monday"));
+        assert_eq!(r.longest_streak_days, 2);
+        assert_eq!(r.top_genres[0].label, "Science Fiction");
+        assert_eq!(r.top_genres[0].seconds, 2100);
+        assert_eq!(r.top_cast[0].label, "Adam Scott");
+        assert_eq!(r.top_directors[0].label, "Ben Stiller");
+        assert_eq!(r.top_titles[0].title, "Severance");
+        assert_eq!(r.top_titles[0].seconds, 1200);
+        let personality = r
+            .personality
+            .iter()
+            .map(|l| (l.label.as_str(), l.value.as_str()))
+            .collect::<Vec<_>>();
+        assert!(personality.contains(&("Favourite genre", "Science Fiction")));
+        assert!(personality.contains(&("Most-watched category", "Episodes")));
+        assert!(personality.contains(&("Favourite decade", "2020s")));
+        assert!(personality.contains(&("Most-watched director", "Ben Stiller")));
+        assert!(personality.contains(&("Preferred length", "Under 30 minutes")));
     }
 }

@@ -909,6 +909,35 @@ pub fn player_adjust(kind: String, delta: f64) -> Result<PlayerStatus, String> {
     Ok(status_for(session))
 }
 
+/// Changes how subtitles look while playing: `size` is the font size and
+/// `position` is the distance from the bottom edge (0 top .. 100 bottom).
+/// Both are optional so one slider can change without the other.
+#[tauri::command]
+pub fn player_subtitle_style(
+    size: Option<f64>,
+    position: Option<f64>,
+) -> Result<PlayerStatus, String> {
+    let guard = SESSION
+        .lock()
+        .map_err(|_| "player lock was poisoned".to_string())?;
+    let Some(session) = guard.as_ref() else {
+        return Ok(PlayerStatus::default());
+    };
+    if let Some(size) = size {
+        let size = size.clamp(20.0, 120.0).round();
+        session
+            .api
+            .set_property(session.mpv, "sub-font-size", &format!("{size:.0}"))?;
+    }
+    if let Some(position) = position {
+        let position = position.clamp(0.0, 100.0).round();
+        session
+            .api
+            .set_property(session.mpv, "sub-pos", &format!("{position:.0}"))?;
+    }
+    Ok(status_for(session))
+}
+
 /// Steps one frame forward or backward, like mpv's `.` and `,` keys.
 #[tauri::command]
 pub fn player_frame_step(back: bool) -> Result<PlayerStatus, String> {

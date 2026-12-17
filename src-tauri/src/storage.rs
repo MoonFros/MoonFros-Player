@@ -29,6 +29,19 @@ pub fn open() -> Result<Database, Box<dyn std::error::Error>> {
         "database ready"
     );
 
+    let need_reparse = crate::providers::get_setting(&conn, "reparse_required")
+        .ok()
+        .flatten()
+        .as_deref()
+        == Some("1");
+    if need_reparse {
+        match crate::library::reparse_all(&mut conn) {
+            Ok(count) => tracing::info!(files = count, "library re-parsed after parser upgrade"),
+            Err(e) => tracing::warn!(error = %e, "library re-parse failed"),
+        }
+        let _ = conn.execute("DELETE FROM settings WHERE key = 'reparse_required'", []);
+    }
+
     Ok(Database {
         path,
         conn: Mutex::new(conn),
