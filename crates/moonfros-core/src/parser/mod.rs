@@ -241,6 +241,17 @@ pub fn parse_path<P: AsRef<Path>>(path: P) -> ParsedMedia {
     parse_with_parents(&file_name, &parents)
 }
 
+fn is_generic_parent(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    lower.is_empty()
+        || lower.contains(':')
+        || matches!(
+            lower.as_str(),
+            "movies" | "movie" | "films" | "tv" | "tv shows" | "shows" | "series"
+                | "anime" | "video" | "videos" | "downloads" | "media" | "library"
+        )
+}
+
 fn parse_with_parents(file_name: &str, parents: &[String]) -> ParsedMedia {
     let mut media = ParsedMedia {
         file_name: file_name.to_string(),
@@ -255,6 +266,13 @@ fn parse_with_parents(file_name: &str, parents: &[String]) -> ParsedMedia {
     let tokens = tokenize::tokenize(&stem);
     let lg = leading_group(&tokens);
     let anime_context = lg.is_some();
+    // A non-generic parent folder is a show title. That is enough context to
+    // read a leading `01. Episode title` as an episode number.
+    let parent_title_context = parents.iter().any(|folder| {
+        !is_generic_parent(folder)
+            && parent_hint(folder).is_none()
+            && tech::detect(folder).is_none()
+    });
 
     // Release group from leading bracket.
     let mut used: std::collections::HashSet<usize> = std::collections::HashSet::new();
@@ -279,7 +297,7 @@ fn parse_with_parents(file_name: &str, parents: &[String]) -> ParsedMedia {
     }
 
     // Episode detection.
-    let (ep, ep_used) = episode::detect(&tokens, anime_context);
+    let (ep, ep_used) = episode::detect(&tokens, anime_context, parent_title_context);
     for i in ep_used {
         used.insert(i);
     }

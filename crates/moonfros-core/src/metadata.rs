@@ -20,6 +20,9 @@ pub struct MetadataCandidate {
     pub year: Option<i64>,
     pub overview: String,
     pub poster_url: Option<String>,
+    /// Wide landscape art for the hero. TMDB calls this a backdrop.
+    #[serde(default)]
+    pub backdrop_url: Option<String>,
     /// Other names the provider knows (romaji, original title, ...). Scored
     /// alongside `title` so an English display title does not hide a match.
     #[serde(default)]
@@ -125,6 +128,7 @@ mod tests {
             year,
             overview: String::new(),
             poster_url: None,
+        backdrop_url: None,
             aliases: Vec::new(),
         }
     }
@@ -191,6 +195,7 @@ mod tests {
                 year: Some(2023),
                 overview: String::new(),
                 poster_url: None,
+        backdrop_url: None,
                 aliases: Vec::new(),
             },
             MetadataCandidate {
@@ -200,6 +205,7 @@ mod tests {
                 year: Some(2023),
                 overview: String::new(),
                 poster_url: None,
+        backdrop_url: None,
                 aliases: vec!["Sousou no Frieren".into()],
             },
         ];

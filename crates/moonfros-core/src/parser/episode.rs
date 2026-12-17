@@ -48,7 +48,11 @@ pub fn parse_season_episode(token: &str) -> Option<(u16, u16, Option<u16>)> {
         return None;
     }
     let rest = &token[1..];
-    let (season_part, episode_part) = rest.split_once('e')?;
+    // Both `S01E02` and `S1EP02` are common in anime release names.
+    let (season_part, episode_part) = match rest.split_once("ep") {
+        Some(parts) => parts,
+        None => rest.split_once('e')?,
+    };
     let season = digits(season_part)?;
     if season > 99 {
         return None;
@@ -86,7 +90,11 @@ fn is_version_tag(token: &str) -> bool {
 
 /// Extract episode information from `tokens`. `anime_context` allows bare
 /// absolute numbers (`One Piece 1015`) to be read as episodes.
-pub fn detect(tokens: &[Token], anime_context: bool) -> (EpInfo, Vec<usize>) {
+pub fn detect(
+    tokens: &[Token],
+    anime_context: bool,
+    parent_title_context: bool,
+) -> (EpInfo, Vec<usize>) {
     let mut info = EpInfo::default();
     let mut used: Vec<usize> = Vec::new();
     let lower: Vec<String> = tokens.iter().map(|t| t.text.to_ascii_lowercase()).collect();
@@ -205,7 +213,7 @@ pub fn detect(tokens: &[Token], anime_context: bool) -> (EpInfo, Vec<usize>) {
     }
 
     if info.episode.is_none() {
-        for index in 1..lower.len() {
+        for index in 0..lower.len() {
             if used.contains(&index) {
                 continue;
             }
@@ -216,11 +224,13 @@ pub fn detect(tokens: &[Token], anime_context: bool) -> (EpInfo, Vec<usize>) {
                 continue;
             }
             let dash = tokens[index].dash_before;
-            if !(anime_context || dash) {
+            // A leading number is an episode when a show folder gives us
+            // context (`01. Title.mkv` inside `Wonder Egg Priority`).
+            let allowed = anime_context || parent_title_context || dash;
+            if !allowed {
                 continue;
             }
-            // A trailing dash number only makes sense if some title came before.
-            if index == 0 {
+            if index == 0 && !(anime_context || parent_title_context) {
                 continue;
             }
             info.episode = Some(number as u16);

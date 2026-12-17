@@ -4,6 +4,33 @@
 use super::*;
 use crate::parser::{episode, tech, title, tokenize, year};
 
+#[test]
+fn leading_number_in_a_show_folder_is_an_episode() {
+    let media = parse_path(r"D:\Shows\Wonder Egg Priority\01. The Domain of Children.mkv");
+    assert_eq!(media.kind, MediaKind::Episode);
+    assert_eq!(media.episode, Some(1));
+    assert_eq!(media.absolute_episode, Some(1));
+
+    let media = parse_path(r"D:\Shows\Alderamin on the Sky\02 - The Worst Captain.mkv");
+    assert_eq!(media.kind, MediaKind::Episode);
+    assert_eq!(media.episode, Some(2));
+}
+
+#[test]
+fn s_number_ep_number_is_an_episode() {
+    let media = parse_path(r"D:\Shows\Odd Taxi\S1EP01 - Odd Taxi.mkv");
+    assert_eq!(media.kind, MediaKind::Episode);
+    assert_eq!(media.season, Some(1));
+    assert_eq!(media.episode, Some(1));
+}
+
+#[test]
+fn a_leading_number_without_folder_context_is_not_an_episode() {
+    let media = parse_name("01. The Domain of Children.mkv");
+    assert_eq!(media.kind, MediaKind::Movie);
+    assert_eq!(media.episode, None);
+}
+
 // ---------------------------------------------------------------------------
 // Tech tag helpers
 // ---------------------------------------------------------------------------
@@ -520,82 +547,82 @@ fn ep_cross_bad_none() {
 
 #[test]
 fn ep_detect_s02e05() {
-    let (info, _) = episode::detect(&tokenize::tokenize("Breaking.Bad.S02E05"), false);
+    let (info, _) = episode::detect(&tokenize::tokenize("Breaking.Bad.S02E05"), false, false);
     assert_eq!(info.season, Some(2));
     assert_eq!(info.episode, Some(5));
 }
 
 #[test]
 fn ep_detect_cross() {
-    let (info, _) = episode::detect(&tokenize::tokenize("Show.Name.1x07"), false);
+    let (info, _) = episode::detect(&tokenize::tokenize("Show.Name.1x07"), false, false);
     assert_eq!(info.season, Some(1));
     assert_eq!(info.episode, Some(7));
 }
 
 #[test]
 fn ep_detect_season_words() {
-    let (info, _) = episode::detect(&tokenize::tokenize("Season 2 Episode 5"), false);
+    let (info, _) = episode::detect(&tokenize::tokenize("Season 2 Episode 5"), false, false);
     assert_eq!(info.season, Some(2));
     assert_eq!(info.episode, Some(5));
 }
 
 #[test]
 fn ep_detect_split_season() {
-    let (info, _) = episode::detect(&tokenize::tokenize("Show.S02.E05"), false);
+    let (info, _) = episode::detect(&tokenize::tokenize("Show.S02.E05"), false, false);
     assert_eq!(info.season, Some(2));
     assert_eq!(info.episode, Some(5));
 }
 
 #[test]
 fn ep_detect_ova() {
-    let (info, _) = episode::detect(&tokenize::tokenize("Naruto Shippuden OVA 02"), false);
+    let (info, _) = episode::detect(&tokenize::tokenize("Naruto Shippuden OVA 02"), false, false);
     assert!(info.is_ova);
     assert_eq!(info.episode, Some(2));
 }
 
 #[test]
 fn ep_detect_special() {
-    let (info, _) = episode::detect(&tokenize::tokenize("Show Special 3"), false);
+    let (info, _) = episode::detect(&tokenize::tokenize("Show Special 3"), false, false);
     assert!(info.is_special);
     assert_eq!(info.episode, Some(3));
 }
 
 #[test]
 fn ep_detect_e_prefix() {
-    let (info, _) = episode::detect(&tokenize::tokenize("Show.E05"), false);
+    let (info, _) = episode::detect(&tokenize::tokenize("Show.E05"), false, false);
     assert_eq!(info.episode, Some(5));
 }
 
 #[test]
 fn ep_detect_absolute_context() {
-    let (info, _) = episode::detect(&tokenize::tokenize("One Piece 1015"), true);
+    let (info, _) = episode::detect(&tokenize::tokenize("One Piece 1015"), true, false);
     assert_eq!(info.episode, Some(1015));
     assert_eq!(info.absolute, Some(1015));
 }
 
 #[test]
 fn ep_detect_absolute_no_context() {
-    let (info, _) = episode::detect(&tokenize::tokenize("One Piece 1015"), false);
+    let (info, _) = episode::detect(&tokenize::tokenize("One Piece 1015"), false, false);
     assert_eq!(info.episode, None);
 }
 
 #[test]
 fn ep_detect_absolute_dash() {
-    let (info, _) = episode::detect(&tokenize::tokenize("One Piece - 1015"), false);
+    let (info, _) = episode::detect(&tokenize::tokenize("One Piece - 1015"), false, false);
     assert_eq!(info.episode, Some(1015));
     assert_eq!(info.absolute, Some(1015));
 }
 
 #[test]
 fn ep_detect_none_for_movie() {
-    let (info, _) = episode::detect(&tokenize::tokenize("The.Matrix.1999"), false);
+    let (info, _) = episode::detect(&tokenize::tokenize("The.Matrix.1999"), false, false);
     assert_eq!(info.episode, None);
     assert_eq!(info.season, None);
 }
 
 #[test]
 fn ep_detect_version_tag_consumed() {
-    let (info, used) = episode::detect(&tokenize::tokenize("Show.S01E01.v2"), false);
+    let (info, used) = episode::detect(&tokenize::tokenize("Show.S01E01.v2"), false, false);
     assert_eq!(info.episode, Some(1));
     assert!(used.contains(&2));
 }
