@@ -457,6 +457,7 @@ export type HeroSlide = {
 export function Hero({ slides, interval = 9000 }: { slides: HeroSlide[]; interval?: number }) {
   const [index, setIndex] = useState(0);
   const [paused, setPaused] = useState(false);
+  const dragStart = useRef<number | null>(null);
   const count = slides.length;
   useEffect(() => {
     if (paused || count < 2) return;
@@ -471,6 +472,15 @@ export function Hero({ slides, interval = 9000 }: { slides: HeroSlide[]; interva
       className="mf-hero"
       onMouseEnter={() => setPaused(true)}
       onMouseLeave={() => setPaused(false)}
+      onPointerDown={(e) => { dragStart.current = e.clientX; }}
+      onPointerUp={(e) => {
+        if (dragStart.current == null) return;
+        const dx = e.clientX - dragStart.current;
+        dragStart.current = null;
+        if (Math.abs(dx) < 40 || count < 2) return;
+        setIndex((i) => (i + (dx < 0 ? 1 : -1) + count) % count);
+      }}
+      onPointerCancel={() => { dragStart.current = null; }}
     >
       {slide.image ? (
         <img src={artwork(slide.image) ?? undefined} alt="" className="mf-hero-image" referrerPolicy="no-referrer" />
@@ -516,6 +526,53 @@ export function Hero({ slides, interval = 9000 }: { slides: HeroSlide[]; interva
         </div>
       )}
     </section>
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/* Alphabet jump bar                                                          */
+/* -------------------------------------------------------------------------- */
+
+export function AlphabetIndex({
+  letters,
+  onPick,
+}: {
+  letters: string[];
+  onPick: (letter: string) => void;
+}) {
+  const ref = useRef<HTMLDivElement>(null);
+  if (letters.length === 0) return null;
+
+  const pickAt = (clientY: number) => {
+    const el = ref.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const index = Math.floor(((clientY - rect.top) / rect.height) * letters.length);
+    const letter = letters[Math.max(0, Math.min(letters.length - 1, index))];
+    if (letter) onPick(letter);
+  };
+
+  return (
+    <div
+      ref={ref}
+      className="mf-az-index"
+      title="Drag to jump through titles"
+      onPointerDown={(e) => {
+        e.currentTarget.setPointerCapture(e.pointerId);
+        pickAt(e.clientY);
+      }}
+      onPointerMove={(e) => {
+        if (e.buttons !== 0) pickAt(e.clientY);
+      }}
+      onPointerUp={(e) => e.currentTarget.releasePointerCapture(e.pointerId)}
+      onPointerCancel={(e) => e.currentTarget.releasePointerCapture(e.pointerId)}
+    >
+      {letters.map((letter) => (
+        <button key={letter} onClick={() => onPick(letter)} tabIndex={-1}>
+          {letter}
+        </button>
+      ))}
+    </div>
   );
 }
 
@@ -567,6 +624,23 @@ export function AppChrome({
     : [];
   const profile = profiles.find((p) => p.id === activeProfile);
   const initial = (profile?.name ?? "M").slice(0, 1).toUpperCase();
+  const [collapsed, setCollapsed] = useState(() => {
+    try {
+      return window.localStorage.getItem("mf-rail-collapsed") === "1";
+    } catch {
+      return false;
+    }
+  });
+  const toggleRail = () => {
+    setCollapsed((value) => {
+      try {
+        window.localStorage.setItem("mf-rail-collapsed", value ? "0" : "1");
+      } catch {
+        /* storage is optional */
+      }
+      return !value;
+    });
+  };
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -582,11 +656,16 @@ export function AppChrome({
 
   return (
     <div className="mf-app">
-      <aside className="mf-rail">
-        <button className="mf-rail-brand" onClick={() => onNavigate("home")} title="MoonFros home">
-          <span className="mf-brand-mark">M</span>
-          <span className="mf-brand-name">MOONFROS</span>
-        </button>
+      <aside className={`mf-rail ${collapsed ? "collapsed" : ""}`}>
+        <div className="mf-rail-top">
+          <button className="mf-rail-brand" onClick={() => onNavigate("home")} title="MoonFros home">
+            <span className="mf-brand-mark">M</span>
+            {!collapsed && <span className="mf-brand-name">MOONFROS</span>}
+          </button>
+          <button className="mf-round" onClick={toggleRail} title={collapsed ? "Expand sidebar" : "Collapse sidebar"}>
+            <Icon name={collapsed ? "right" : "left"} size={16} />
+          </button>
+        </div>
 
         <nav className="mf-rail-nav">
           {items.map((item) => (
@@ -597,7 +676,7 @@ export function AppChrome({
               title={item.label}
             >
               <Icon name={item.icon} size={19} />
-              <span>{item.label}</span>
+              {!collapsed && <span>{item.label}</span>}
             </button>
           ))}
         </nav>
@@ -605,22 +684,26 @@ export function AppChrome({
         <div className="mf-rail-foot">
           <button className="mf-rail-item" onClick={onAddFolder} title="Add a folder">
             <Icon name="folder" size={19} />
-            <span>Add folder</span>
+            {!collapsed && <span>Add folder</span>}
           </button>
           <div className="mf-rail-profile">
             <span className="mf-avatar">{initial}</span>
-            <select
-              value={activeProfile ?? ""}
-              onChange={(e) => onProfile(Number(e.target.value))}
-              title="Active profile"
-            >
-              {profiles.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
-            </select>
-            <button className="mf-mini-add" title="New profile" onClick={onNewProfile}>
-              <Icon name="plus" size={13} />
-            </button>
+            {!collapsed && (
+              <>
+                <select
+                  value={activeProfile ?? ""}
+                  onChange={(e) => onProfile(Number(e.target.value))}
+                  title="Active profile"
+                >
+                  {profiles.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+                </select>
+                <button className="mf-mini-add" title="New profile" onClick={onNewProfile}>
+                  <Icon name="plus" size={13} />
+                </button>
+              </>
+            )}
           </div>
-          <div className="mf-rail-sign">MOONFROS <span>PLAYER</span></div>
+          {!collapsed && <div className="mf-rail-sign">MOONFROS <span>PLAYER</span></div>}
         </div>
       </aside>
 

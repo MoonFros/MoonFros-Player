@@ -1,18 +1,22 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { artwork, useArtwork } from "./artwork";
+import { MetadataDialog } from "./MetadataDialog";
+import { EnrichPanel, HealthPanel } from "./Panels";
 import {
   Hero,
   Icon,
   MediaRow,
   AppChrome,
+  AlphabetIndex,
   WindowControls,
   type HeroSlide,
   type IconName,
   type MediaCardData,
+  type PreviewAction,
   type SearchItem,
 } from "./ui";
 
@@ -72,6 +76,8 @@ type Profile = {
   name: string;
   is_kids: boolean;
   active: boolean;
+  accent: string | null;
+  avatar: string | null;
 };
 
 type Page = "home" | "library" | "movies" | "series" | "history" | "list" | "recap" | "settings";
@@ -98,13 +104,71 @@ type RecapBucket = {
   sessions: number;
 };
 
+type RecapCount = { label: string; seconds: number; count: number };
+type RecapTitle = { title: string; seconds: number; sessions: number };
+type RecapLine = { label: string; value: string };
+
 type Recap = {
   total_seconds: number;
   total_sessions: number;
   titles: number;
   months: RecapBucket[];
   years: RecapBucket[];
+  movies_seconds: number;
+  episodes_seconds: number;
+  movies_sessions: number;
+  episodes_sessions: number;
+  average_seconds: number;
+  active_month: string | null;
+  active_weekday: string | null;
+  longest_streak_days: number;
+  top_genres: RecapCount[];
+  top_cast: RecapCount[];
+  top_directors: RecapCount[];
+  top_titles: RecapTitle[];
+  personality: RecapLine[];
 };
+
+type TitleDetails = {
+  genres: string[];
+  keywords: string[];
+  cast: string[];
+  directors: string[];
+  writers: string[];
+  studios: string[];
+  language: string | null;
+  country: string | null;
+  content_rating: string | null;
+  status: string | null;
+  network: string | null;
+  runtime: number | null;
+  rating: number | null;
+  seasons: number | null;
+  episodes: number | null;
+  anime_format: string | null;
+  first_air_date: string | null;
+};
+
+type DiscoverItem = {
+  key: string;
+  target: string;
+  path: string;
+  start_ms: number;
+  title: string;
+  year: number | null;
+  poster: string | null;
+  backdrop: string | null;
+  overview: string | null;
+  kind: string;
+  meta: string;
+  reason: string;
+  strength: string;
+  progress: number;
+};
+
+type DiscoverRow = { id: string; title: string; subtitle: string; items: DiscoverItem[] };
+type Discovery = { rows: DiscoverRow[]; total_titles: number; enriched_titles: number };
+type Bookmark = { id: number; position_ms: number; note: string; created_at: string };
 
 type ListEntry = {
   media_item_id: number;
@@ -135,6 +199,7 @@ type LibEntry = {
   meta_year: number | null;
   meta_overview: string | null;
   meta_poster: string | null;
+  meta_backdrop: string | null;
   meta_provider: string | null;
   position_ms: number;
   duration_ms: number;
@@ -142,9 +207,12 @@ type LibEntry = {
   watched_at: string | null;
   rating: number | null;
   in_list: boolean;
+  standalone: boolean;
+  has_override: boolean;
   quality: string[];
   width: number;
   height: number;
+  details: TitleDetails | null;
 };
 
 type SortKey = "title" | "year" | "added" | "runtime" | "last";
@@ -209,17 +277,6 @@ type MetadataStatus = {
   tmdb_key_set: boolean;
 };
 
-type MetadataResult = {
-  provider: string;
-  provider_id: string;
-  title: string;
-  year: number | null;
-  overview: string;
-  poster_url: string | null;
-  score: number;
-  query: string;
-};
-
 function bytes(size: number): string {
   if (size < 1024) return `${size} B`;
   if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`;
@@ -238,12 +295,16 @@ function clock(sec: number): string {
   return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`;
 }
 
-function Badge({ children }: { children: string }) {
-  return (
-    <span className="rounded-md border border-[var(--mf-line)] bg-[var(--mf-hover)] px-2 py-0.5 text-[10px] uppercase tracking-wide text-[var(--mf-text-3)]">
-      {children}
-    </span>
-  );
+/// Reads one saved number from local storage, falling back when missing or bad.
+function savedNumber(key: string, fallback: number, min: number, max: number): number {
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (raw == null) return fallback;
+    const value = Number(raw);
+    return Number.isFinite(value) && value >= min && value <= max ? value : fallback;
+  } catch {
+    return fallback;
+  }
 }
 
 function Stat({ label, value }: { label: string; value: number | string }) {
@@ -276,10 +337,12 @@ function EntryCard({
   entry,
   onPlay,
   onInfo,
+  onDetails,
 }: {
   entry: LibEntry;
   onPlay: (path: string, startSeconds: number) => void;
   onInfo: (path: string) => void;
+  onDetails?: (entry: LibEntry) => void;
 }) {
   const resume = resumeAt(entry);
   const poster = useArtwork(entry.meta_poster);
@@ -287,71 +350,42 @@ function EntryCard({
     ? Math.min(100, (entry.position_ms / entry.duration_ms) * 100)
     : 0;
   return (
-    <div
-      className="group overflow-hidden rounded-xl border border-[var(--mf-line)] bg-[var(--mf-panel)] transition hover:border-[var(--mf-accent)]/60"
-      title={entry.path}
-    >
-      <button
-        onClick={() => onPlay(entry.path, resume)}
-        className="block w-full text-left"
-      >
-        <div className="relative flex aspect-video items-center justify-center overflow-hidden bg-gradient-to-br from-[#1b2340] to-[#0a0d17]">
-          {poster && (
-            <img
-              src={poster}
-              alt=""
-              className="absolute inset-0 h-full w-full object-cover opacity-70"
-              referrerPolicy="no-referrer"
-            />
-          )}
-          <span className="relative text-[10px] uppercase tracking-widest text-[var(--mf-text)] drop-shadow transition group-hover:text-white">
-            {resume > 0
-              ? `▶ Resume ${clock(resume)}`
-              : entry.watched
-                ? "▶ Watched"
-                : "▶ Play"}
-          </span>
-          {entry.quality.length > 0 && (
-            <div className="absolute left-1.5 top-1.5 flex flex-wrap gap-1">
-              {entry.quality.map((q) => (
-                <span
-                  key={q}
-                  className="rounded bg-black/70 px-1.5 py-0.5 text-[9px] font-medium uppercase tracking-wide text-white/90"
-                >
-                  {q}
-                </span>
-              ))}
-            </div>
-          )}
-          {percent > 0 && !entry.watched && (
-            <div
-              className="absolute bottom-0 left-0 h-1 bg-[var(--mf-accent)]"
-              style={{ width: `${percent}%` }}
-            />
+    <div className="mf-card mf-card-poster" title={entry.path}>
+      <button onClick={() => onPlay(entry.path, resume)} className="block h-full w-full text-left">
+        <div className="mf-card-image">
+          {poster ? (
+            <img src={poster} alt="" loading="lazy" referrerPolicy="no-referrer" />
+          ) : (
+            <div className="mf-card-fallback">{(entry.meta_title ?? entry.title).slice(0, 1).toUpperCase()}</div>
           )}
         </div>
-        <div className="px-3 pt-3">
-          <div className="truncate text-sm text-[var(--mf-text)]">
-            {entry.meta_title ?? entry.title ?? entry.relative_path}
-          </div>
-          <div className="mt-0.5 flex items-center gap-2 font-mono text-[10px] text-[var(--mf-text-3)]">
-            <span>{entry.meta_year ?? meta(entry)}</span>
-            <span>{bytes(entry.size_bytes)}</span>
-            {entry.meta_provider && <span>· {entry.meta_provider}</span>}
-          </div>
-          {entry.tags.length > 0 && (
-            <div className="mt-2 flex flex-wrap gap-1">
-              {entry.tags.slice(0, 4).map((t) => (
-                <Badge key={t}>{t}</Badge>
-              ))}
-            </div>
-          )}
+        <div className="mf-card-shade" />
+        <span className="mf-card-badges">
+          {entry.quality.slice(0, 2).map((q) => <em key={q}>{q}</em>)}
+        </span>
+        <span className="mf-card-play"><Icon name="play" size={18} /></span>
+        <div className="mf-card-caption">
+          <span>{entry.meta_title ?? entry.title ?? entry.relative_path}</span>
+          <small>{entry.meta_year ?? meta(entry)} · {bytes(entry.size_bytes)}</small>
         </div>
+        {percent > 0 && !entry.watched && (
+          <span className="mf-card-progress"><i style={{ width: `${percent}%` }} /></span>
+        )}
       </button>
-      <div className="flex justify-end px-3 pb-2 pt-1">
+      <div className="absolute right-2 top-2 z-10 flex gap-1">
+        {onDetails && (
+          <button
+            onClick={() => onDetails(entry)}
+            title="Details"
+            className="rounded-md border border-white/25 bg-black/50 px-2 py-1 text-[10px] text-white/80 transition hover:bg-black/80"
+          >
+            Details
+          </button>
+        )}
         <button
           onClick={() => onInfo(entry.path)}
-          className="rounded-md border border-[var(--mf-line-2)] px-2 py-1 text-[10px] text-[var(--mf-text-3)] transition hover:bg-[var(--mf-hover)]"
+          title="Info"
+          className="rounded-md border border-white/25 bg-black/50 px-2 py-1 text-[10px] text-white/80 transition hover:bg-black/80"
         >
           Info
         </button>
@@ -397,6 +431,7 @@ type SeriesGroup = {
   folderTitle: string;
   entries: LibEntry[];
   poster: string | null;
+  backdrop: string | null;
   overview: string | null;
   year: number | null;
   seasons: number[];
@@ -441,6 +476,7 @@ function buildSeries(entries: LibEntry[]): SeriesGroup[] {
       folderTitle,
       entries: sorted,
       poster: sorted.find((e) => e.meta_poster)?.meta_poster ?? null,
+      backdrop: sorted.find((e) => e.meta_backdrop)?.meta_backdrop ?? null,
       overview: sorted.find((e) => e.meta_overview)?.meta_overview ?? null,
       year: sorted.find((e) => (e.meta_year ?? e.year) != null)?.meta_year ??
         sorted[0].year ?? null,
@@ -514,24 +550,135 @@ function SeriesCard({
   );
 }
 
+/// Searchable text for one entry, including enriched metadata so a search for
+/// an actor, director, studio, genre or theme finds the title offline.
+function entryText(e: LibEntry): string {
+  const d = e.details;
+  return [
+    e.meta_title,
+    e.title,
+    e.series_title,
+    e.relative_path,
+    ...(e.tags ?? []),
+    ...(d?.genres ?? []),
+    ...(d?.cast ?? []),
+    ...(d?.directors ?? []),
+    ...(d?.writers ?? []),
+    ...(d?.studios ?? []),
+    ...(d?.keywords ?? []),
+  ]
+    .filter(Boolean)
+    .join(" ");
+}
+
+/// Genres, cast and crew lines on a title details page.
+function TitleMeta({ details }: { details?: TitleDetails | null }) {
+  const d = details;
+  if (!d) return null;
+  const rows: [string, string][] = [];
+  if (d.cast.length) rows.push(["Cast", d.cast.slice(0, 6).join(", ")]);
+  if (d.directors.length) rows.push(["Director", d.directors.join(", ")]);
+  if (d.writers.length) rows.push(["Writers", d.writers.slice(0, 4).join(", ")]);
+  if (d.studios.length) rows.push(["Studio", d.studios.slice(0, 4).join(", ")]);
+  if (d.network) rows.push(["Network", d.network]);
+  if (d.keywords.length) rows.push(["Themes", d.keywords.slice(0, 6).join(", ")]);
+  if (d.status) rows.push(["Status", d.status]);
+  if (d.content_rating) rows.push(["Rated", d.content_rating]);
+  if (d.country) rows.push(["Country", d.country]);
+  if (d.genres.length === 0 && rows.length === 0) return null;
+  return (
+    <div className="mt-3 space-y-1.5">
+      {d.genres.length > 0 && (
+        <div className="flex flex-wrap gap-1.5">
+          {d.genres.map((g) => (
+            <span key={g} className="mf-chip !py-0.5 !text-[10px]">{g}</span>
+          ))}
+        </div>
+      )}
+      {rows.map(([label, value]) => (
+        <div key={label} className="text-[11px] leading-relaxed text-[var(--mf-text-3)]">
+          <span className="text-[var(--mf-text-4)]">{label}: </span>{value}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/// Card data for a discovery row item, with its explanation in the preview.
+function discoverCard(
+  it: DiscoverItem,
+  open: (it: DiscoverItem) => void,
+  onInfo?: (path: string) => void
+): MediaCardData {
+  const actions: PreviewAction[] = [
+    {
+      label: it.kind === "series" ? "Open series" : it.start_ms > 0 ? "Resume" : "Play",
+      icon: "play",
+      primary: true,
+      onClick: () => open(it),
+    },
+  ];
+  if (onInfo) {
+    actions.push({ label: "Info", icon: "info", onClick: () => onInfo(it.path) });
+  }
+  return {
+    key: it.key,
+    title: it.title,
+    image: it.poster,
+    meta: it.reason || it.meta,
+    badges: it.strength && it.strength !== "None" ? [it.strength] : [],
+    progress: it.progress,
+    onClick: () => open(it),
+    preview: {
+      title: it.title,
+      image: it.backdrop ?? it.poster,
+      meta: it.meta,
+      overview: it.overview,
+      badges: it.strength && it.strength !== "None" ? [it.strength] : [],
+      progress: it.progress,
+      note: it.reason,
+      actions,
+    },
+  };
+}
+
 function SeriesPage({
   title,
   focusEpisodeId,
   onBack,
   onPlay,
   onInfo,
+  onOpenSeries,
+  onOpenMovie,
 }: {
   title: string;
   focusEpisodeId: number | null;
   onBack: () => void;
   onPlay: (path: string, start: number) => void;
   onInfo: (path: string) => void;
+  onOpenSeries: (key: string, focus: number | null) => void;
+  onOpenMovie: (path: string) => void;
 }) {
   const [view, setView] = useState<LibraryOverview | null>(null);
   const [season, setSeason] = useState<number | "all">("all");
   const [filter, setFilter] = useState("");
   const [inList, setInList] = useState(false);
+  const [similar, setSimilar] = useState<DiscoverItem[]>([]);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!view) return;
+    const group = buildSeries(view.entries).find((g) => g.key === title.toLowerCase());
+    if (!group) {
+      setSimilar([]);
+      return;
+    }
+    let cancelled = false;
+    invoke<DiscoverItem[]>("similar_titles", { key: `s:${group.key}`, limit: 10 })
+      .then((list) => { if (!cancelled) setSimilar(list); })
+      .catch(() => { if (!cancelled) setSimilar([]); });
+    return () => { cancelled = true; };
+  }, [view, title]);
 
   useEffect(() => {
     setError(null);
@@ -587,6 +734,13 @@ function SeriesPage({
   });
   const next = group.next;
   const percent = seriesProgress(group);
+  const details = group.entries.find((e) => e.details)?.details ?? null;
+  const rating = details?.rating ?? null;
+  const runtime = details?.runtime ?? null;
+  const openSimilar = (it: DiscoverItem) => {
+    if (it.kind === "series") onOpenSeries(it.target, null);
+    else onOpenMovie(it.path);
+  };
 
   return (
     <div className="mf-page space-y-6">
@@ -595,6 +749,14 @@ function SeriesPage({
       </button>
 
       <section className="mf-series-hero">
+        {(group.backdrop ?? group.poster) && (
+          <img
+            src={artwork(group.backdrop ?? group.poster) ?? undefined}
+            alt=""
+            className="mf-series-backdrop"
+            referrerPolicy="no-referrer"
+          />
+        )}
         <div className="mf-series-poster">
           {group.poster ? (
             <img src={artwork(group.poster) ?? undefined} alt="" referrerPolicy="no-referrer" />
@@ -608,6 +770,8 @@ function SeriesPage({
           <div className="mf-hero-meta">
             {[
               String(group.year ?? ""),
+              rating ? `★ ${rating.toFixed(1)}` : "",
+              runtime ? `${runtime} min` : "",
               `${group.seasons.length} ${group.seasons.length === 1 ? "season" : "seasons"}`,
               `${group.entries.length} episodes`,
               `${group.watchedCount} watched`,
@@ -619,6 +783,7 @@ function SeriesPage({
               {group.overview}
             </p>
           )}
+          <TitleMeta details={details} />
           {percent > 0 && percent < 100 && (
             <div className="mt-4 max-w-md">
               <div className="mb-1 text-[10px] text-[var(--mf-text-3)]">Continue watching · {percent}%</div>
@@ -704,6 +869,167 @@ function SeriesPage({
           <p className="mt-4 text-xs text-[var(--mf-text-3)]">No episodes match “{filter}” in this season.</p>
         )}
       </section>
+
+      {similar.length > 0 && (
+        <MediaRow
+          title="More like this"
+          subtitle="Recommended from your library by shared genres, cast, crew and more"
+          items={similar.map((it) => discoverCard(it, openSimilar, onInfo))}
+        />
+      )}
+    </div>
+  );
+}
+
+/// Full details page for one movie: backdrop, facts, cast and crew, similar
+/// titles and technical file information.
+function MovieDetail({
+  path,
+  profileId,
+  version,
+  onBack,
+  onPlay,
+  onInfo,
+  onOpenSeries,
+  onOpenMovie,
+}: {
+  path: string;
+  profileId: number | null;
+  version: number;
+  onBack: () => void;
+  onPlay: (path: string, start: number) => void;
+  onInfo: (path: string) => void;
+  onOpenSeries: (key: string, focus: number | null) => void;
+  onOpenMovie: (path: string) => void;
+}) {
+  const [view, setView] = useState<LibraryOverview | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [similar, setSimilar] = useState<DiscoverItem[]>([]);
+  const entry = view?.entries.find((e) => e.path === path) ?? null;
+  const entryId = entry?.id ?? null;
+
+  useEffect(() => {
+    setError(null);
+    invoke<LibraryOverview>("library_overview")
+      .then(setView)
+      .catch((e) => setError(String(e)));
+  }, [path, profileId, version]);
+
+  useEffect(() => {
+    if (entryId == null) return;
+    let cancelled = false;
+    invoke<DiscoverItem[]>("similar_titles", { key: `m:${entryId}`, limit: 10 })
+      .then((list) => { if (!cancelled) setSimilar(list); })
+      .catch(() => { if (!cancelled) setSimilar([]); });
+    return () => { cancelled = true; };
+  }, [entryId]);
+
+  if (error) {
+    return (
+      <div className="mf-page space-y-3">
+        <button onClick={onBack} className="mf-btn-icon"><Icon name="back" size={14} /> Back</button>
+        <p className="text-sm text-red-400">{error}</p>
+      </div>
+    );
+  }
+  if (!view) return <p className="mf-page text-sm text-[var(--mf-text-3)]">Loading details…</p>;
+  if (!entry) {
+    return (
+      <div className="mf-page space-y-3">
+        <button onClick={onBack} className="mf-btn-icon"><Icon name="back" size={14} /> Back</button>
+        <EmptyState title="This title is no longer in the library." note="Rescan its folder in Settings." />
+      </div>
+    );
+  }
+
+  const title = entry.meta_title ?? entry.title;
+  const year = entry.meta_year ?? entry.year;
+  const resume = resumeAt(entry);
+  const percent = entry.duration_ms > 0
+    ? Math.min(100, Math.round((entry.position_ms / entry.duration_ms) * 100))
+    : 0;
+  const d = entry.details;
+  const facts = [
+    year ? String(year) : "",
+    d?.runtime ? `${d.runtime} min` : "",
+    d?.rating ? `★ ${d.rating.toFixed(1)}` : "",
+    d?.content_rating ?? "",
+    ...entry.quality.slice(0, 2),
+  ].filter(Boolean);
+  const open = (it: DiscoverItem) => {
+    if (it.kind === "series") onOpenSeries(it.target, null);
+    else onOpenMovie(it.path);
+  };
+
+  return (
+    <div className="mf-page space-y-6">
+      <button onClick={onBack} className="mf-btn-icon">
+        <Icon name="back" size={14} /> Back
+      </button>
+      <section className="mf-series-hero">
+        {(entry.meta_backdrop ?? entry.meta_poster) && (
+          <img
+            src={artwork(entry.meta_backdrop ?? entry.meta_poster) ?? undefined}
+            alt=""
+            className="mf-series-backdrop"
+            referrerPolicy="no-referrer"
+          />
+        )}
+        <div className="mf-series-poster">
+          {entry.meta_poster ? (
+            <img src={artwork(entry.meta_poster) ?? undefined} alt="" referrerPolicy="no-referrer" />
+          ) : (
+            <div>{title.slice(0, 1).toUpperCase()}</div>
+          )}
+        </div>
+        <div className="flex min-w-0 flex-col justify-center">
+          <div className="mf-eyebrow"><Icon name="spark" size={13} /> Movie</div>
+          <h1 className="mf-series-title mt-2">{title}</h1>
+          <div className="mf-hero-meta">
+            {facts.map((m) => <span key={m}>{m}</span>)}
+          </div>
+          {entry.meta_overview && (
+            <p className="mf-clamp-3 mt-3 max-w-2xl text-[13px] leading-relaxed text-[var(--mf-text-2)]">
+              {entry.meta_overview}
+            </p>
+          )}
+          {percent > 0 && !entry.watched && (
+            <div className="mt-4 max-w-md">
+              <div className="mb-1 text-[10px] text-[var(--mf-text-3)]">
+                Continue watching · {percent}%
+              </div>
+              <div className="h-1.5 overflow-hidden rounded-full bg-white/10">
+                <div className="h-full rounded-full bg-[var(--mf-accent)]" style={{ width: `${percent}%` }} />
+              </div>
+            </div>
+          )}
+          <TitleMeta details={d} />
+          <div className="mt-5 flex flex-wrap gap-2">
+            <button className="mf-btn-primary" onClick={() => onPlay(entry.path, resume)}>
+              <Icon name="play" size={17} /> {resume > 0 ? `Resume ${clock(resume)}` : "Play movie"}
+            </button>
+            <button className="mf-btn-icon" onClick={() => onInfo(entry.path)}>
+              <Icon name="info" size={15} /> Info
+            </button>
+            {entry.in_list && <span className="mf-badge">In my list</span>}
+            {entry.watched && <span className="mf-badge">Watched</span>}
+          </div>
+          <div className="mt-4 space-y-1 font-mono text-[10px] text-[var(--mf-text-4)]">
+            <div className="break-all">
+              {entry.relative_path} · {bytes(entry.size_bytes)}
+              {entry.width > 0 ? ` · ${entry.width}×${entry.height}` : ""}
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {similar.length > 0 && (
+        <MediaRow
+          title="More like this"
+          subtitle="Recommended from your library by shared genres, cast, crew and more"
+          items={similar.map((it) => discoverCard(it, open, onInfo))}
+        />
+      )}
     </div>
   );
 }
@@ -717,8 +1043,7 @@ function Library({
   refreshKey,
   tab,
   onTab,
-  infoPath,
-  onInfoHandled,
+  onInfo,
   onGo,
   onOpenSeries,
 }: {
@@ -730,8 +1055,7 @@ function Library({
   refreshKey: number;
   tab: LibraryTab;
   onTab: (tab: LibraryTab) => void;
-  infoPath: string | null;
-  onInfoHandled: () => void;
+  onInfo: (path: string) => void;
   onGo: (page: Page) => void;
   onOpenSeries: (title: string, focusEpisodeId: number | null) => void;
 }) {
@@ -740,16 +1064,6 @@ function Library({
   const [report, setReport] = useState<ScanReport | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [pathInput, setPathInput] = useState("");
-  const [metaPath, setMetaPath] = useState<string | null>(null);
-  const [metaQuery, setMetaQuery] = useState("");
-  const [metaYear, setMetaYear] = useState("");
-  const [metaProvider, setMetaProvider] = useState<"auto" | "tmdb" | "anilist">("auto");
-  const [metaResults, setMetaResults] = useState<MetadataResult[]>([]);
-  const [metaResultsError, setMetaResultsError] = useState<string | null>(null);
-  const [metaSearchBusy, setMetaSearchBusy] = useState(false);
-  const [meta, setMeta] = useState<MetadataResult | null>(null);
-  const [metaError, setMetaError] = useState<string | null>(null);
-  const [metaBusy, setMetaBusy] = useState(false);
   const [query, setQuery] = useState("");
   const [sort, setSort] = useState<SortKey>("title");
   const [watchFilter, setWatchFilter] = useState<"all" | "watched" | "unwatched">("all");
@@ -769,118 +1083,6 @@ function Library({
   useEffect(() => {
     void reload();
   }, [reload, profileId, playVersion, refreshKey]);
-
-  useEffect(() => {
-    if (!infoPath) return;
-    void openInfo(infoPath);
-    onInfoHandled();
-    // openInfo is stable enough for this one-shot request.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [infoPath]);
-
-  async function toggleInfoList() {
-    if (!metaPath) return;
-    try {
-      await invoke("my_list_toggle", { path: metaPath });
-      await reload();
-    } catch (e) {
-      setError(String(e));
-    }
-  }
-
-  async function rateInfo(value: number) {
-    if (!metaPath) return;
-    const current = entries.find((e) => e.path === metaPath)?.rating ?? null;
-    try {
-      await invoke("rating_set", { path: metaPath, value: current === value ? 0 : value });
-      await reload();
-    } catch (e) {
-      setError(String(e));
-    }
-  }
-
-  async function openInfo(path: string) {
-    setMetaPath(path);
-    setMeta(null);
-    setMetaError(null);
-    setMetaResults([]);
-    setMetaResultsError(null);
-    const item = entries.find((e) => e.path === path);
-    setMetaQuery(item?.meta_title ?? item?.series_title ?? item?.title ?? "");
-    setMetaYear(String(item?.meta_year ?? item?.year ?? ""));
-    setMetaProvider("auto");
-    setMetaBusy(true);
-    try {
-      setMeta(
-        await invoke<MetadataResult>("metadata_fetch", {
-          path,
-          query: null,
-          year: null,
-          provider: null,
-        })
-      );
-      await reload();
-    } catch (e) {
-      setMetaError(String(e));
-    } finally {
-      setMetaBusy(false);
-    }
-  }
-
-  async function searchMetadata() {
-    if (!metaPath || !metaQuery.trim()) return;
-    setMetaSearchBusy(true);
-    setMetaResultsError(null);
-    setMetaResults([]);
-    try {
-      setMetaResults(
-        await invoke<MetadataResult[]>("metadata_search", {
-          path: metaPath,
-          query: metaQuery.trim(),
-          year: metaYear.trim() ? Number(metaYear.trim()) : null,
-          provider: metaProvider === "auto" ? null : metaProvider,
-        })
-      );
-    } catch (e) {
-      setMetaResultsError(String(e));
-    } finally {
-      setMetaSearchBusy(false);
-    }
-  }
-
-  async function applyMetadata(result: MetadataResult) {
-    if (!metaPath) return;
-    setMetaSearchBusy(true);
-    setMetaResultsError(null);
-    try {
-      const payload = {
-        provider: result.provider,
-        providerId: result.provider_id,
-        title: result.title,
-        year: result.year,
-        overview: result.overview,
-        posterUrl: result.poster_url,
-      };
-      await invoke("metadata_apply", { path: metaPath, ...payload });
-      // One series poster should cover every episode in the same folder.
-      const item = entries.find((e) => e.path === metaPath);
-      if (item) {
-        await Promise.all(
-          entries
-            .filter((e) => e.series_key === item.series_key && e.path !== metaPath)
-            .map((e) => invoke("metadata_apply", { path: e.path, ...payload }))
-        );
-      }
-      setMeta(result);
-      setMetaResults([]);
-      setMetaError(null);
-      await reload();
-    } catch (e) {
-      setMetaResultsError(String(e));
-    } finally {
-      setMetaSearchBusy(false);
-    }
-  }
 
   const scan = useCallback(
     async (path: string) => {
@@ -1025,6 +1227,41 @@ function Library({
   const continueGroups = groups.filter((g) => g.entries.some((e) => resumeAt(e) > 0));
   const episodeHits = tokens.length > 0 ? visible.filter((e) => e.kind === "episode").slice(0, 12) : [];
   const nothingShown = groups.length === 0 && movies.length === 0 && others.length === 0;
+
+  const letterOf = (title: string) => {
+    const cleaned = title.replace(/^(the|a|an)\s+/i, "").trim().toUpperCase();
+    return /^[A-Z]/.test(cleaned) ? cleaned[0] : "#";
+  };
+  const browseCards: { key: string; title: string; node: ReactNode }[] = [
+    ...groups.map((g) => ({
+      key: `s:${g.key}`,
+      title: g.title,
+      node: (
+        <SeriesCard
+          group={g}
+          onOpen={(group) => onOpenSeries(group.key, null)}
+          onInfo={onInfo}
+        />
+      ),
+    })),
+    ...movies.map((e) => ({
+      key: `m:${e.id}`,
+      title: e.meta_title ?? e.title,
+      node: <EntryCard entry={e} onPlay={onPlay} onInfo={onInfo} />,
+    })),
+  ];
+  const azMap = new Map<string, typeof browseCards>();
+  for (const card of browseCards) {
+    const letter = letterOf(card.title);
+    const list = azMap.get(letter);
+    if (list) list.push(card);
+    else azMap.set(letter, [card]);
+  }
+  const azLetters = [...azMap.keys()].sort((a, b) => (a === "#" ? 1 : b === "#" ? -1 : a.localeCompare(b)));
+  const azGroups = azLetters.map((letter) => ({
+    letter,
+    items: azMap.get(letter)!.sort((a, b) => a.title.localeCompare(b.title, undefined, { sensitivity: "base" })),
+  }));
 
   return (
     <div className="mf-page-inner space-y-5">
@@ -1271,24 +1508,7 @@ function Library({
                         key={g.key}
                         group={g}
                         onOpen={(group) => onOpenSeries(group.key, null)}
-                        onInfo={openInfo}
-                      />
-                    ))}
-                  </div>
-                </section>
-              )}
-              {groups.length > 0 && (
-                <section>
-                  <h2 className="text-sm font-semibold text-[var(--mf-text)]">
-                    TV shows <span className="ml-1 text-[var(--mf-text-4)]">{groups.length}</span>
-                  </h2>
-                  <div className="mt-2 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
-                    {groups.map((g) => (
-                      <SeriesCard
-                        key={g.key}
-                        group={g}
-                        onOpen={(group) => onOpenSeries(group.key, null)}
-                        onInfo={openInfo}
+                        onInfo={onInfo}
                       />
                     ))}
                   </div>
@@ -1303,18 +1523,12 @@ function Library({
                     {episodeHits.map((e) => (
                       <li key={e.id}>
                         <button
-                          onClick={() => onOpenSeries(e.title.trim().toLowerCase(), e.id)}
+                          onClick={() => onOpenSeries(e.series_key || e.title.toLowerCase(), e.id)}
                           className="flex w-full flex-wrap items-center gap-3 rounded-lg border border-[var(--mf-line)] bg-[var(--mf-panel)] px-3 py-2 text-left transition hover:border-[var(--mf-accent)]/60 hover:bg-[var(--mf-hover)]"
                         >
-                          <span className="w-16 shrink-0 font-mono text-[11px] text-[var(--mf-text-3)]">
-                            {episodeLabel(e)}
-                          </span>
-                          <span className="min-w-0 flex-1 truncate text-xs text-[var(--mf-text)]">
-                            {e.meta_title ?? e.title}
-                          </span>
-                          <span className="truncate font-mono text-[10px] text-[var(--mf-text-4)]">
-                            {e.relative_path}
-                          </span>
+                          <span className="w-16 shrink-0 font-mono text-[11px] text-[var(--mf-text-3)]">{episodeLabel(e)}</span>
+                          <span className="min-w-0 flex-1 truncate text-xs text-[var(--mf-text)]">{e.meta_title ?? e.title}</span>
+                          <span className="truncate font-mono text-[10px] text-[var(--mf-text-4)]">{e.relative_path}</span>
                           <span className="text-[10px] text-[var(--mf-accent)]">Open series →</span>
                         </button>
                       </li>
@@ -1322,17 +1536,43 @@ function Library({
                   </ul>
                 </section>
               )}
-              <EntrySection
-                title="Movies"
-                entries={movies}
-                onPlay={onPlay}
-                onInfo={openInfo}
-              />
+              {azGroups.length > 0 && (
+                <section>
+                  <div className="flex items-center justify-between gap-3">
+                    <h2 className="text-sm font-semibold text-[var(--mf-text)]">
+                      Browse A–Z <span className="ml-1 text-[var(--mf-text-4)]">{browseCards.length}</span>
+                    </h2>
+                  </div>
+                  <div className="mf-az-wrap mt-2">
+                    <div className="mf-az-list">
+                      <div className="mf-grid-5">
+                        {azGroups.map((group) => (
+                          <Fragment key={group.letter}>
+                            <div id={`letter-${group.letter}`} className="mf-az-letter">{group.letter}</div>
+                            {group.items.map((card) => (
+                              <div key={card.key}>{card.node}</div>
+                            ))}
+                          </Fragment>
+                        ))}
+                      </div>
+                    </div>
+                    <AlphabetIndex
+                      letters={azLetters}
+                      onPick={(letter) =>
+                        document.getElementById(`letter-${letter}`)?.scrollIntoView({
+                          behavior: "smooth",
+                          block: "start",
+                        })
+                      }
+                    />
+                  </div>
+                </section>
+              )}
               <EntrySection
                 title="Other"
                 entries={others}
                 onPlay={onPlay}
-                onInfo={openInfo}
+                onInfo={onInfo}
               />
             </>
           )}
@@ -1345,167 +1585,6 @@ function Library({
                 : ""}
           </p>
 
-      {metaPath && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-6"
-          onClick={() => setMetaPath(null)}
-        >
-          <div
-            className="max-h-full w-full max-w-2xl overflow-auto rounded-xl border border-[var(--mf-line-2)] bg-[var(--mf-panel)] p-5"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-start gap-2">
-              <h2 className="text-base font-semibold text-[var(--mf-text)]">
-                {meta?.title ?? "Metadata"}
-              </h2>
-              <button
-                onClick={() => setMetaPath(null)}
-                className="ml-auto rounded-lg border border-[var(--mf-line-2)] px-3 py-1.5 text-xs text-[var(--mf-text-2)] transition hover:bg-[var(--mf-hover)]"
-              >
-                Close
-              </button>
-            </div>
-            {metaBusy && (
-              <p className="mt-3 text-xs text-[var(--mf-text-3)]">Fetching metadata…</p>
-            )}
-            <div className="mf-panel mt-3 !p-3">
-              <div className="mf-subtle">
-                <strong className="text-[var(--mf-text-2)]">Nothing found?</strong> Edit the search words —
-                remove episode codes like <em>S02E04</em>, release groups and quality tags, then search again.
-              </div>
-              <div className="mt-2 flex flex-wrap gap-2">
-                <input
-                  value={metaQuery}
-                  onChange={(e) => setMetaQuery(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") void searchMetadata();
-                  }}
-                  title="Editable search title"
-                  placeholder="Search title, e.g. The Matrix"
-                  className="mf-input min-w-0 flex-1"
-                />
-                <input
-                  value={metaYear}
-                  onChange={(e) => setMetaYear(e.target.value.replace(/\D/g, "").slice(0, 4))}
-                  onKeyDown={(e) => { if (e.key === "Enter") void searchMetadata(); }}
-                  title="Release year (optional)"
-                  placeholder="Year"
-                  className="mf-input w-20"
-                />
-                <select
-                  value={metaProvider}
-                  onChange={(e) => setMetaProvider(e.target.value as "auto" | "tmdb" | "anilist")}
-                  title="Metadata source"
-                  className="mf-select"
-                >
-                  <option value="auto">Auto source</option>
-                  <option value="tmdb">TMDB</option>
-                  <option value="anilist">AniList</option>
-                </select>
-                <button
-                  onClick={() => void searchMetadata()}
-                  disabled={metaSearchBusy || !metaQuery.trim()}
-                  className="mf-btn-primary"
-                >
-                  <Icon name="search" size={14} /> {metaSearchBusy ? "Searching…" : "Search"}
-                </button>
-              </div>
-              {metaResultsError && (
-                <p className="mt-2 text-[11px] text-red-400">{metaResultsError}</p>
-              )}
-              {metaResults.length > 0 && (
-                <ul className="mt-2 max-h-64 space-y-1 overflow-auto">
-                  {metaResults.map((r) => (
-                    <li
-                      key={`${r.provider}-${r.provider_id}`}
-                      className="flex items-center gap-2 rounded-lg border border-[var(--mf-line)] bg-[var(--mf-panel)] p-2"
-                    >
-                      <div className="h-14 w-10 shrink-0 overflow-hidden rounded bg-[var(--mf-hover)]">
-                        {r.poster_url && (
-                          <img src={artwork(r.poster_url) ?? undefined} alt="" className="h-full w-full object-cover" referrerPolicy="no-referrer" />
-                        )}
-                      </div>
-                      <div className="min-w-0 flex-1">
-                        <div className="truncate text-xs text-[var(--mf-text)]">{r.title}</div>
-                        <div className="text-[10px] text-[var(--mf-text-4)]">
-                          {[r.year, r.provider, `${Math.round(r.score * 100)}% match`]
-                            .filter(Boolean)
-                            .join(" · ")}
-                        </div>
-                      </div>
-                      <button
-                        onClick={() => void applyMetadata(r)}
-                        className="rounded-md border border-[var(--mf-line-2)] px-2 py-1 text-[11px] text-[var(--mf-text-2)] transition hover:bg-[var(--mf-hover)]"
-                      >
-                        Use this
-                      </button>
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </div>
-            {(() => {
-              const item = entries.find((e) => e.path === metaPath);
-              if (!item) return null;
-              return (
-                <div className="mt-3 flex flex-wrap items-center gap-2">
-                  <button
-                    onClick={() => void toggleInfoList()}
-                    className="rounded-lg border border-[var(--mf-line-2)] px-3 py-1.5 text-xs text-[var(--mf-text-2)] transition hover:bg-[var(--mf-hover)]"
-                  >
-                    {item.in_list ? "In my list ✓" : "Add to my list"}
-                  </button>
-                  <button
-                    onClick={() => void rateInfo(1)}
-                    title="Thumbs up"
-                    className={`rounded-lg border px-3 py-1.5 text-xs ${
-                      item.rating === 1 ? "border-[var(--mf-accent)] text-[var(--mf-accent)]" : "border-[var(--mf-line-2)] text-[var(--mf-text-2)]"
-                    }`}
-                  >
-                    👍
-                  </button>
-                  <button
-                    onClick={() => void rateInfo(-1)}
-                    title="Thumbs down"
-                    className={`rounded-lg border px-3 py-1.5 text-xs ${
-                      item.rating === -1 ? "border-[var(--mf-accent)] text-[var(--mf-accent)]" : "border-[var(--mf-line-2)] text-[var(--mf-text-2)]"
-                    }`}
-                  >
-                    👎
-                  </button>
-                </div>
-              );
-            })()}
-            {metaError && (
-              <p className="mt-3 text-xs text-red-400">{metaError}</p>
-            )}
-            {meta && (
-              <div className="mt-3 flex gap-4">
-                {meta.poster_url && (
-                  <img
-                    src={artwork(meta.poster_url) ?? undefined}
-                    alt=""
-                    className="h-56 w-40 shrink-0 rounded-lg object-cover"
-                    referrerPolicy="no-referrer"
-                  />
-                )}
-                <div className="min-w-0 flex-1">
-                  <div className="font-mono text-[11px] text-[var(--mf-text-3)]">
-                    {meta.provider} · {meta.year ?? "?"} · score{" "}
-                    {(meta.score * 100).toFixed(0)}%
-                  </div>
-                  <p className="mt-2 whitespace-pre-line text-xs leading-relaxed text-[var(--mf-text-3)]">
-                    {meta.overview || "No overview."}
-                  </p>
-                  <p className="mt-3 truncate font-mono text-[10px] text-[var(--mf-text-4)]">
-                    {metaPath}
-                  </p>
-                </div>
-              </div>
-            )}
-          </div>
-        </div>
-      )}
     </div>
   );
 }
@@ -1545,9 +1624,12 @@ function Player({
   const [panel, setPanel] = useState<"help" | "episodes" | "info" | "adjust" | null>(null);
   const [note, setNote] = useState<string | null>(null);
   const noteTimer = useRef<number | null>(null);
-  const [mini, setMini] = useState(false);
+  const [mini] = useState(false);
   const [episodes, setEpisodes] = useState<LibEntry[]>([]);
   const [infoText, setInfoText] = useState("");
+  const [bookmarks, setBookmarks] = useState<Bookmark[]>([]);
+  const [subSize, setSubSize] = useState(() => savedNumber("mf.subSize", 55, 20, 120));
+  const [subPos, setSubPos] = useState(() => savedNumber("mf.subPos", 90, 0, 100));
   // Full screen hides the bars after a couple of idle seconds, like VLC.
   const [full, setFull] = useState(false);
   const [chrome, setChrome] = useState(true);
@@ -1606,6 +1688,18 @@ function Player({
             setStatus(s);
             lastStatus.current = s;
             openRef.current = true;
+            // Apply the saved subtitle look before the first subtitle frame.
+            void invoke<PlayerStatus>("player_subtitle_style", {
+              size: savedNumber("mf.subSize", 55, 20, 120),
+              position: savedNumber("mf.subPos", 90, 0, 100),
+            })
+              .then((st) => {
+                if (!cancelled) {
+                  setStatus(st);
+                  lastStatus.current = st;
+                }
+              })
+              .catch(() => {});
             void (async () => {
               for (let i = 0; i < 20 && !cancelled; i++) {
                 const m = await invoke<PlayerStatus>("player_track_memory").catch(() => null);
@@ -1736,6 +1830,48 @@ function Player({
     noteTimer.current = window.setTimeout(() => setNote(null), 2400);
   }
 
+  async function changeSubStyle(nextSize: number, nextPos: number) {
+    const size = Math.max(20, Math.min(120, Math.round(nextSize)));
+    const position = Math.max(0, Math.min(100, Math.round(nextPos)));
+    setSubSize(size);
+    setSubPos(position);
+    try {
+      window.localStorage.setItem("mf.subSize", String(size));
+      window.localStorage.setItem("mf.subPos", String(position));
+    } catch { /* storage may be unavailable */ }
+    void callStatus("player_subtitle_style", { size, position });
+  }
+
+  async function loadBookmarks() {
+    try {
+      setBookmarks(await invoke<Bookmark[]>("bookmarks_list", { path }));
+    } catch {
+      setBookmarks([]);
+    }
+  }
+
+  async function addBookmark() {
+    const position = Math.round((lastStatus.current?.position ?? 0) * 1000);
+    try {
+      const saved = await invoke<Bookmark>("bookmark_add", { path, position, note: "" });
+      setBookmarks((list) =>
+        [...list.filter((b) => b.id !== saved.id), saved].sort((a, b) => a.position_ms - b.position_ms)
+      );
+      flash(`Bookmark saved at ${clock(saved.position_ms / 1000)}`);
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+
+  async function removeBookmark(id: number) {
+    try {
+      await invoke("bookmark_remove", { id });
+      setBookmarks((list) => list.filter((b) => b.id !== id));
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+
   async function callStatus(command: string, args: Record<string, unknown> = {}) {
     try {
       const s = await invoke<PlayerStatus>(command, args);
@@ -1827,6 +1963,9 @@ function Player({
 
   async function openPanel(which: typeof panel) {
     setPanel(which);
+    if (which === "adjust") {
+      void loadBookmarks();
+    }
     if (which === "info") {
       void invoke<string>("player_media_info").then(setInfoText).catch((e) => setError(String(e)));
     }
@@ -1895,12 +2034,10 @@ function Player({
           const idx = episodes.findIndex((e) => e.path === path);
           if (idx > 0) onPrev(episodes[idx - 1].path);
         } break;
-        case "w": case "W": setMini((m) => !m); break;
         case "r": case "R": void callStatus("player_reload").then(() => flash("Reloaded")); break;
         case "?": case "/": void openPanel(panel === "help" ? null : "help"); break;
         case "Escape":
           if (panel) setPanel(null);
-          else if (mini) setMini(false);
           else if (full) void toggleFullscreen();
           else void closePlayer();
           break;
@@ -1950,7 +2087,6 @@ function Player({
                 <button className="mf-round" title="Media info (I)" onClick={() => void openPanel("info")}><Icon name="info" size={17} /></button>
                 <button className="mf-round" title="Picture, subtitle and speed controls" onClick={() => void openPanel("adjust")}><Icon name="settings" size={17} /></button>
                 <button className="mf-round" title="Keyboard shortcuts (?)" onClick={() => void openPanel("help")}><Icon name="keys" size={17} /></button>
-                <button className="mf-round" title="Mini player (W)" onClick={() => setMini(true)}><Icon name="list" size={17} /></button>
               </>
             )}
             <button className="mf-round" title={full ? "Exit full screen (F)" : "Full screen (F)"} onClick={() => void toggleFullscreen()}>
@@ -2139,6 +2275,65 @@ function Player({
 
               {panel === "adjust" && (
                 <div className="space-y-2">
+                  <div className="rounded-lg border border-[var(--mf-line)] px-3 py-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-medium text-[var(--mf-text-2)]">Bookmarks</span>
+                      <button
+                        className="mf-btn-icon px-2 py-1"
+                        title="Save the current moment"
+                        onClick={() => void addBookmark()}
+                      >
+                        + Bookmark here
+                      </button>
+                    </div>
+                    {bookmarks.length === 0 ? (
+                      <p className="mt-1 text-[10px] text-[var(--mf-text-4)]">
+                        No bookmarks for this file. Add one to jump back to a moment later.
+                      </p>
+                    ) : (
+                      <ul className="mt-2 space-y-1">
+                        {bookmarks.map((b) => (
+                          <li key={b.id} className="flex items-center gap-2">
+                            <button
+                              className="mf-btn-icon px-2 py-1 font-mono text-[10px]"
+                              title="Jump to this bookmark"
+                              onClick={() => commitSeek(b.position_ms / 1000)}
+                            >
+                              {clock(b.position_ms / 1000)}
+                            </button>
+                            <span className="min-w-0 flex-1 truncate text-[10px] text-[var(--mf-text-3)]">
+                              {b.note || "Bookmark"}
+                            </span>
+                            <button
+                              className="mf-btn-icon px-2 py-1 text-[10px]"
+                              title="Remove bookmark"
+                              onClick={() => void removeBookmark(b.id)}
+                            >
+                              Remove
+                            </button>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                  <div className="space-y-1.5 rounded-lg border border-[var(--mf-line)] px-3 py-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs text-[var(--mf-text-2)]">Subtitle size</span>
+                      <span className="flex items-center gap-1">
+                        <button className="mf-btn-icon px-2 py-1" title="Smaller subtitles" onClick={() => void changeSubStyle(subSize - 5, subPos)}>−</button>
+                        <span className="w-8 text-center font-mono text-[11px] text-[var(--mf-text-3)]">{subSize}</span>
+                        <button className="mf-btn-icon px-2 py-1" title="Larger subtitles" onClick={() => void changeSubStyle(subSize + 5, subPos)}>+</button>
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs text-[var(--mf-text-2)]">Subtitle position</span>
+                      <span className="flex items-center gap-1">
+                        <button className="mf-btn-icon px-2 py-1" title="Move subtitles up" onClick={() => void changeSubStyle(subSize, subPos - 5)}>−</button>
+                        <span className="w-8 text-center font-mono text-[11px] text-[var(--mf-text-3)]">{subPos}</span>
+                        <button className="mf-btn-icon px-2 py-1" title="Move subtitles down" onClick={() => void changeSubStyle(subSize, subPos + 5)}>+</button>
+                      </span>
+                    </div>
+                  </div>
                   {[
                     ["Subtitle timing", "sub-delay"],
                     ["Audio timing", "audio-delay"],
@@ -2211,8 +2406,7 @@ function Player({
                     ["[ / ]", "Slower / faster"], ["Z / Shift+Z", "Subtitle delay"],
                     ["PgUp / PgDn", "Next / previous chapter"], [". / >", "Frame step back / forward"],
                     ["0–9", "Jump to 0–90%"], ["N / P", "Next / previous episode"],
-                    ["E / I", "Episodes / media info"], ["B", "Skip credits"],
-                    ["W", "Mini player"], ["R", "Reload video"],
+                    ["E / I", "Episodes / media info"], ["B", "Skip credits"], ["R", "Reload video"],
                     ["Esc", "Close panel or player"],
                   ].map(([key, what]) => (
                     <div key={key} className="flex items-center gap-2"><kbd>{key}</kbd><span>{what}</span></div>
@@ -2260,7 +2454,7 @@ const ACCENTS: { name: string; color: string; hover: string }[] = [
 
 function readPage(): Page {
   const raw = window.location.hash.replace(/^#\/?/, "");
-  return (PAGES.find((p) => p.id === raw)?.id ?? "library") as Page;
+  return (PAGES.find((p) => p.id === raw)?.id ?? "home") as Page;
 }
 
 /// Writes the look onto the document as data-theme plus two CSS variables.
@@ -2531,10 +2725,22 @@ function PageTitle({ title, note }: { title: string; note: string }) {
   );
 }
 
-function shuffle<T>(items: T[]): T[] {
+/// Deterministic PRNG so the discovery hero changes once per hour but stays
+/// the same if the app is closed and reopened a few minutes later.
+function mulberry32(seed: number): () => number {
+  let value = seed | 0;
+  return () => {
+    value = (value + 0x6D2B79F5) | 0;
+    let t = Math.imul(value ^ (value >>> 15), 1 | value);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function seededShuffle<T>(items: T[], random: () => number): T[] {
   const out = items.slice();
   for (let i = out.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
+    const j = Math.floor(random() * (i + 1));
     [out[i], out[j]] = [out[j], out[i]];
   }
   return out;
@@ -2557,49 +2763,78 @@ function HomePage({
 }) {
   const [view, setView] = useState<LibraryOverview | null>(null);
   const [picks, setPicks] = useState<HeroSlide[]>([]);
+  const [discovery, setDiscovery] = useState<Discovery | null>(null);
 
   useEffect(() => {
+    invoke<Discovery>("discover_get")
+      .then(setDiscovery)
+      .catch(() => setDiscovery(null));
     invoke<LibraryOverview>("library_overview")
       .then((v) => {
         setView(v);
         const shows = buildSeries(v.entries);
         const films = v.entries.filter((e) => e.kind === "movie");
-        const heroes: HeroSlide[] = [
+        const seriesSlide = (g: SeriesGroup, eyebrow: string): HeroSlide => ({
+          key: `s:${g.key}`,
+          title: g.title,
+          image: g.backdrop ?? g.poster,
+          eyebrow,
+          badges: ["Series", ...g.entries[0].quality.slice(0, 2)],
+          meta: [
+            String(g.year ?? ""),
+            `${g.seasons.length} ${g.seasons.length === 1 ? "season" : "seasons"}`,
+            `${g.entries.length} episodes`,
+            ...g.entries[0].quality.slice(0, 2),
+          ],
+          overview: g.overview,
+          primaryLabel: resumeAt(g.next) > 0 ? "Resume series" : "Play series",
+          onPrimary: () => onOpenSeries(g.key, null),
+          onInfo: () => onInfo(g.next.path),
+        });
+        const movieSlide = (m: LibEntry, eyebrow: string): HeroSlide => ({
+          key: `m:${m.id}`,
+          title: m.meta_title ?? m.title,
+          image: m.meta_backdrop ?? m.meta_poster,
+          eyebrow,
+          badges: ["Movie", ...m.quality.slice(0, 2)],
+          meta: [String(m.meta_year ?? m.year ?? ""), clock(m.duration_ms / 1000), ...m.quality.slice(0, 2)],
+          overview: m.meta_overview,
+          primaryLabel: resumeAt(m) > 0 ? `Resume ${clock(resumeAt(m))}` : "Play movie",
+          onPrimary: () => onPlay(m.path, resumeAt(m)),
+          onInfo: () => onInfo(m.path),
+        });
+
+        const random = mulberry32(Math.floor(Date.now() / 3600000) + (profileId ?? 0));
+        const take = <T,>(list: T[], n: number): T[] => seededShuffle(list, random).slice(0, n);
+
+        const continuing = [
           ...shows
-            .slice()
-            .sort((a, b) => seriesProgress(b) - seriesProgress(a))
-            .slice(0, 4)
-            .map((g) => ({
-              key: `s:${g.key}`,
-              title: g.title,
-              image: g.poster,
-              eyebrow: seriesProgress(g) > 0 ? "Continue watching" : "New in your library",
-              badges: ["Series", ...g.entries[0].quality.slice(0, 2)],
-              meta: [
-                String(g.year ?? ""),
-                `${g.seasons.length} ${g.seasons.length === 1 ? "season" : "seasons"}`,
-                `${g.entries.length} episodes`,
-                ...g.entries[0].quality.slice(0, 2),
-              ],
-              overview: g.overview,
-              primaryLabel: resumeAt(g.next) > 0 ? "Resume series" : "Play series",
-              onPrimary: () => onOpenSeries(g.key, null),
-              onInfo: () => onInfo(g.next.path),
-            })),
-          ...films.slice(0, 4).map((m) => ({
-            key: `m:${m.id}`,
-            title: m.meta_title ?? m.title,
-            image: m.meta_poster,
-            eyebrow: resumeAt(m) > 0 ? "Continue watching" : "New movie",
-            badges: ["Movie", ...m.quality.slice(0, 2)],
-            meta: [String(m.meta_year ?? m.year ?? ""), clock(m.duration_ms / 1000), ...m.quality.slice(0, 2)],
-            overview: m.meta_overview,
-            primaryLabel: resumeAt(m) > 0 ? `Resume ${clock(resumeAt(m))}` : "Play movie",
-            onPrimary: () => onPlay(m.path, resumeAt(m)),
-            onInfo: () => onInfo(m.path),
-          })),
+            .filter((g) => seriesProgress(g) > 0 && seriesProgress(g) < 100)
+            .map((g) => seriesSlide(g, "Continue watching")),
+          ...films.filter((m) => resumeAt(m) > 0).map((m) => movieSlide(m, "Continue watching")),
         ];
-        setPicks(shuffle(heroes).slice(0, 5));
+        const newMovies = films
+          .slice()
+          .sort((a, b) => b.added_at.localeCompare(a.added_at))
+          .map((m) => movieSlide(m, "New movie"));
+        const newSeries = shows
+          .slice()
+          .sort((a, b) => b.addedAt.localeCompare(a.addedAt))
+          .map((g) => seriesSlide(g, "New series"));
+        const chosen = new Set([...continuing, ...newMovies, ...newSeries].map((s) => s.key));
+        const discover = [
+          ...shows.map((g) => seriesSlide(g, "Discover")),
+          ...films.map((m) => movieSlide(m, "Discover")),
+        ].filter((s) => !chosen.has(s.key));
+
+        const heroes: HeroSlide[] = [
+          ...take(continuing, 3),
+          ...take(newMovies, 2),
+          ...take(newSeries, 2),
+          ...take(discover, 5),
+        ];
+        setPicks(heroes);
+
       })
       .catch(() => setView(null));
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -2609,7 +2844,6 @@ function HomePage({
   const series = buildSeries(entries);
   const films = entries.filter((e) => e.kind === "movie");
   const scoreOf = (g: SeriesGroup) => seriesProgress(g) + g.watchedCount * 2;
-  const favorite = series.slice().sort((a, b) => scoreOf(b) - scoreOf(a))[0];
 
   const seriesCard = (g: SeriesGroup, rank?: number): MediaCardData => ({
     key: `s:${g.key}`,
@@ -2671,9 +2905,21 @@ function HomePage({
     ...series.slice().sort((a, b) => scoreOf(b) - scoreOf(a)).map((g) => seriesCard(g)),
     ...films.slice().sort((a, b) => Number(b.watched) - Number(a.watched)).map((e) => filmCard(e)),
   ].slice(0, 10).map((item, i) => ({ ...item, rank: i + 1 }));
-  const because = favorite
-    ? series.filter((g) => g.key !== favorite.key && g.entries.some((e) => e.tags.some((t) => favorite.entries[0].tags.includes(t)))).map((g) => seriesCard(g))
-    : [];
+  const openDiscover = (it: DiscoverItem) => {
+    if (it.kind === "series") onOpenSeries(it.target, null);
+    else onPlay(it.path, it.start_ms / 1000);
+  };
+
+  function surpriseMe() {
+    const pool: { series?: string; movie?: LibEntry }[] = [
+      ...series.map((g) => ({ series: g.key })),
+      ...films.map((e) => ({ movie: e })),
+    ];
+    if (pool.length === 0) return;
+    const pick = pool[Math.floor(Math.random() * pool.length)];
+    if (pick.series) onOpenSeries(pick.series, null);
+    else if (pick.movie) onPlay(pick.movie.path, resumeAt(pick.movie));
+  }
 
   if (entries.length === 0) {
     return (
@@ -2691,15 +2937,32 @@ function HomePage({
 
   return (
     <div className="mf-page space-y-2">
+      <div className="flex justify-end px-8 pt-4">
+        <button className="mf-btn-icon" onClick={surpriseMe} title="Pick something from your library at random">
+          <Icon name="spark" size={14} /> Surprise me
+        </button>
+      </div>
       <Hero slides={picks} />
       <MediaRow title="Continue watching" items={continueItems} variant="landscape" subtitle="Pick up where you left off" />
+      {discovery?.rows.filter((r) => r.id !== "recent").map((row) => (
+        <MediaRow
+          key={row.id}
+          title={row.title}
+          subtitle={row.subtitle}
+          variant={row.id === "next_episode" ? "landscape" : "poster"}
+          items={row.items.map((it) => discoverCard(it, openDiscover, onInfo))}
+        />
+      ))}
+      {discovery && discovery.total_titles > 0 && discovery.enriched_titles === 0 && (
+        <div className="mx-8 flex flex-wrap items-center gap-2 rounded-xl border border-dashed border-[var(--mf-line-2)] bg-[var(--mf-panel-2)] px-4 py-3 text-xs text-[var(--mf-text-3)]">
+          <span>Get genres, cast and “Because you watched” rows: update title details in Settings.</span>
+          <button className="mf-link" onClick={() => onGo("settings")}>Open Settings</button>
+        </div>
+      )}
       <MediaRow title="Top 10 in your library" items={top} variant="ranked" />
       <MediaRow title="TV shows" items={series.map((g) => seriesCard(g))} onSeeAll={() => onGoTab("series")} />
       <MediaRow title="Movies" items={films.map((e) => filmCard(e))} onSeeAll={() => onGoTab("movies")} />
       <MediaRow title="Recently added" items={recent} />
-      {because.length > 0 && (
-        <MediaRow title={`Because you watched ${favorite.title}`} items={because} />
-      )}
     </div>
   );
 }
@@ -2969,6 +3232,29 @@ function RecapBars({
   );
 }
 
+/// Bar list for taste and title breakdowns in Recap.
+function RecapCounts({ title, rows }: { title: string; rows: { label: string; seconds: number; detail?: string }[] }) {
+  const max = Math.max(1, ...rows.map((r) => r.seconds));
+  return (
+    <section className="rounded-xl border border-[var(--mf-line)] bg-[var(--mf-panel)] p-4">
+      <h3 className="text-sm font-semibold text-[var(--mf-text)]">{title}</h3>
+      <div className="mt-3 space-y-2">
+        {rows.map((row) => (
+          <div key={row.label} className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1 text-xs">
+            <span className="truncate text-[var(--mf-text-2)]">{row.label}</span>
+            <span className="font-mono text-[11px] text-[var(--mf-text-3)]">
+              {watchTime(row.seconds)}{row.detail ? ` · ${row.detail}` : ""}
+            </span>
+            <div className="col-span-2 h-1.5 overflow-hidden rounded-full bg-[var(--mf-panel-2)]">
+              <div className="h-full rounded-full bg-[var(--mf-accent)]" style={{ width: `${Math.max(3, Math.round((row.seconds / max) * 100))}%` }} />
+            </div>
+          </div>
+        ))}
+      </div>
+    </section>
+  );
+}
+
 function RecapPage({
   profileId,
   onGo,
@@ -3009,9 +3295,49 @@ function RecapPage({
             <Stat label="sessions" value={recap.total_sessions} />
             <Stat label="titles watched" value={recap.titles} />
             <Stat label="years with sessions" value={recap.years.length} />
+            {recap.average_seconds > 0 && <Stat label="average session" value={watchTime(recap.average_seconds)} />}
+            {recap.longest_streak_days > 1 && <Stat label="day streak (best)" value={recap.longest_streak_days} />}
+            {recap.movies_seconds > 0 && <Stat label="in movies" value={watchTime(recap.movies_seconds)} />}
+            {recap.episodes_seconds > 0 && <Stat label="in episodes" value={watchTime(recap.episodes_seconds)} />}
           </div>
+          {(recap.active_month || recap.active_weekday) && (
+            <div className="flex flex-wrap gap-2">
+              {recap.active_month && <Stat label="most active month" value={recap.active_month} />}
+              {recap.active_weekday && <Stat label="most active day" value={recap.active_weekday} />}
+            </div>
+          )}
+          {recap.personality.length > 0 && (
+            <section className="rounded-xl border border-[var(--mf-line)] bg-[var(--mf-panel)] p-4">
+              <h3 className="text-sm font-semibold text-[var(--mf-text)]">Your viewing personality</h3>
+              <div className="mt-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                {recap.personality.map((line) => (
+                  <div key={line.label} className="rounded-lg border border-[var(--mf-line)] bg-[var(--mf-panel-2)] px-3 py-2">
+                    <div className="text-[10px] uppercase tracking-widest text-[var(--mf-text-4)]">{line.label}</div>
+                    <div className="mt-0.5 text-xs text-[var(--mf-text)]">{line.value}</div>
+                  </div>
+                ))}
+              </div>
+            </section>
+          )}
+          {recap.top_titles.length > 0 && (
+            <RecapCounts title="Top titles" rows={recap.top_titles.map((t) => ({ label: t.title, seconds: t.seconds, detail: `${t.sessions} ${t.sessions === 1 ? "session" : "sessions"}` }))} />
+          )}
+          {recap.top_genres.length > 0 && (
+            <RecapCounts title="Most-watched genres" rows={recap.top_genres.map((g) => ({ label: g.label, seconds: g.seconds }))} />
+          )}
+          {recap.top_cast.length > 0 && (
+            <RecapCounts title="Most-watched actors" rows={recap.top_cast.map((g) => ({ label: g.label, seconds: g.seconds }))} />
+          )}
+          {recap.top_directors.length > 0 && (
+            <RecapCounts title="Most-watched directors" rows={recap.top_directors.map((g) => ({ label: g.label, seconds: g.seconds }))} />
+          )}
           <RecapBars title="By year" buckets={recap.years} labelOf={(l) => l} />
           <RecapBars title="By month" buckets={recap.months} labelOf={monthLabel} />
+          {recap.top_genres.length === 0 && (
+            <p className="text-[11px] text-[var(--mf-text-4)]">
+              Update title details in Settings to see your top genres, actors and directors here.
+            </p>
+          )}
         </>
       )}
     </div>
@@ -3023,11 +3349,23 @@ function SettingsPage({
   onLook,
   db,
   dbError,
+  profiles,
+  onSwitchProfile,
+  onNewProfile,
+  onRenameProfile,
+  onDeleteProfile,
+  onStyleProfile,
 }: {
   look: Appearance;
   onLook: (next: Appearance) => void;
   db: DbStatus | null;
   dbError: string | null;
+  profiles: Profile[];
+  onSwitchProfile: (id: number) => void;
+  onNewProfile: () => void;
+  onRenameProfile: (id: number, name: string) => void;
+  onDeleteProfile: (id: number) => void;
+  onStyleProfile: (id: number, accent: string, avatar: string) => void;
 }) {
   const [tmdbSet, setTmdbSet] = useState(false);
   const [keyInput, setKeyInput] = useState("");
@@ -3039,6 +3377,8 @@ function SettingsPage({
   const [offline, setOffline] = useState<ArtworkStatus | null>(null);
   const [offlineMsg, setOfflineMsg] = useState<string | null>(null);
   const [offlineBusy, setOfflineBusy] = useState(false);
+  const [editingProfile, setEditingProfile] = useState<number | null>(null);
+  const [draftName, setDraftName] = useState("");
 
   const refreshOffline = useCallback(() => {
     invoke<ArtworkStatus>("artwork_status")
@@ -3231,6 +3571,70 @@ function SettingsPage({
         )}
       </section>
       <section className="rounded-xl border border-[var(--mf-line)] bg-[var(--mf-panel)] p-4">
+        <div className="flex items-center justify-between gap-3">
+          <h3 className="text-sm font-semibold text-[var(--mf-text)]">Profiles</h3>
+          <button className="mf-btn-icon" onClick={onNewProfile}><Icon name="plus" size={14} /> New profile</button>
+        </div>
+        <p className="mf-subtle mt-1">
+          Each profile has its own library folders, watch history and My List. A new profile starts empty until you scan a folder while it is active.
+        </p>
+        <div className="mt-3 space-y-2">
+          {profiles.map((profile) => (
+            <div key={profile.id} className="flex flex-wrap items-center gap-2 rounded-lg border border-[var(--mf-line)] bg-[var(--mf-panel-2)] px-3 py-2">
+              <span
+                className="grid h-9 w-9 shrink-0 place-items-center rounded-full text-xs font-bold text-[#07080f]"
+                style={{ background: profile.accent ?? "#7aa2ff" }}
+              >
+                {(profile.avatar ?? profile.name).slice(0, 1).toUpperCase()}
+              </span>
+              {editingProfile === profile.id ? (
+                <>
+                  <input
+                    className="mf-input min-w-0 flex-1"
+                    value={draftName}
+                    onChange={(e) => setDraftName(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        onRenameProfile(profile.id, draftName);
+                        setEditingProfile(null);
+                      }
+                    }}
+                  />
+                  <button className="mf-btn-icon" onClick={() => { onRenameProfile(profile.id, draftName); setEditingProfile(null); }}>Save</button>
+                </>
+              ) : (
+                <span className="min-w-0 flex-1 truncate text-xs text-[var(--mf-text)]">
+                  {profile.name}{profile.active ? " · active" : ""}
+                </span>
+              )}
+              <div className="flex flex-wrap gap-1">
+                {["#7aa2ff", "#a78bfa", "#34d399", "#f59e0b", "#fb7185"].map((color) => (
+                  <button
+                    key={color}
+                    title={`Profile colour ${color}`}
+                    onClick={() => onStyleProfile(profile.id, color, profile.name.slice(0, 1).toUpperCase())}
+                    className="h-6 w-6 rounded-full border-2 border-transparent hover:border-white/70"
+                    style={{ background: color }}
+                  />
+                ))}
+              </div>
+              {!profile.active && (
+                <button className="mf-btn-icon" onClick={() => onSwitchProfile(profile.id)}>Switch</button>
+              )}
+              <button
+                className="mf-btn-icon"
+                onClick={() => { setEditingProfile(profile.id); setDraftName(profile.name); }}
+              >
+                Rename
+              </button>
+              {profiles.length > 1 && !profile.active && (
+                <button className="mf-btn-icon !border-red-400/50 !text-red-400" onClick={() => onDeleteProfile(profile.id)}>Delete</button>
+              )}
+            </div>
+          ))}
+        </div>
+      </section>
+      <section className="rounded-xl border border-[var(--mf-line)] bg-[var(--mf-panel)] p-4">
         <h3 className="text-sm font-semibold text-[var(--mf-text)]">Look</h3>
         <div className="mt-3 flex flex-wrap items-center gap-3">
           <label className="text-xs text-[var(--mf-text-3)]" htmlFor="theme">
@@ -3299,6 +3703,9 @@ function SettingsPage({
         </p>
       </section>
 
+      <EnrichPanel />
+      <HealthPanel />
+
       <section className="rounded-xl border border-[var(--mf-line)] bg-[var(--mf-panel)] p-4">
         <h3 className="text-sm font-semibold text-[var(--mf-text)]">Storage</h3>
         <p className="mt-2 break-all font-mono text-[11px] text-[var(--mf-text-3)]">
@@ -3319,6 +3726,7 @@ function CategoryPage({
   onOpenSeries,
   onInfo,
   onAddFolder,
+  onDetails,
 }: {
   kind: "movies" | "series";
   profileId: number | null;
@@ -3327,11 +3735,15 @@ function CategoryPage({
   onOpenSeries: (title: string, focus: number | null) => void;
   onInfo: (path: string) => void;
   onAddFolder: () => void;
+  onDetails: (path: string) => void;
 }) {
   const [view, setView] = useState<LibraryOverview | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   const [sort, setSort] = useState<"title" | "year" | "added">("title");
+  const [genre, setGenre] = useState("");
+  const [decade, setDecade] = useState(0);
+  const [minRating, setMinRating] = useState(0);
 
   useEffect(() => {
     setError(null);
@@ -3343,10 +3755,30 @@ function CategoryPage({
   const entries = view?.entries ?? [];
   const needle = query.trim().toLowerCase();
   const matchesText = (text: string) => !needle || text.toLowerCase().includes(needle);
+  const genres = [...new Set(entries.flatMap((e) => e.details?.genres ?? []))].sort((a, b) => a.localeCompare(b));
+  const decades = [...new Set(
+    entries
+      .map((e) => e.meta_year ?? e.year)
+      .filter((y): y is number => y != null)
+      .map((y) => Math.floor(y / 10) * 10)
+  )].sort((a, b) => b - a);
+  const passFilters = (details: TitleDetails | null | undefined, year: number | null) => {
+    if (genre && !(details?.genres ?? []).some((g) => g.toLowerCase() === genre.toLowerCase())) return false;
+    if (decade && (year == null || Math.floor(year / 10) * 10 !== decade)) return false;
+    if (minRating > 0 && (details?.rating ?? 0) < minRating) return false;
+    return true;
+  };
+  const filtersOn = Boolean(genre) || decade > 0 || minRating > 0;
+  const clearFilters = () => {
+    setGenre("");
+    setDecade(0);
+    setMinRating(0);
+  };
 
   const movies = entries
     .filter((e) => e.kind === "movie")
-    .filter((e) => matchesText(`${e.meta_title ?? e.title} ${e.relative_path}`))
+    .filter((e) => matchesText(entryText(e)))
+    .filter((e) => passFilters(e.details, e.meta_year ?? e.year))
     .slice()
     .sort((a, b) => {
       if (sort === "year") return (b.meta_year ?? b.year ?? 0) - (a.meta_year ?? a.year ?? 0);
@@ -3357,7 +3789,8 @@ function CategoryPage({
     });
 
   const shows = buildSeries(entries)
-    .filter((g) => matchesText(g.title) || g.entries.some((e) => matchesText(e.relative_path)))
+    .filter((g) => matchesText(g.title) || g.entries.some((e) => matchesText(entryText(e))))
+    .filter((g) => passFilters(g.entries.find((e) => e.details)?.details, g.year))
     .slice()
     .sort((a, b) => {
       if (sort === "year") return (b.year ?? 0) - (a.year ?? 0);
@@ -3395,20 +3828,63 @@ function CategoryPage({
           <option value="year">Year (newest)</option>
           <option value="added">Recently added</option>
         </select>
+        <select
+          value={genre}
+          onChange={(e) => setGenre(e.target.value)}
+          title="Filter by genre"
+          className="rounded-lg border border-[var(--mf-line)] bg-[var(--mf-panel)] px-2 py-2 text-xs text-[var(--mf-text-2)] outline-none"
+        >
+          <option value="">All genres</option>
+          {genres.map((g) => (
+            <option key={g} value={g}>{g}</option>
+          ))}
+        </select>
+        <select
+          value={decade}
+          onChange={(e) => setDecade(Number(e.target.value))}
+          title="Filter by release decade"
+          className="rounded-lg border border-[var(--mf-line)] bg-[var(--mf-panel)] px-2 py-2 text-xs text-[var(--mf-text-2)] outline-none"
+        >
+          <option value={0}>Any year</option>
+          {decades.map((d) => (
+            <option key={d} value={d}>{d}s</option>
+          ))}
+        </select>
+        <select
+          value={minRating}
+          onChange={(e) => setMinRating(Number(e.target.value))}
+          title="Filter by rating"
+          className="rounded-lg border border-[var(--mf-line)] bg-[var(--mf-panel)] px-2 py-2 text-xs text-[var(--mf-text-2)] outline-none"
+        >
+          <option value={0}>Any rating</option>
+          <option value={7}>7.0+</option>
+          <option value={8}>8.0+</option>
+        </select>
+        {filtersOn && (
+          <button className="mf-btn-icon" onClick={clearFilters}>Clear filters</button>
+        )}
         <span className="text-[11px] text-[var(--mf-text-4)]">{count} shown</span>
       </div>
       {error && <p className="text-xs text-red-400">{error}</p>}
       {!view && !error && <p className="mf-subtle text-xs">Loading…</p>}
       {view && count === 0 && (
         <EmptyState
-          title={needle ? `No ${heading.toLowerCase()} match “${query}”.` : `No ${heading.toLowerCase()} yet.`}
+          title={
+            needle || filtersOn
+              ? `No ${heading.toLowerCase()} match these filters.`
+              : `No ${heading.toLowerCase()} yet.`
+          }
           note={
-            needle
-              ? "Try fewer words, or search a file name."
+            needle || filtersOn
+              ? "Try fewer words, clear a filter, or update title details in Settings so search covers genres, cast and crew."
               : "Add a folder with your video files, then scan it in Settings."
           }
-          action={needle ? undefined : "Add a folder"}
-          onAction={needle ? undefined : onAddFolder}
+          action={needle || filtersOn ? "Clear search and filters" : "Add a folder"}
+          onAction={
+            needle || filtersOn
+              ? () => { setQuery(""); clearFilters(); }
+              : onAddFolder
+          }
         />
       )}
       {kind === "series" && shows.length > 0 && (
@@ -3426,7 +3902,7 @@ function CategoryPage({
       {kind === "movies" && movies.length > 0 && (
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
           {movies.map((e) => (
-            <EntryCard key={e.id} entry={e} onPlay={onPlay} onInfo={onInfo} />
+            <EntryCard key={e.id} entry={e} onPlay={onPlay} onInfo={onInfo} onDetails={(item) => onDetails(item.path)} />
           ))}
         </div>
       )}
@@ -3447,12 +3923,14 @@ function Shell() {
   const [refreshKey, setRefreshKey] = useState(0);
   const [pendingInfo, setPendingInfo] = useState<string | null>(null);
   const [series, setSeries] = useState<{ title: string; focus: number | null } | null>(null);
+  const [moviePath, setMoviePath] = useState<string | null>(null);
   const [onboarding, setOnboarding] = useState<boolean | null>(null);
   const [library, setLibrary] = useState<LibraryOverview | null>(null);
   const [showKeys, setShowKeys] = useState(false);
 
   const openPlayer = useCallback((path: string, start: number) => {
     setSeries(null);
+    setMoviePath(null);
     setPlay({ path, start });
   }, []);
 
@@ -3529,6 +4007,7 @@ function Shell() {
     window.location.hash = `#/${next}`;
     setPage(next);
     setSeries(null);
+    setMoviePath(null);
     if (next === "library") setLibTab("all");
   }
 
@@ -3536,12 +4015,14 @@ function Shell() {
     setLibTab(tab);
     setPage("library");
     setSeries(null);
+    setMoviePath(null);
     window.location.hash = "#/library";
   }
 
   function openSeries(title: string, focus: number | null) {
     window.location.hash = "#/library";
     setPage("library");
+    setMoviePath(null);
     setSeries({ title, focus });
   }
 
@@ -3565,6 +4046,28 @@ function Shell() {
   async function newProfile() {
     try {
       await invoke<Profile>("profile_create", { name: `Profile ${profiles.length + 1}` });
+      await loadProfiles();
+    } catch (e) { setError(String(e)); }
+  }
+
+  async function renameProfile(id: number, name: string) {
+    try {
+      await invoke("profile_rename", { id, name });
+      await loadProfiles();
+    } catch (e) { setError(String(e)); }
+  }
+
+  async function deleteProfile(id: number) {
+    try {
+      await invoke("profile_delete", { id });
+      await loadProfiles();
+      void loadLibrary();
+    } catch (e) { setError(String(e)); }
+  }
+
+  async function styleProfile(id: number, accent: string, avatar: string) {
+    try {
+      await invoke("profile_set_style", { id, accent, avatar });
       await loadProfiles();
     } catch (e) { setError(String(e)); }
   }
@@ -3627,7 +4130,7 @@ function Shell() {
         onDone={() => {
           void loadProfiles().then(() => {
             setOnboarding(false);
-            go("library");
+            go("home");
           });
         }}
       />
@@ -3683,9 +4186,23 @@ function Shell() {
           onBack={() => setSeries(null)}
           onPlay={openPlayer}
           onInfo={(path) => { setSeries(null); setPendingInfo(path); }}
+          onOpenSeries={(key) => setSeries({ title: key, focus: null })}
+          onOpenMovie={(path) => { setSeries(null); setMoviePath(path); }}
         />
       )}
-      {!series && page === "movies" && (
+      {!series && moviePath && (
+        <MovieDetail
+          path={moviePath}
+          profileId={activeId}
+          version={playCount + refreshKey}
+          onBack={() => setMoviePath(null)}
+          onPlay={openPlayer}
+          onInfo={(path) => setPendingInfo(path)}
+          onOpenSeries={(key) => { setMoviePath(null); setSeries({ title: key, focus: null }); }}
+          onOpenMovie={(path) => setMoviePath(path)}
+        />
+      )}
+      {!series && !moviePath && page === "movies" && (
         <CategoryPage
           kind="movies"
           profileId={activeId}
@@ -3694,9 +4211,10 @@ function Shell() {
           onOpenSeries={openSeries}
           onInfo={(path) => setPendingInfo(path)}
           onAddFolder={() => void addFolder()}
+          onDetails={(path) => setMoviePath(path)}
         />
       )}
-      {!series && page === "series" && (
+      {!series && !moviePath && page === "series" && (
         <CategoryPage
           kind="series"
           profileId={activeId}
@@ -3705,9 +4223,10 @@ function Shell() {
           onOpenSeries={openSeries}
           onInfo={(path) => setPendingInfo(path)}
           onAddFolder={() => void addFolder()}
+          onDetails={(path) => setMoviePath(path)}
         />
       )}
-      {!series && page === "library" && (
+      {!series && !moviePath && page === "library" && (
         <Library
           db={db}
           dbError={error}
@@ -3717,13 +4236,12 @@ function Shell() {
           refreshKey={refreshKey}
           tab={libTab}
           onTab={setLibTab}
-          infoPath={pendingInfo}
-          onInfoHandled={() => setPendingInfo(null)}
+          onInfo={(path) => setPendingInfo(path)}
           onGo={go}
           onOpenSeries={openSeries}
         />
       )}
-      {!series && page === "home" && (
+      {!series && !moviePath && page === "home" && (
         <HomePage
           profileId={activeId}
           onPlay={openPlayer}
@@ -3733,11 +4251,34 @@ function Shell() {
           onOpenSeries={openSeries}
         />
       )}
-      {!series && page === "history" && <HistoryPage profileId={activeId} onPlay={openPlayer} onGo={go} />}
-      {!series && page === "list" && <MyListPage profileId={activeId} onPlay={openPlayer} onGo={go} />}
-      {!series && page === "recap" && <RecapPage profileId={activeId} onGo={go} />}
-      {!series && page === "settings" && <SettingsPage look={look} onLook={saveLook} db={db} dbError={error} />}
+      {!series && !moviePath && page === "history" && <HistoryPage profileId={activeId} onPlay={openPlayer} onGo={go} />}
+      {!series && !moviePath && page === "list" && <MyListPage profileId={activeId} onPlay={openPlayer} onGo={go} />}
+      {!series && !moviePath && page === "recap" && <RecapPage profileId={activeId} onGo={go} />}
+      {!series && !moviePath && page === "settings" && (
+        <SettingsPage
+          look={look}
+          onLook={saveLook}
+          db={db}
+          dbError={error}
+          profiles={profiles}
+          onSwitchProfile={(id) => void switchProfile(id)}
+          onNewProfile={() => void newProfile()}
+          onRenameProfile={(id, name) => void renameProfile(id, name)}
+          onDeleteProfile={(id) => void deleteProfile(id)}
+          onStyleProfile={(id, accent, avatar) => void styleProfile(id, accent, avatar)}
+        />
+      )}
 
+      {pendingInfo && (
+        <MetadataDialog
+          path={pendingInfo}
+          onClose={() => setPendingInfo(null)}
+          onChanged={() => {
+            void loadLibrary();
+            setRefreshKey((n) => n + 1);
+          }}
+        />
+      )}
       {showKeys && (
         <div className="mf-modal-backdrop" onClick={() => setShowKeys(false)}>
           <div className="mf-modal max-w-xl p-5" onClick={(e) => e.stopPropagation()}>
@@ -3755,8 +4296,7 @@ function Shell() {
                 ["S", "Save screenshot"], ["T", "Cycle speed"],
                 ["[ / ]", "Slower / faster"], ["Z / Shift+Z", "Subtitle delay"],
                 ["PgUp / PgDn", "Next / previous chapter"], ["0–9", "Jump to 0–90%"],
-                ["N / P", "Next / previous episode"], ["E / I", "Episodes / media info"],
-                ["W", "Mini player"], ["Esc", "Close player"],
+                ["N / P", "Next / previous episode"], ["E / I", "Episodes / media info"], ["Esc", "Close player"],
               ].map(([key, what]) => (
                 <div key={key} className="flex items-center gap-2"><kbd>{key}</kbd><span>{what}</span></div>
               ))}
