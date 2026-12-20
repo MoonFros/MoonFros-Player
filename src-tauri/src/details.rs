@@ -76,7 +76,7 @@ fn fetch_anilist_details(provider_id: &str) -> Result<TitleDetails, String> {
         .trim()
         .parse()
         .map_err(|_| "AniList id is not a number".to_string())?;
-    let query = "query ($id: Int) { Media(id: $id, type: ANIME) { id genres tags { name isGeneralSpoiler isMediaSpoiler } averageScore duration format status episodes seasonYear countryOfOrigin startDate { year month day } studios { edges { isMain node { name } } } characters(sort: [RELEVANCE, ID], perPage: 12) { edges { role node { name { full native } } } } staff(sort: [RELEVANCE, ID], perPage: 12) { edges { role node { name { full } } } } } }";
+    let query = "query ($id: Int) { Media(id: $id, type: ANIME) { id genres tags { name isGeneralSpoiler isMediaSpoiler } averageScore duration format status episodes seasonYear countryOfOrigin startDate { year month day } studios { edges { isMain node { name } } } characters(sort: [RELEVANCE, ID], perPage: 12) { edges { role node { name { full native } image { large } } } } staff(sort: [RELEVANCE, ID], perPage: 12) { edges { role node { name { full } } } } } }";
     let payload = serde_json::json!({ "query": query, "variables": { "id": id } });
     let response = ureq::post("https://graphql.anilist.co")
         .timeout(Duration::from_secs(20))

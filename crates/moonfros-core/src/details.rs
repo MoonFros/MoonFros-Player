@@ -7,12 +7,25 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// One cast or character card: the person, the role and an optional picture.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct CastMember {
+    pub name: String,
+    pub character: Option<String>,
+    pub photo: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct TitleDetails {
     pub genres: Vec<String>,
     pub keywords: Vec<String>,
     pub cast: Vec<String>,
+    /// Cast cards with role names and provider photos, when the provider has them.
+    pub cast_details: Vec<CastMember>,
+    pub tagline: Option<String>,
+    pub original_title: Option<String>,
     pub directors: Vec<String>,
     pub writers: Vec<String>,
     pub studios: Vec<String>,
@@ -100,25 +113,46 @@ pub fn parse_tmdb(media_type: &str, json: &Value) -> TitleDetails {
     };
     let keywords = clean_list(names(json, kw_pointer), 12);
 
-    let cast: Vec<String> = json
+    let mut people: Vec<(i64, CastMember)> = json
         .pointer("/credits/cast")
         .and_then(|c| c.as_array())
         .map(|arr| {
-            let mut people: Vec<(i64, String)> = arr
-                .iter()
+            arr.iter()
                 .filter_map(|p| {
                     let name = p.get("name").and_then(|n| n.as_str())?.trim().to_string();
                     if name.is_empty() {
                         return None;
                     }
                     let order = p.get("order").and_then(|o| o.as_i64()).unwrap_or(999);
-                    Some((order, name))
+                    let character = p
+                        .get("character")
+                        .and_then(|c| c.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let photo = p
+                        .get("profile_path")
+                        .and_then(|x| x.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(|path| format!("https://image.tmdb.org/t/p/w185{path}"));
+                    Some((order, CastMember { name, character, photo }))
                 })
-                .collect();
-            people.sort_by_key(|(order, _)| *order);
-            people.into_iter().map(|(_, name)| name).collect()
+                .collect()
         })
         .unwrap_or_default();
+    people.sort_by_key(|(order, _)| *order);
+    let people: Vec<CastMember> = people.into_iter().map(|(_, m)| m).collect();
+    let cast: Vec<String> = people.iter().map(|m| m.name.clone()).collect();
+    let mut cast_details: Vec<CastMember> = Vec::new();
+    for member in people {
+        if cast_details.iter().any(|x| x.name.eq_ignore_ascii_case(&member.name)) {
+            continue;
+        }
+        cast_details.push(member);
+        if cast_details.len() >= 12 {
+            break;
+        }
+    }
 
     let mut directors: Vec<String> = Vec::new();
     let mut writers: Vec<String> = Vec::new();
@@ -185,6 +219,9 @@ pub fn parse_tmdb(media_type: &str, json: &Value) -> TitleDetails {
         genres,
         keywords,
         cast: clean_list(cast, 10),
+        cast_details,
+        tagline: text(json, "/tagline"),
+        original_title: text(json, "/original_title"),
         directors: clean_list(directors, 4),
         writers: clean_list(writers, 6),
         studios: clean_list(studios, 6),
@@ -228,24 +265,54 @@ pub fn parse_anilist(media: &Value) -> TitleDetails {
             .unwrap_or_default(),
         12,
     );
+    let mut cast_details: Vec<CastMember> = Vec::new();
+    if let Some(edges) = media.pointer("/characters/edges").and_then(|e| e.as_array()) {
+        for edge in edges {
+            let Some(n) = edge.pointer("/node/name") else {
+                continue;
+            };
+            let Some(full) = n
+                .get("full")
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| n.get("native").and_then(|x| x.as_str()))
+            else {
+                continue;
+            };
+            if cast_details.iter().any(|x| x.name.eq_ignore_ascii_case(full)) {
+                continue;
+            }
+            let character = edge
+                .get("role")
+                .and_then(|r| r.as_str())
+                .map(|r| match r.to_ascii_uppercase().as_str() {
+                    "MAIN" => "Main".to_string(),
+                    "SUPPORTING" => "Supporting".to_string(),
+                    other => {
+                        let lower = other.to_lowercase();
+                        let mut chars = lower.chars();
+                        match chars.next() {
+                            Some(first) => first.to_ascii_uppercase().to_string() + chars.as_str(),
+                            None => String::new(),
+                        }
+                    }
+                });
+            let photo = edge
+                .pointer("/node/image/large")
+                .and_then(|x| x.as_str())
+                .map(str::to_string);
+            cast_details.push(CastMember {
+                name: full.to_string(),
+                character,
+                photo,
+            });
+            if cast_details.len() >= 12 {
+                break;
+            }
+        }
+    }
     let cast = clean_list(
-        media
-            .pointer("/characters/edges")
-            .and_then(|e| e.as_array())
-            .map(|a| {
-                a.iter()
-                    .filter_map(|e| {
-                        let n = e.pointer("/node/name")?;
-                        let full = n
-                            .get("full")
-                            .and_then(|x| x.as_str())
-                            .filter(|s| !s.trim().is_empty())
-                            .or_else(|| n.get("native").and_then(|x| x.as_str()))?;
-                        Some(full.to_string())
-                    })
-                    .collect()
-            })
-            .unwrap_or_default(),
+        cast_details.iter().map(|m| m.name.clone()).collect(),
         10,
     );
 
@@ -310,6 +377,9 @@ pub fn parse_anilist(media: &Value) -> TitleDetails {
         genres,
         keywords,
         cast,
+        cast_details,
+        tagline: None,
+        original_title: None,
         directors: clean_list(directors, 4),
         writers: clean_list(writers, 6),
         studios: clean_list(studios, 6),
@@ -340,10 +410,12 @@ mod tests {
         let json = json!({
             "genres": [{"name": "Action"}, {"name": "Science Fiction"}],
             "keywords": {"keywords": [{"name": "future"}, {"name": "artificial intelligence"}]},
+            "tagline": "Welcome to the real world.",
+            "original_title": "Original Name",
             "credits": {
                 "cast": [
-                    {"name": "Second Actor", "order": 1},
-                    {"name": "First Actor", "order": 0}
+                    {"name": "Second Actor", "order": 1, "character": "Sidekick", "profile_path": "/two.jpg"},
+                    {"name": "First Actor", "order": 0, "character": "Hero", "profile_path": "/one.jpg"}
                 ],
                 "crew": [
                     {"name": "A Director", "job": "Director", "department": "Directing"},
@@ -364,6 +436,12 @@ mod tests {
         assert_eq!(d.genres, vec!["Action", "Science Fiction"]);
         assert_eq!(d.keywords, vec!["future", "artificial intelligence"]);
         assert_eq!(d.cast, vec!["First Actor", "Second Actor"]);
+        assert_eq!(d.cast_details.len(), 2);
+        assert_eq!(d.cast_details[0].name, "First Actor");
+        assert_eq!(d.cast_details[0].character.as_deref(), Some("Hero"));
+        assert_eq!(d.cast_details[0].photo.as_deref(), Some("https://image.tmdb.org/t/p/w185/one.jpg"));
+        assert_eq!(d.tagline.as_deref(), Some("Welcome to the real world."));
+        assert_eq!(d.original_title.as_deref(), Some("Original Name"));
         assert_eq!(d.directors, vec!["A Director"]);
         assert_eq!(d.writers, vec!["A Writer"]);
         assert_eq!(d.studios, vec!["Studio One"]);
@@ -409,8 +487,8 @@ mod tests {
                 {"name": "Hidden Twist", "isGeneralSpoiler": false, "isMediaSpoiler": true}
             ],
             "characters": {"edges": [
-                {"node": {"name": {"full": "Hero"}}},
-                {"node": {"name": {"full": "Mage"}}}
+                {"role": "MAIN", "node": {"name": {"full": "Hero"}, "image": {"large": "https://img/hero.jpg"}}},
+                {"role": "SUPPORTING", "node": {"name": {"full": "Mage"}}}
             ]},
             "staff": {"edges": [
                 {"role": "Director", "node": {"name": {"full": "A Director"}}},
@@ -432,6 +510,10 @@ mod tests {
         assert_eq!(d.genres, vec!["Fantasy", "Adventure"]);
         assert_eq!(d.keywords, vec!["Magic"]);
         assert_eq!(d.cast, vec!["Hero", "Mage"]);
+        assert_eq!(d.cast_details[0].name, "Hero");
+        assert_eq!(d.cast_details[0].character.as_deref(), Some("Main"));
+        assert_eq!(d.cast_details[0].photo.as_deref(), Some("https://img/hero.jpg"));
+        assert_eq!(d.cast_details[1].name, "Mage");
         assert_eq!(d.directors, vec!["A Director"]);
         assert_eq!(d.writers, vec!["A Writer"]);
         assert_eq!(d.studios, vec!["Studio One"]);

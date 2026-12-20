@@ -1036,6 +1036,10 @@ pub struct Recap {
     pub average_seconds: i64,
     pub active_month: Option<String>,
     pub active_weekday: Option<String>,
+    /// Watch time by weekday, Monday first.
+    pub weekdays: Vec<RecapBucket>,
+    /// Watch time by hour of the day, 00 to 23.
+    pub hours: Vec<RecapBucket>,
     pub longest_streak_days: i64,
     pub top_genres: Vec<RecapCount>,
     pub top_cast: Vec<RecapCount>,
@@ -1176,7 +1180,15 @@ pub(crate) fn recap(conn: &Connection) -> Result<Recap, String> {
     let years = buckets(conn, profile_id, "%Y")?;
 
     // One pass over the profile's sessions with the title each one belongs to.
-    let sessions: Vec<(i64, String, String, String, Option<String>, Option<String>)> = {
+    let sessions: Vec<(
+        i64,
+        String,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    )> = {
         let mut stmt = conn
             .prepare(
                 "SELECT MAX(ws.seconds_watched, 0), ws.started_at,
@@ -1184,7 +1196,8 @@ pub(crate) fn recap(conn: &Connection) -> Result<Recap, String> {
                         COALESCE(NULLIF(im.title, ''), NULLIF(sh.title, ''), NULLIF(mi.title, ''),
                                  NULLIF(mi.parsed_title, ''), 'Untitled'),
                         sh.details_json,
-                        strftime('%w', ws.started_at)
+                        strftime('%w', ws.started_at),
+                        strftime('%H', ws.started_at)
                  FROM watch_sessions ws
                  JOIN media_items mi ON mi.id = ws.media_item_id
                  LEFT JOIN shows sh ON sh.id = mi.show_id
@@ -1194,7 +1207,15 @@ pub(crate) fn recap(conn: &Connection) -> Result<Recap, String> {
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map(params![profile_id], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
             })
             .map_err(|e| e.to_string())?;
         rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
@@ -1205,6 +1226,9 @@ pub(crate) fn recap(conn: &Connection) -> Result<Recap, String> {
     let mut movies_sessions = 0i64;
     let mut episodes_sessions = 0i64;
     let mut weekday_seconds = [0i64; 7];
+    let mut weekday_sessions = [0i64; 7];
+    let mut hour_seconds = [0i64; 24];
+    let mut hour_sessions = [0i64; 24];
     let mut decade_seconds: std::collections::HashMap<i64, i64> = std::collections::HashMap::new();
     let mut day_marks: Vec<i64> = Vec::new();
     let mut genres: CounterMap = CounterMap::new();
@@ -1214,7 +1238,7 @@ pub(crate) fn recap(conn: &Connection) -> Result<Recap, String> {
     let mut details_cache: std::collections::HashMap<String, moonfros_core::TitleDetails> =
         std::collections::HashMap::new();
 
-    for (seconds, started_at, kind, title, details_json, weekday) in &sessions {
+    for (seconds, started_at, kind, title, details_json, weekday, hour) in &sessions {
         let seconds = (*seconds).max(0);
         if kind == "movie" {
             movies_seconds += seconds;
@@ -1226,6 +1250,13 @@ pub(crate) fn recap(conn: &Connection) -> Result<Recap, String> {
         if let Some(w) = weekday.as_deref().and_then(|w| w.parse::<usize>().ok()) {
             if w < 7 {
                 weekday_seconds[w] += seconds;
+                weekday_sessions[w] += 1;
+            }
+        }
+        if let Some(h) = hour.as_deref().and_then(|h| h.parse::<usize>().ok()) {
+            if h < 24 {
+                hour_seconds[h] += seconds;
+                hour_sessions[h] += 1;
             }
         }
         if let Some(day) = day_number(started_at.get(..10).unwrap_or("")) {
@@ -1299,6 +1330,25 @@ pub(crate) fn recap(conn: &Connection) -> Result<Recap, String> {
     });
     top_titles.truncate(10);
 
+    // Monday-first weekday list, then the 24 hours of the day.
+    let weekdays: Vec<RecapBucket> = (0..7)
+        .map(|i| {
+            let sunday_based = (i + 1) % 7;
+            RecapBucket {
+                label: WEEKDAYS[sunday_based].to_string(),
+                seconds: weekday_seconds[sunday_based],
+                sessions: weekday_sessions[sunday_based],
+            }
+        })
+        .collect();
+    let hours: Vec<RecapBucket> = (0..24)
+        .map(|h| RecapBucket {
+            label: format!("{h:02}"),
+            seconds: hour_seconds[h],
+            sessions: hour_sessions[h],
+        })
+        .collect();
+
     let top_genres = top_counts(&genres, 5);
     let top_cast = top_counts(&cast, 5);
     let top_directors = top_counts(&directors, 5);
@@ -1363,6 +1413,8 @@ pub(crate) fn recap(conn: &Connection) -> Result<Recap, String> {
         average_seconds,
         active_month,
         active_weekday,
+        weekdays,
+        hours,
         longest_streak_days: longest_streak,
         top_genres,
         top_cast,

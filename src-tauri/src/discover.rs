@@ -719,6 +719,11 @@ pub fn uitest_seed_details(
                 "genres": ["Action", "Science Fiction"],
                 "keywords": ["dystopia", "artificial reality"],
                 "cast": ["Keanu Reeves", "Laurence Fishburne"],
+                "cast_details": [
+                    {"name": "Keanu Reeves", "character": "Neo", "photo": null},
+                    {"name": "Laurence Fishburne", "character": "Morpheus", "photo": null}
+                ],
+                "tagline": "Freedom is what you do with what's been done to you.",
                 "directors": ["Lana Wachowski"],
                 "studios": ["Warner Bros."],
                 "language": "en", "country": "US", "content_rating": "R",
