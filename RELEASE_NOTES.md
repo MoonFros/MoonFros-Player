@@ -1,3 +1,7 @@
+# MoonFros Player 1.2.2
+
+- Details page text is readable over bright artwork: a stronger dark wash behind the text, brighter overview, cast and crew lines, brighter genre pills and a light text shadow
+
 # MoonFros Player 1.2.1
 
 - Opening screen: tap anywhere to skip; the Skip button is gone
