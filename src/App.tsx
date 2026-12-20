@@ -667,7 +667,7 @@ function TitleMeta({ details }: { details?: TitleDetails | null }) {
   if (d.country) rows.push(["Country", d.country]);
   if (d.genres.length === 0 && rows.length === 0) return null;
   return (
-    <div className="mt-3 space-y-1.5">
+    <div className="mf-series-facts mt-3 space-y-1.5">
       {d.genres.length > 0 && (
         <div className="flex flex-wrap gap-1.5">
           {d.genres.map((g) => (
@@ -862,7 +862,7 @@ function SeriesPage({
             ].filter(Boolean).map((m) => <span key={m}>{m}</span>)}
           </div>
           {group.overview && (
-            <p className="mf-clamp-3 mt-3 max-w-2xl text-[13px] leading-relaxed text-[var(--mf-text-2)]">
+            <p className="mf-series-overview mf-clamp-3 mt-3 max-w-2xl text-[13px] leading-relaxed">
               {group.overview}
             </p>
           )}
@@ -1126,7 +1126,7 @@ function MovieDetail({
             {facts.map((m) => <span key={m}>{m}</span>)}
           </div>
           {entry.meta_overview && (
-            <p className="mf-clamp-3 mt-3 max-w-2xl text-[13px] leading-relaxed text-[var(--mf-text-2)]">
+            <p className="mf-series-overview mf-clamp-3 mt-3 max-w-2xl text-[13px] leading-relaxed">
               {entry.meta_overview}
             </p>
           )}
