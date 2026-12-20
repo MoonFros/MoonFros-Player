@@ -5,7 +5,8 @@ import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { artwork, useArtwork } from "./artwork";
 import { MetadataDialog } from "./MetadataDialog";
-import { EnrichPanel, HealthPanel } from "./Panels";
+import { EnrichPanel, HealthPanel, UpdatePanel, UpdatePopup, type UpdateInfo } from "./Panels";
+import { brand } from "./brand";
 import {
   Hero,
   Icon,
@@ -121,6 +122,8 @@ type Recap = {
   average_seconds: number;
   active_month: string | null;
   active_weekday: string | null;
+  weekdays: RecapBucket[];
+  hours: RecapBucket[];
   longest_streak_days: number;
   top_genres: RecapCount[];
   top_cast: RecapCount[];
@@ -129,10 +132,19 @@ type Recap = {
   personality: RecapLine[];
 };
 
+type CastMember = {
+  name: string;
+  character: string | null;
+  photo: string | null;
+};
+
 type TitleDetails = {
   genres: string[];
   keywords: string[];
   cast: string[];
+  cast_details?: CastMember[];
+  tagline?: string | null;
+  original_title?: string | null;
   directors: string[];
   writers: string[];
   studios: string[];
@@ -351,7 +363,11 @@ function EntryCard({
     : 0;
   return (
     <div className="mf-card mf-card-poster" title={entry.path}>
-      <button onClick={() => onPlay(entry.path, resume)} className="block h-full w-full text-left">
+      <button
+        onClick={() => (onDetails ? onDetails(entry) : onPlay(entry.path, resume))}
+        title={onDetails ? "Open details" : "Play"}
+        className="block h-full w-full text-left"
+      >
         <div className="mf-card-image">
           {poster ? (
             <img src={poster} alt="" loading="lazy" referrerPolicy="no-referrer" />
@@ -374,13 +390,22 @@ function EntryCard({
       </button>
       <div className="absolute right-2 top-2 z-10 flex gap-1">
         {onDetails && (
-          <button
-            onClick={() => onDetails(entry)}
-            title="Details"
-            className="rounded-md border border-white/25 bg-black/50 px-2 py-1 text-[10px] text-white/80 transition hover:bg-black/80"
-          >
-            Details
-          </button>
+          <>
+            <button
+              onClick={() => onPlay(entry.path, resume)}
+              title="Play now"
+              className="rounded-md border border-white/25 bg-black/50 px-2 py-1 text-[10px] text-white/80 transition hover:bg-black/80"
+            >
+              <Icon name="play" size={10} /> Play
+            </button>
+            <button
+              onClick={() => onDetails(entry)}
+              title="Details"
+              className="rounded-md border border-white/25 bg-black/50 px-2 py-1 text-[10px] text-white/80 transition hover:bg-black/80"
+            >
+              Details
+            </button>
+          </>
         )}
         <button
           onClick={() => onInfo(entry.path)}
@@ -569,6 +594,61 @@ function entryText(e: LibEntry): string {
   ]
     .filter(Boolean)
     .join(" ");
+}
+
+/// A row of round cast photos with role names, when details have them.
+function CastRow({ details }: { details?: TitleDetails | null }) {
+  const members = details?.cast_details ?? [];
+  if (members.length === 0) return null;
+  return (
+    <section>
+      <h2 className="text-base font-bold">
+        Cast <span className="text-[var(--mf-text-4)]">{members.length}</span>
+      </h2>
+      <div className="mf-cast-row">
+        {members.map((m) => (
+          <div
+            key={m.name}
+            className="mf-cast-card"
+            title={m.character ? `${m.name} as ${m.character}` : m.name}
+          >
+            <div className="mf-cast-photo">
+              {m.photo ? (
+                <img
+                  src={artwork(m.photo) ?? undefined}
+                  alt=""
+                  loading="lazy"
+                  referrerPolicy="no-referrer"
+                />
+              ) : (
+                <span>{m.name.slice(0, 1).toUpperCase()}</span>
+              )}
+            </div>
+            <div className="truncate text-[11px] font-semibold text-[var(--mf-text)]">{m.name}</div>
+            {m.character && (
+              <div className="truncate text-[10px] text-[var(--mf-text-3)]">{m.character}</div>
+            )}
+          </div>
+        ))}
+      </div>
+    </section>
+  );
+}
+
+/// Small label/value grid for title facts on a details page.
+function FactGrid({ rows }: { rows: [string, string][] }) {
+  const shown = rows.filter(([, value]) => value && value !== "—");
+  if (shown.length === 0) return null;
+  return (
+    <div className="mf-fact-grid">
+      {shown.map(([label, value]) => (
+        <div key={label} className="mf-fact">
+          <div className="mf-fact-label">{label}</div>
+          <div className="mf-fact-value">{value}</div>
+        </div>
+      ))}
+    </div>
+  );
 }
 
 /// Genres, cast and crew lines on a title details page.
@@ -767,6 +847,9 @@ function SeriesPage({
         <div className="flex min-w-0 flex-col justify-center">
           <div className="mf-eyebrow"><Icon name="spark" size={13} /> Series</div>
           <h1 className="mf-series-title mt-2">{group.title}</h1>
+          {details?.tagline && (
+            <p className="mt-1.5 text-xs italic text-[var(--mf-text-3)]">{details.tagline}</p>
+          )}
           <div className="mf-hero-meta">
             {[
               String(group.year ?? ""),
@@ -805,6 +888,25 @@ function SeriesPage({
           </div>
         </div>
       </section>
+
+      {details && (
+        <FactGrid
+          rows={[
+            ["First aired", details.first_air_date ?? ""],
+            ["Status", details.status ?? ""],
+            ["Network", details.network ?? ""],
+            ["Language", details.language ?? ""],
+            ["Country", details.country ?? ""],
+            ["Rated", details.content_rating ?? ""],
+            ["Seasons", details.seasons ? String(details.seasons) : ""],
+            ["Episodes", details.episodes ? String(details.episodes) : ""],
+            ["Studio", details.studios.slice(0, 3).join(", ")],
+            ["Anime format", details.anime_format ?? ""],
+          ]}
+        />
+      )}
+
+      <CastRow details={details} />
 
       <section>
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -905,6 +1007,8 @@ function MovieDetail({
   const [view, setView] = useState<LibraryOverview | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [similar, setSimilar] = useState<DiscoverItem[]>([]);
+  const [inList, setInList] = useState(false);
+  const [bookmarks, setBookmarks] = useState<Bookmark[]>([]);
   const entry = view?.entries.find((e) => e.path === path) ?? null;
   const entryId = entry?.id ?? null;
 
@@ -916,6 +1020,18 @@ function MovieDetail({
   }, [path, profileId, version]);
 
   useEffect(() => {
+    setInList(Boolean(entry?.in_list));
+  }, [entry?.in_list]);
+
+  useEffect(() => {
+    let cancelled = false;
+    invoke<Bookmark[]>("bookmarks_list", { path })
+      .then((list) => { if (!cancelled) setBookmarks(list); })
+      .catch(() => { if (!cancelled) setBookmarks([]); });
+    return () => { cancelled = true; };
+  }, [path, version]);
+
+  useEffect(() => {
     if (entryId == null) return;
     let cancelled = false;
     invoke<DiscoverItem[]>("similar_titles", { key: `m:${entryId}`, limit: 10 })
@@ -923,6 +1039,24 @@ function MovieDetail({
       .catch(() => { if (!cancelled) setSimilar([]); });
     return () => { cancelled = true; };
   }, [entryId]);
+
+  async function toggleList() {
+    try {
+      const added = await invoke<boolean>("my_list_toggle", { path });
+      setInList(added);
+    } catch {
+      /* keep the current state */
+    }
+  }
+
+  async function removeBookmark(id: number) {
+    try {
+      await invoke("bookmark_remove", { id });
+      setBookmarks((list) => list.filter((b) => b.id !== id));
+    } catch {
+      /* keep the current list */
+    }
+  }
 
   if (error) {
     return (
@@ -985,6 +1119,9 @@ function MovieDetail({
         <div className="flex min-w-0 flex-col justify-center">
           <div className="mf-eyebrow"><Icon name="spark" size={13} /> Movie</div>
           <h1 className="mf-series-title mt-2">{title}</h1>
+          {d?.tagline && (
+            <p className="mt-1.5 text-xs italic text-[var(--mf-text-3)]">{d.tagline}</p>
+          )}
           <div className="mf-hero-meta">
             {facts.map((m) => <span key={m}>{m}</span>)}
           </div>
@@ -1008,10 +1145,12 @@ function MovieDetail({
             <button className="mf-btn-primary" onClick={() => onPlay(entry.path, resume)}>
               <Icon name="play" size={17} /> {resume > 0 ? `Resume ${clock(resume)}` : "Play movie"}
             </button>
+            <button className="mf-btn-icon" onClick={() => void toggleList()}>
+              <Icon name={inList ? "check" : "plus"} size={15} /> {inList ? "In my list" : "My list"}
+            </button>
             <button className="mf-btn-icon" onClick={() => onInfo(entry.path)}>
               <Icon name="info" size={15} /> Info
             </button>
-            {entry.in_list && <span className="mf-badge">In my list</span>}
             {entry.watched && <span className="mf-badge">Watched</span>}
           </div>
           <div className="mt-4 space-y-1 font-mono text-[10px] text-[var(--mf-text-4)]">
@@ -1022,6 +1161,54 @@ function MovieDetail({
           </div>
         </div>
       </section>
+
+      {d && (
+        <FactGrid
+          rows={[
+            ["Released", d.first_air_date ?? ""],
+            ["Status", d.status ?? ""],
+            ["Language", d.language ?? ""],
+            ["Country", d.country ?? ""],
+            ["Rated", d.content_rating ?? ""],
+            ["Runtime", d.runtime ? `${d.runtime} min` : ""],
+            ["Rating", d.rating ? `★ ${d.rating.toFixed(1)}` : ""],
+            ["Studio", d.studios.slice(0, 3).join(", ")],
+            ["Director", d.directors.join(", ")],
+            ["Writer", d.writers.slice(0, 3).join(", ")],
+          ]}
+        />
+      )}
+
+      <CastRow details={d} />
+
+      {bookmarks.length > 0 && (
+        <section>
+          <h2 className="text-base font-bold">Your bookmarks</h2>
+          <div className="mt-3 flex flex-wrap gap-2">
+            {bookmarks.map((b) => (
+              <span
+                key={b.id}
+                className="inline-flex items-center gap-2 rounded-lg border border-[var(--mf-line)] bg-[var(--mf-panel)] px-3 py-1.5 text-xs"
+              >
+                <button
+                  className="font-mono text-[var(--mf-accent-2)]"
+                  title={`Play from ${clock(b.position_ms / 1000)}`}
+                  onClick={() => onPlay(entry.path, b.position_ms / 1000)}
+                >
+                  <Icon name="play" size={11} /> {clock(b.position_ms / 1000)}
+                </button>
+                <button
+                  className="text-[var(--mf-text-4)] hover:text-red-400"
+                  title="Remove bookmark"
+                  onClick={() => void removeBookmark(b.id)}
+                >
+                  <Icon name="close" size={11} />
+                </button>
+              </span>
+            ))}
+          </div>
+        </section>
+      )}
 
       {similar.length > 0 && (
         <MediaRow
@@ -1952,7 +2139,9 @@ function Player({
         session.current = null;
       }
     }
-    await invoke("player_close", { path }).catch(() => {});
+    // Leave the player page at once. The Rust side hides, destroys and repaints
+    // the native video window, so no dark rectangle stays over the page.
+    void invoke("player_close", { path }).catch(() => {});
     try {
       const win = getCurrentWindow();
       if (await win.isFullscreen()) await win.setFullscreen(false);
@@ -2753,6 +2942,8 @@ function HomePage({
   onGo,
   onGoTab,
   onOpenSeries,
+  onOpenMovie,
+  onGenre,
 }: {
   profileId: number | null;
   onPlay: (path: string, start: number) => void;
@@ -2760,6 +2951,8 @@ function HomePage({
   onGo: (page: Page) => void;
   onGoTab: (tab: LibraryTab) => void;
   onOpenSeries: (title: string, focusEpisodeId: number | null) => void;
+  onOpenMovie: (path: string) => void;
+  onGenre: (genre: string) => void;
 }) {
   const [view, setView] = useState<LibraryOverview | null>(null);
   const [picks, setPicks] = useState<HeroSlide[]>([]);
@@ -2789,7 +2982,7 @@ function HomePage({
           overview: g.overview,
           primaryLabel: resumeAt(g.next) > 0 ? "Resume series" : "Play series",
           onPrimary: () => onOpenSeries(g.key, null),
-          onInfo: () => onInfo(g.next.path),
+          onInfo: () => onOpenSeries(g.key, null),
         });
         const movieSlide = (m: LibEntry, eyebrow: string): HeroSlide => ({
           key: `m:${m.id}`,
@@ -2801,7 +2994,7 @@ function HomePage({
           overview: m.meta_overview,
           primaryLabel: resumeAt(m) > 0 ? `Resume ${clock(resumeAt(m))}` : "Play movie",
           onPrimary: () => onPlay(m.path, resumeAt(m)),
-          onInfo: () => onInfo(m.path),
+          onInfo: () => onOpenMovie(m.path),
         });
 
         const random = mulberry32(Math.floor(Date.now() / 3600000) + (profileId ?? 0));
@@ -2865,7 +3058,7 @@ function HomePage({
       episodes: g.entries.slice(0, 3).map((e) => ({ label: episodeLabel(e), title: e.meta_title ?? e.title })),
       actions: [
         { label: resumeAt(g.next) > 0 ? "Resume" : "Play", icon: "play", primary: true, onClick: () => onOpenSeries(g.key, null) },
-        { label: "More info", icon: "info", onClick: () => onInfo(g.next.path) },
+        { label: "More info", icon: "info", onClick: () => onOpenSeries(g.key, null) },
       ],
     },
   });
@@ -2877,10 +3070,10 @@ function HomePage({
     badges: e.quality.slice(0, 2),
     progress: e.duration_ms > 0 ? Math.min(100, (e.position_ms / e.duration_ms) * 100) : 0,
     rank,
-    onClick: () => onPlay(e.path, resumeAt(e)),
+    onClick: () => onOpenMovie(e.path),
     preview: {
       title: e.meta_title ?? e.title,
-      image: e.meta_poster,
+      image: e.meta_backdrop ?? e.meta_poster,
       meta: [e.meta_year ?? e.year, e.watched ? "Watched" : e.kind, ...e.quality.slice(0, 2)].filter(Boolean).join(" · "),
       overview: e.meta_overview,
       badges: e.quality,
@@ -2888,7 +3081,7 @@ function HomePage({
       note: resumeAt(e) > 0 ? `Resume from ${clock(resumeAt(e))}` : clock(e.duration_ms / 1000),
       actions: [
         { label: resumeAt(e) > 0 ? "Resume" : "Play", icon: "play", primary: true, onClick: () => onPlay(e.path, resumeAt(e)) },
-        { label: "More info", icon: "info", onClick: () => onInfo(e.path) },
+        { label: "More info", icon: "info", onClick: () => onOpenMovie(e.path) },
       ],
     },
   });
@@ -2921,6 +3114,19 @@ function HomePage({
     else if (pick.movie) onPlay(pick.movie.path, resumeAt(pick.movie));
   }
 
+  const genreCounts = new Map<string, { count: number; poster: string | null }>();
+  for (const e of entries) {
+    for (const g of e.details?.genres ?? []) {
+      const cur = genreCounts.get(g) ?? { count: 0, poster: null };
+      cur.count += 1;
+      cur.poster = cur.poster ?? e.meta_backdrop ?? e.meta_poster;
+      genreCounts.set(g, cur);
+    }
+  }
+  const genreTiles = [...genreCounts.entries()]
+    .sort((a, b) => b[1].count - a[1].count || a[0].localeCompare(b[0]))
+    .slice(0, 8);
+
   if (entries.length === 0) {
     return (
       <div className="mf-page space-y-5">
@@ -2943,6 +3149,33 @@ function HomePage({
         </button>
       </div>
       <Hero slides={picks} />
+      {genreTiles.length > 0 && (
+        <section className="mf-genres px-8">
+          <div className="mf-row-head px-0">
+            <div className="flex items-baseline gap-3">
+              <h2>Browse by genre</h2>
+              <span>Built from your title details</span>
+            </div>
+          </div>
+          <div className="mf-genre-grid">
+            {genreTiles.map(([name, info]) => (
+              <button
+                key={name}
+                className="mf-genre-tile"
+                title={`Show ${name} titles`}
+                onClick={() => onGenre(name)}
+              >
+                {info.poster && (
+                  <img src={artwork(info.poster) ?? undefined} alt="" loading="lazy" referrerPolicy="no-referrer" />
+                )}
+                <span>{name}</span>
+                <small>{info.count} {info.count === 1 ? "title" : "titles"}</small>
+              </button>
+            ))}
+          </div>
+        </section>
+      )}
+      <div className="px-8">
       <MediaRow title="Continue watching" items={continueItems} variant="landscape" subtitle="Pick up where you left off" />
       {discovery?.rows.filter((r) => r.id !== "recent").map((row) => (
         <MediaRow
@@ -2963,6 +3196,7 @@ function HomePage({
       <MediaRow title="TV shows" items={series.map((g) => seriesCard(g))} onSeeAll={() => onGoTab("series")} />
       <MediaRow title="Movies" items={films.map((e) => filmCard(e))} onSeeAll={() => onGoTab("movies")} />
       <MediaRow title="Recently added" items={recent} />
+      </div>
     </div>
   );
 }
@@ -3164,27 +3398,6 @@ function MyListPage({
   );
 }
 
-const MONTH_NAMES = [
-  "January",
-  "February",
-  "March",
-  "April",
-  "May",
-  "June",
-  "July",
-  "August",
-  "September",
-  "October",
-  "November",
-  "December",
-];
-
-function monthLabel(key: string): string {
-  const [year, month] = key.split("-");
-  const name = MONTH_NAMES[Number(month) - 1];
-  return name ? `${name} ${year}` : key;
-}
-
 function watchTime(sec: number): string {
   const s = Math.max(0, Math.round(sec));
   const h = Math.floor(s / 3600);
@@ -3255,6 +3468,79 @@ function RecapCounts({ title, rows }: { title: string; rows: { label: string; se
   );
 }
 
+/// Vertical bar chart for one time series: months, weekdays or hours.
+function RecapColumns({
+  title,
+  buckets,
+  labels,
+  sub,
+}: {
+  title: string;
+  buckets: RecapBucket[];
+  labels: string[];
+  sub?: string;
+}) {
+  const max = Math.max(1, ...buckets.map((b) => b.seconds));
+  return (
+    <section className="rounded-xl border border-[var(--mf-line)] bg-[var(--mf-panel)] p-4">
+      <div className="flex items-baseline justify-between gap-2">
+        <h3 className="text-sm font-semibold text-[var(--mf-text)]">{title}</h3>
+        {sub && <span className="text-[10px] text-[var(--mf-text-4)]">{sub}</span>}
+      </div>
+      <div className="mf-columns mt-4">
+        {buckets.map((b, i) => (
+          <div
+            key={b.label}
+            className="mf-column"
+            title={`${labels[i] || b.label} · ${watchTime(b.seconds)} · ${b.sessions} ${b.sessions === 1 ? "session" : "sessions"}`}
+          >
+            <div
+              className={`mf-column-fill ${b.seconds === 0 ? "empty" : ""}`}
+              style={{ height: `${b.seconds > 0 ? Math.max(4, Math.round((b.seconds / max) * 100)) : 1}%` }}
+            />
+          </div>
+        ))}
+      </div>
+      <div className="mf-column-labels">
+        {buckets.map((b, i) => (
+          <span key={b.label}>{labels[i] ?? ""}</span>
+        ))}
+      </div>
+    </section>
+  );
+}
+
+/// Ring chart for the movies versus episodes split.
+function RecapDonut({ movies, episodes }: { movies: number; episodes: number }) {
+  const total = Math.max(1, movies + episodes);
+  const pct = Math.round((movies / total) * 100);
+  const r = 44;
+  const c = 2 * Math.PI * r;
+  return (
+    <div className="mf-donut">
+      <svg viewBox="0 0 110 110" className="h-32 w-32 -rotate-90">
+        <circle cx="55" cy="55" r={r} fill="none" stroke="var(--mf-hover)" strokeWidth="11" />
+        <circle
+          cx="55"
+          cy="55"
+          r={r}
+          fill="none"
+          stroke="var(--mf-accent)"
+          strokeWidth="11"
+          strokeLinecap="round"
+          strokeDasharray={`${(movies / total) * c} ${c}`}
+        />
+      </svg>
+      <div className="mf-donut-label">
+        <strong>{pct}%</strong>
+        <span>movies</span>
+      </div>
+    </div>
+  );
+}
+
+const MONTH_SHORT = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
 function RecapPage({
   profileId,
   onGo,
@@ -3274,9 +3560,20 @@ function RecapPage({
       });
   }, [profileId]);
 
+  const monthsAsc = recap ? recap.months.slice().reverse() : [];
+  const monthStep = monthsAsc.length > 18 ? 3 : monthsAsc.length > 10 ? 2 : 1;
+  const monthLabels = monthsAsc.map((b, i) => {
+    if (i % monthStep !== 0) return "";
+    const month = Number(b.label.split("-")[1]);
+    return `${MONTH_SHORT[month - 1] ?? b.label} ${b.label.slice(2, 4)}`;
+  });
+  const hourLabels = recap
+    ? recap.hours.map((b, i) => (i % 3 === 0 ? `${b.label}h` : ""))
+    : [];
+
   return (
-    <div className="mf-page-inner space-y-4">
-      <PageTitle title="Recap" note="Watch time for the active profile, from its sessions." />
+    <div className="mf-page-inner space-y-5">
+      <PageTitle title="Recap" note="Your viewing story in numbers, from your watch sessions." />
       {failed ? (
         <p className="text-sm text-[var(--mf-text-3)]">Could not read watch time.</p>
       ) : !recap ? (
@@ -3290,49 +3587,107 @@ function RecapPage({
         />
       ) : (
         <>
-          <div className="flex flex-wrap gap-2">
-            <Stat label="total watch time" value={watchTime(recap.total_seconds)} />
-            <Stat label="sessions" value={recap.total_sessions} />
-            <Stat label="titles watched" value={recap.titles} />
-            <Stat label="years with sessions" value={recap.years.length} />
-            {recap.average_seconds > 0 && <Stat label="average session" value={watchTime(recap.average_seconds)} />}
-            {recap.longest_streak_days > 1 && <Stat label="day streak (best)" value={recap.longest_streak_days} />}
-            {recap.movies_seconds > 0 && <Stat label="in movies" value={watchTime(recap.movies_seconds)} />}
-            {recap.episodes_seconds > 0 && <Stat label="in episodes" value={watchTime(recap.episodes_seconds)} />}
-          </div>
-          {(recap.active_month || recap.active_weekday) && (
-            <div className="flex flex-wrap gap-2">
-              {recap.active_month && <Stat label="most active month" value={recap.active_month} />}
-              {recap.active_weekday && <Stat label="most active day" value={recap.active_weekday} />}
+          <section className="mf-recap-hero">
+            <div className="min-w-0">
+              <div className="mf-eyebrow"><Icon name="spark" size={13} /> Your watch story</div>
+              <h2 className="mt-3 text-4xl font-black tracking-tight">{watchTime(recap.total_seconds)}</h2>
+              <p className="mt-2 max-w-xl text-xs leading-relaxed text-[var(--mf-text-2)]">
+                {recap.total_sessions} {recap.total_sessions === 1 ? "session" : "sessions"} over {recap.titles}{" "}
+                {recap.titles === 1 ? "title" : "titles"}
+                {recap.years.length > 0 ? ` · since ${recap.years[recap.years.length - 1].label}` : ""}
+                {recap.active_month ? ` · busiest month ${recap.active_month}` : ""}
+                {recap.active_weekday ? ` · favourite day ${recap.active_weekday}` : ""}
+              </p>
             </div>
-          )}
+            <div className="mf-recap-stats">
+              <div className="mf-recap-stat"><span>Total watch time</span><strong>{watchTime(recap.total_seconds)}</strong></div>
+              <div className="mf-recap-stat"><span>Sessions</span><strong>{recap.total_sessions}</strong></div>
+              <div className="mf-recap-stat"><span>Titles watched</span><strong>{recap.titles}</strong></div>
+              {recap.average_seconds > 0 && (
+                <div className="mf-recap-stat"><span>Average session</span><strong>{watchTime(recap.average_seconds)}</strong></div>
+              )}
+              {recap.longest_streak_days > 1 && (
+                <div className="mf-recap-stat"><span>Best day streak</span><strong>{recap.longest_streak_days} days</strong></div>
+              )}
+              {recap.movies_seconds > 0 && (
+                <div className="mf-recap-stat"><span>In movies</span><strong>{watchTime(recap.movies_seconds)}</strong></div>
+              )}
+              {recap.episodes_seconds > 0 && (
+                <div className="mf-recap-stat"><span>In episodes</span><strong>{watchTime(recap.episodes_seconds)}</strong></div>
+              )}
+            </div>
+          </section>
+
+          <div className="grid gap-4 lg:grid-cols-3">
+            <section className="rounded-xl border border-[var(--mf-line)] bg-[var(--mf-panel)] p-4">
+              <h3 className="text-sm font-semibold text-[var(--mf-text)]">Movies vs episodes</h3>
+              <div className="mt-4 flex items-center gap-5">
+                <RecapDonut movies={recap.movies_seconds} episodes={recap.episodes_seconds} />
+                <div className="space-y-3 text-xs">
+                  <div>
+                    <span className="mf-legend-dot" style={{ background: "var(--mf-accent)" }} />
+                    Movies
+                    <div className="mt-0.5 font-semibold text-[var(--mf-text)]">{watchTime(recap.movies_seconds)}</div>
+                    <div className="text-[10px] text-[var(--mf-text-4)]">{recap.movies_sessions} {recap.movies_sessions === 1 ? "session" : "sessions"}</div>
+                  </div>
+                  <div>
+                    <span className="mf-legend-dot" style={{ background: "var(--mf-accent-2)" }} />
+                    Episodes
+                    <div className="mt-0.5 font-semibold text-[var(--mf-text)]">{watchTime(recap.episodes_seconds)}</div>
+                    <div className="text-[10px] text-[var(--mf-text-4)]">{recap.episodes_sessions} {recap.episodes_sessions === 1 ? "session" : "sessions"}</div>
+                  </div>
+                </div>
+              </div>
+            </section>
+            <div className="lg:col-span-2">
+              <RecapBars title="By year" buckets={recap.years} labelOf={(l) => l} />
+            </div>
+          </div>
+
+          <RecapColumns
+            title="By month"
+            buckets={monthsAsc}
+            labels={monthLabels}
+            sub={`${recap.months.length} active ${recap.months.length === 1 ? "month" : "months"}`}
+          />
+
+          <div className="grid gap-4 lg:grid-cols-2">
+            <RecapColumns
+              title="When you watch · weekday"
+              buckets={recap.weekdays}
+              labels={["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]}
+            />
+            <RecapColumns title="When you watch · hour" buckets={recap.hours} labels={hourLabels} />
+          </div>
+
           {recap.personality.length > 0 && (
             <section className="rounded-xl border border-[var(--mf-line)] bg-[var(--mf-panel)] p-4">
               <h3 className="text-sm font-semibold text-[var(--mf-text)]">Your viewing personality</h3>
               <div className="mt-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
                 {recap.personality.map((line) => (
-                  <div key={line.label} className="rounded-lg border border-[var(--mf-line)] bg-[var(--mf-panel-2)] px-3 py-2">
+                  <div key={line.label} className="mf-persona">
                     <div className="text-[10px] uppercase tracking-widest text-[var(--mf-text-4)]">{line.label}</div>
-                    <div className="mt-0.5 text-xs text-[var(--mf-text)]">{line.value}</div>
+                    <div className="mt-1 text-sm font-semibold text-[var(--mf-text)]">{line.value}</div>
                   </div>
                 ))}
               </div>
             </section>
           )}
-          {recap.top_titles.length > 0 && (
-            <RecapCounts title="Top titles" rows={recap.top_titles.map((t) => ({ label: t.title, seconds: t.seconds, detail: `${t.sessions} ${t.sessions === 1 ? "session" : "sessions"}` }))} />
-          )}
-          {recap.top_genres.length > 0 && (
-            <RecapCounts title="Most-watched genres" rows={recap.top_genres.map((g) => ({ label: g.label, seconds: g.seconds }))} />
-          )}
-          {recap.top_cast.length > 0 && (
-            <RecapCounts title="Most-watched actors" rows={recap.top_cast.map((g) => ({ label: g.label, seconds: g.seconds }))} />
-          )}
-          {recap.top_directors.length > 0 && (
-            <RecapCounts title="Most-watched directors" rows={recap.top_directors.map((g) => ({ label: g.label, seconds: g.seconds }))} />
-          )}
-          <RecapBars title="By year" buckets={recap.years} labelOf={(l) => l} />
-          <RecapBars title="By month" buckets={recap.months} labelOf={monthLabel} />
+
+          <div className="grid gap-4 lg:grid-cols-2">
+            {recap.top_titles.length > 0 && (
+              <RecapCounts title="Top titles" rows={recap.top_titles.map((t) => ({ label: t.title, seconds: t.seconds, detail: `${t.sessions} ${t.sessions === 1 ? "session" : "sessions"}` }))} />
+            )}
+            {recap.top_genres.length > 0 && (
+              <RecapCounts title="Most-watched genres" rows={recap.top_genres.map((g) => ({ label: g.label, seconds: g.seconds }))} />
+            )}
+            {recap.top_cast.length > 0 && (
+              <RecapCounts title="Most-watched actors" rows={recap.top_cast.map((g) => ({ label: g.label, seconds: g.seconds }))} />
+            )}
+            {recap.top_directors.length > 0 && (
+              <RecapCounts title="Most-watched directors" rows={recap.top_directors.map((g) => ({ label: g.label, seconds: g.seconds }))} />
+            )}
+          </div>
           {recap.top_genres.length === 0 && (
             <p className="text-[11px] text-[var(--mf-text-4)]">
               Update title details in Settings to see your top genres, actors and directors here.
@@ -3705,6 +4060,7 @@ function SettingsPage({
 
       <EnrichPanel />
       <HealthPanel />
+      <UpdatePanel />
 
       <section className="rounded-xl border border-[var(--mf-line)] bg-[var(--mf-panel)] p-4">
         <h3 className="text-sm font-semibold text-[var(--mf-text)]">Storage</h3>
@@ -3722,6 +4078,7 @@ function CategoryPage({
   kind,
   profileId,
   version,
+  initialGenre,
   onPlay,
   onOpenSeries,
   onInfo,
@@ -3731,6 +4088,7 @@ function CategoryPage({
   kind: "movies" | "series";
   profileId: number | null;
   version: number;
+  initialGenre?: string;
   onPlay: (path: string, start: number) => void;
   onOpenSeries: (title: string, focus: number | null) => void;
   onInfo: (path: string) => void;
@@ -3741,7 +4099,11 @@ function CategoryPage({
   const [error, setError] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   const [sort, setSort] = useState<"title" | "year" | "added">("title");
-  const [genre, setGenre] = useState("");
+  const [genre, setGenre] = useState(initialGenre ?? "");
+
+  useEffect(() => {
+    setGenre(initialGenre ?? "");
+  }, [initialGenre]);
   const [decade, setDecade] = useState(0);
   const [minRating, setMinRating] = useState(0);
 
@@ -3922,11 +4284,13 @@ function Shell() {
   const [playCount, setPlayCount] = useState(0);
   const [refreshKey, setRefreshKey] = useState(0);
   const [pendingInfo, setPendingInfo] = useState<string | null>(null);
+  const [genreFilter, setGenreFilter] = useState("");
   const [series, setSeries] = useState<{ title: string; focus: number | null } | null>(null);
   const [moviePath, setMoviePath] = useState<string | null>(null);
   const [onboarding, setOnboarding] = useState<boolean | null>(null);
   const [library, setLibrary] = useState<LibraryOverview | null>(null);
   const [showKeys, setShowKeys] = useState(false);
+  const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
 
   const openPlayer = useCallback((path: string, start: number) => {
     setSeries(null);
@@ -3983,10 +4347,19 @@ function Shell() {
     window.addEventListener("hashchange", onHash);
     void invoke<DbStatus>("db_status").then(setDb).catch((e) => setError(String(e)));
     void invoke<Appearance>("appearance_get").then((l) => { setLook(l); paintLook(l); }).catch(() => {});
-    const testMode = (window as unknown as { __MF_UITEST_MODE?: string }).__MF_UITEST_MODE;
-    const wizardAllowed = !testMode || testMode === "p8" || testMode === "p8e";
-    void invoke<OnboardingStatus>("onboarding_status")
-      .then((s) => setOnboarding(!s.complete && wizardAllowed))
+    void invoke<string | null>("uitest_mode")
+      .catch(() => null)
+      .then((testMode) => {
+        const wizardAllowed =
+          !testMode ||
+          testMode === "p8" ||
+          testMode === "p8e" ||
+          testMode === "upgrade" ||
+          testMode === "tour";
+        return invoke<OnboardingStatus>("onboarding_status").then((s) => {
+          setOnboarding(!s.complete && wizardAllowed);
+        });
+      })
       .catch(() => setOnboarding(false));
     void loadProfiles();
     void loadLibrary();
@@ -4008,6 +4381,7 @@ function Shell() {
     setPage(next);
     setSeries(null);
     setMoviePath(null);
+    setGenreFilter("");
     if (next === "library") setLibTab("all");
   }
 
@@ -4016,7 +4390,21 @@ function Shell() {
     setPage("library");
     setSeries(null);
     setMoviePath(null);
+    setGenreFilter("");
     window.location.hash = "#/library";
+  }
+
+  function openMovie(path: string) {
+    setSeries(null);
+    setMoviePath(path);
+  }
+
+  function goGenre(genre: string) {
+    setGenreFilter(genre);
+    window.location.hash = "#/movies";
+    setPage("movies");
+    setSeries(null);
+    setMoviePath(null);
   }
 
   function openSeries(title: string, focus: number | null) {
@@ -4122,6 +4510,18 @@ function Shell() {
   const activeNav =
     page === "library" ? (libTab === "series" ? "series" : libTab === "movies" ? "movies" : "library") : page;
 
+  // Check GitHub once at start for a newer release, after the splash screen.
+  useEffect(() => {
+    const testMode = (window as unknown as { __MF_UITEST_MODE?: string }).__MF_UITEST_MODE;
+    if (testMode) return;
+    const timer = window.setTimeout(() => {
+      void invoke<UpdateInfo>("update_check")
+        .then((info) => { if (info.available) setUpdateInfo(info); })
+        .catch(() => {});
+    }, 4200);
+    return () => window.clearTimeout(timer);
+  }, []);
+
   if (onboarding && !play) {
     return (
       <Wizard
@@ -4207,6 +4607,7 @@ function Shell() {
           kind="movies"
           profileId={activeId}
           version={playCount + refreshKey}
+          initialGenre={genreFilter}
           onPlay={openPlayer}
           onOpenSeries={openSeries}
           onInfo={(path) => setPendingInfo(path)}
@@ -4219,6 +4620,7 @@ function Shell() {
           kind="series"
           profileId={activeId}
           version={playCount + refreshKey}
+          initialGenre=""
           onPlay={openPlayer}
           onOpenSeries={openSeries}
           onInfo={(path) => setPendingInfo(path)}
@@ -4249,6 +4651,8 @@ function Shell() {
           onGo={go}
           onGoTab={goTab}
           onOpenSeries={openSeries}
+          onOpenMovie={openMovie}
+          onGenre={goGenre}
         />
       )}
       {!series && !moviePath && page === "history" && <HistoryPage profileId={activeId} onPlay={openPlayer} onGo={go} />}
@@ -4304,10 +4708,35 @@ function Shell() {
           </div>
         </div>
       )}
+      {updateInfo && <UpdatePopup info={updateInfo} onClose={() => setUpdateInfo(null)} />}
     </AppChrome>
   );
 }
 
+function Splash({ onDone }: { onDone: () => void }) {
+  useEffect(() => {
+    const timer = window.setTimeout(onDone, 4000);
+    return () => window.clearTimeout(timer);
+  }, [onDone]);
+  return (
+    <div className="mf-splash" role="dialog" aria-label="MoonFros Player opening">
+      <div className="mf-splash-glow" />
+      <div className="mf-splash-mark">M</div>
+      <div className="mf-splash-maker">{brand.maker.toUpperCase()}</div>
+      <h1 className="mf-splash-title">MoonFros <span>Player</span></h1>
+      <p className="mf-splash-slogan">{brand.slogan}</p>
+      <button className="mf-splash-skip" onClick={onDone}>Skip</button>
+    </div>
+  );
+}
+
 export default function App() {
-  return <Shell />;
+  const [splash, setSplash] = useState(true);
+  const done = useCallback(() => setSplash(false), []);
+  return (
+    <>
+      <Shell />
+      {splash && <Splash onDone={done} />}
+    </>
+  );
 }

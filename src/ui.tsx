@@ -704,6 +704,7 @@ export function AppChrome({
             )}
           </div>
           {!collapsed && <div className="mf-rail-sign">MOONFROS <span>PLAYER</span></div>}
+          {!collapsed && <div className="mf-rail-maker">Tentuitive Studios</div>}
         </div>
       </aside>
 

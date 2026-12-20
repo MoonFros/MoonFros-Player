@@ -12,6 +12,7 @@ mod player;
 mod profiles;
 mod providers;
 mod storage;
+mod update;
 
 // Brings `App::manage` and `AppHandle::run_on_main_thread` into scope.
 use tauri::{Emitter, Manager};
@@ -177,6 +178,9 @@ fn main() {
             player::parse_media,
             player::demo_media_path,
             player::ui_test_log,
+            player::uitest_video_windows,
+            player::uitest_mode,
+            player::uitest_tour_step,
             library::library_scan,
             library::library_reparse,
             library::library_overview,
@@ -224,7 +228,10 @@ fn main() {
             artwork::artwork_fetch,
             artwork::artwork_status,
             artwork::artwork_clear,
-            artwork::artwork_cache_all
+            artwork::artwork_cache_all,
+            update::update_status,
+            update::update_open_url,
+            update::update_check
         ])
         .run(tauri::generate_context!())
         .expect("failed to start MoonFros Player");
@@ -2135,7 +2142,7 @@ const UI_UPGRADE_TEST_SCRIPT: &str = r#"
     if (!backOk || !card) { log('FAIL did not return to the movies grid; page=' + text().slice(0, 160)); return; }
 
     // 6. Player: bookmarks and subtitle look.
-    const cardBtn = card.querySelector('button');
+    const cardBtn = card.querySelector('button[title="Play now"]') || card.querySelector('button');
     if (!cardBtn) { log('FAIL no movie card button'); return; }
     cardBtn.click();
     let st = null;
@@ -2191,6 +2198,10 @@ const UI_UPGRADE_TEST_SCRIPT: &str = r#"
     if (!clickTitle('Close player')) fails.push('no player close button');
     await sleep(1800);
 
+    const videoWins = await inv('uitest_video_windows').catch(() => -1);
+    log('video windows after close=' + videoWins);
+    if (videoWins !== 0) fails.push('video window stayed on screen after close: ' + videoWins);
+
     // 7. Settings: details panel and library health.
     if (!nav('Settings')) fails.push('no Settings nav');
     await sleep(1800);
@@ -2198,6 +2209,8 @@ const UI_UPGRADE_TEST_SCRIPT: &str = r#"
     log('settings panels=' + ['Details and recommendations', 'Library health', 'Update missing details', 'Refresh all details'].filter((h) => settings.includes(h)).join('|'));
     if (!settings.includes('Details and recommendations')) fails.push('no details panel in Settings');
     if (!settings.includes('Library health')) fails.push('no library health panel');
+    if (!settings.includes('App updates')) fails.push('no App updates panel in Settings');
+    if (!settings.includes('Check for updates')) fails.push('no Check for updates button');
     const card2 = text();
     if (!click('Check again')) fails.push('no Check again button');
     await sleep(900);
@@ -2223,12 +2236,94 @@ const UI_UPGRADE_TEST_SCRIPT: &str = r#"
 "#;
 
 /// handlers a user does.
+/// Debug-only visual tour: walks the main screens and tells an outside script
+/// the name of each screen, so screenshots can be taken for a visual review.
+const UI_TOUR_TEST_SCRIPT: &str = r#"
+(async () => {
+  const inv = window.__TAURI_INTERNALS__.invoke;
+  const log = (m) => inv('ui_test_log', { message: String(m) }).catch(() => {});
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const buttons = () => Array.from(document.querySelectorAll('button'));
+  const click = (text) => {
+    const b = buttons().find((e) => (e.textContent || '').trim() === text);
+    if (!b) return false;
+    b.click();
+    return true;
+  };
+  const nav = (label) => {
+    const b = buttons().find((e) => {
+      const t = (e.getAttribute('title') || '').trim();
+      const x = (e.textContent || '').trim();
+      return t === label || x === label || x.startsWith(label);
+    });
+    if (!b) return false;
+    b.click();
+    return true;
+  };
+  const setInput = (el, value) => {
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+    setter.call(el, String(value));
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+  };
+  const step = async (name) => {
+    await inv('uitest_tour_step', { step: name }).catch(() => {});
+    log('TOUR ' + name);
+  };
+  try {
+    const probeMode = await inv('uitest_mode').catch((e) => 'ERR ' + e);
+    log('uitest_mode=' + JSON.stringify(probeMode) + ' winMode=' + JSON.stringify(window.__MF_UITEST_MODE));
+    await step('splash');
+    await sleep(4200);
+    let onLibrary = false;
+    for (let i = 0; i < 120 && !onLibrary; i++) {
+      const b = buttons().find((e) => e.getAttribute('title') === 'Library');
+      if (b) {
+        b.click();
+        await sleep(400);
+        onLibrary = !!document.querySelector('input[placeholder^="Folder path"]');
+      }
+      if (!onLibrary) await sleep(400);
+    }
+    const folder = window.__MF_TEST_FOLDER;
+    const input = document.querySelector('input[placeholder^="Folder path"]');
+    if (input && folder) { setInput(input, folder); await sleep(200); }
+    for (let i = 0; i < 15; i++) {
+      if (click('Scan folder')) break;
+      await sleep(350);
+    }
+    await sleep(3500);
+    await inv('uitest_seed_details').catch(() => {});
+    const view = await inv('library_overview').catch(() => null);
+    if (view) {
+      const m = view.entries.find((e) => /matrix/i.test(e.meta_title || e.title) && !/reloaded/i.test(e.meta_title || e.title));
+      if (m) {
+        await inv('progress_save', { path: m.path, position: 10000, duration: 40000 }).catch(() => {});
+        const sid = await inv('history_start', { path: m.path }).catch(() => null);
+        if (sid) await inv('history_end', { sessionId: sid, position: 30000 }).catch(() => {});
+      }
+    }
+    nav('Home'); await sleep(2800); await step('home'); await sleep(1800);
+    nav('Movies'); await sleep(2400); await step('movies'); await sleep(1800);
+    click('Details'); await sleep(2800); await step('details'); await sleep(1800);
+    nav('Settings'); await sleep(2000);
+    const upd = Array.from(document.querySelectorAll('h3')).find((h) => (h.textContent || '').trim() === 'App updates');
+    if (upd) upd.scrollIntoView({ block: 'center' });
+    await sleep(1200); await step('settings'); await sleep(1800);
+    nav('Recap'); await sleep(2800); await step('recap'); await sleep(1800);
+    await step('end');
+    log('DONE');
+  } catch (e) {
+    log('ERROR ' + (e && e.message ? e.message : e));
+  }
+})();
+"#;
+
 fn run_ui_test_if_requested(app: &tauri::App) {
     if !cfg!(debug_assertions) {
         return;
     }
     let mode = std::env::var("MOONFROS_UITEST").unwrap_or_default();
-    if mode != "1" && mode != "library" && mode != "meta" && mode != "progress" && mode != "search" && mode != "posters" && mode != "profiles" && mode != "shell" && mode != "p3" && mode != "home" && mode != "p5" && mode != "p6" && mode != "p7" && mode != "p8" && mode != "p8e" && mode != "p8keep" && mode != "p9" && mode != "localart" && mode != "playerui" && mode != "pages" && mode != "probe" && mode != "queuecheck" && mode != "upgrade" {
+    if mode != "1" && mode != "library" && mode != "meta" && mode != "progress" && mode != "search" && mode != "posters" && mode != "profiles" && mode != "shell" && mode != "p3" && mode != "home" && mode != "p5" && mode != "p6" && mode != "p7" && mode != "p8" && mode != "p8e" && mode != "p8keep" && mode != "p9" && mode != "localart" && mode != "playerui" && mode != "pages" && mode != "probe" && mode != "queuecheck" && mode != "upgrade" && mode != "tour" {
         return;
     }
     let handle = app.handle().clone();
@@ -2239,7 +2334,25 @@ fn run_ui_test_if_requested(app: &tauri::App) {
     };
     let test_folder = std::env::var("MOONFROS_TEST_FOLDER").ok();
     tauri::async_runtime::spawn(async move {
-        std::thread::sleep(std::time::Duration::from_millis(2500));
+        // Wait until the page has loaded. An eval runs in the current document,
+        // so injecting while the window is still about:blank loses the script.
+        let mut waited = 0u64;
+        loop {
+            let ready = window
+                .url()
+                .map(|u| {
+                    let s = u.to_string();
+                    !s.is_empty() && s != "about:blank"
+                })
+                .unwrap_or(false);
+            if ready || waited >= 30_000 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            waited += 500;
+        }
+        // Give the React app time to mount and finish its first data loads.
+        std::thread::sleep(std::time::Duration::from_millis(2200));
         if let Some(folder) = test_folder {
             let json = serde_json::to_string(&folder).unwrap_or_else(|_| "\"\"".to_string());
             let _ = window.eval(&format!("window.__MF_TEST_FOLDER = {json};"));
@@ -2276,6 +2389,7 @@ fn run_ui_test_if_requested(app: &tauri::App) {
             "probe" => UI_PROBE_TEST_SCRIPT,
             "queuecheck" => UI_QUEUE_TEST_SCRIPT,
             "upgrade" => UI_UPGRADE_TEST_SCRIPT,
+            "tour" => UI_TOUR_TEST_SCRIPT,
             _ => UI_TEST_SCRIPT,
         };
         if let Err(e) = window.eval(script) {
@@ -2285,7 +2399,7 @@ fn run_ui_test_if_requested(app: &tauri::App) {
         }
         let wait = if mode == "meta" {
             90
-        } else if mode == "progress" || mode == "search" || mode == "posters" || mode == "profiles" || mode == "shell" || mode == "p3" || mode == "home" || mode == "p5" || mode == "p6" || mode == "p7" || mode == "p8" || mode == "p8e" || mode == "p8keep" || mode == "p9" || mode == "localart" || mode == "playerui" || mode == "pages" || mode == "probe" || mode == "queuecheck" || mode == "upgrade" {
+        } else if mode == "progress" || mode == "search" || mode == "posters" || mode == "profiles" || mode == "shell" || mode == "p3" || mode == "home" || mode == "p5" || mode == "p6" || mode == "p7" || mode == "p8" || mode == "p8e" || mode == "p8keep" || mode == "p9" || mode == "localart" || mode == "playerui" || mode == "pages" || mode == "probe" || mode == "queuecheck" || mode == "upgrade" || mode == "tour" {
             300
         } else {
             30

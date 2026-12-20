@@ -588,3 +588,69 @@ back door.
   the test run); the on-screen run used seeded details instead. The older
   on-screen modes were not re-run this session; the Rust suites cover the
   parser, matching, database, scanner, player helpers and recap logic.
+
+## D29 — Movie info pages, richer details, Recap charts and update check (1.1.0)
+
+- **Version 1.1.0.** The app version is bumped in `package.json`, `Cargo.toml`
+  and `tauri.conf.json` so a new build is easy to tell apart from the old one.
+- **Movies open their own info page.** Home movie cards and Movies page cards
+  open the movie details page, like series cards open the series page. The
+  hover preview still has Play, and movie cards get a small Play overlay
+  button. The details page keeps the existing facts, adds My List toggle and
+  the movie's bookmarks (play from a bookmark or remove it).
+- **Details JSON exposes more.** `TitleDetails` gains `cast_details` (name,
+  character, photo), `tagline` and `original_title`. TMDB cast photos use
+  `w185` profile paths; AniList characters use their `large` image and role.
+  Old cached details still parse because every new field has a serde default.
+- **Details pages show cast cards.** Both pages show a fact grid (first aired,
+  status, network, language, country, rating class, runtime, studio, director,
+  writer) and a row of round cast photos with role names. A missing photo
+  falls back to the first letter.
+- **Home genre tiles.** Genres from cached details become tiles under the
+  hero; clicking one opens the Movies page with that genre filter already set.
+- **Recap charts.** The page gets a header with totals, a movies vs episodes
+  ring, and vertical bar charts for months, weekday and hour of day. Watch
+  time per weekday and per hour comes from the same `recap()` SQL pass, so the
+  page still cannot drift from the database. Existing lists and personality
+  cards stay.
+- **Update check is opt-in and report-only.** Settings → App updates saves a
+  release JSON address (GitHub latest-release API or `{version, url}`), fetches
+  it with a 15-second timeout, compares numeric versions and shows the download
+  address. It never downloads or installs anything. There is no update server
+  or git remote for this project yet, so no default address is shipped.
+- **Proof.** 231 core tests and 66 app tests pass (new: version compare, release
+  parse, bad source errors, TMDB and AniList cast card parsing); `npm run build`
+  passes. The release build is made with `npm run tauri build`.
+
+## D30 — Large artwork, new details hero, GitHub releases, splash and player overlay fix (1.2.0)
+
+- **Version 1.2.0.** Bumped in `package.json`, `Cargo.toml`, `Cargo.lock`,
+  `tauri.conf.json`.
+- **Large dedicated artwork.** New matches ask TMDB for w780 posters and
+  `original` backdrops, and AniList for `extraLarge` covers (plus banner).
+  Existing libraries are upgraded on start: old w342/w500 poster links become
+  w780, old w500/w780/w1280 backdrops become `original`, AniList
+  `/cover/large/` becomes `/cover/extraLarge/`, and stale local poster files
+  are cleared so the larger picture is saved on next load.
+- **Details hero.** Movie and series pages use a full-bleed backdrop with no
+  blur, a dark gradient scrim, a poster card and a large title. Circular glass
+  buttons hold My list and Info; the main Play button stays a pill.
+- **Updates live on GitHub.** The app asks
+  `api.github.com/repos/MoonFros/MoonFros-Player/releases/latest`; the manual
+  source field and its command are removed. The result lists the release
+  notes as short lines. A popup at start shows the new version and what
+  changed, with a Download zip button that opens the browser. The app never
+  installs by itself.
+- **Zip releases.** `.github/workflows/release.yml` builds on a `v*` tag,
+  downloads `libmpv-2.dll` from the shinchiro mpv Windows build, builds the
+  app, packs `MoonFros Player.exe` + `libmpv-2.dll` into
+  `MoonFros-Player-<tag>-win64.zip`, and publishes a GitHub release with
+  `RELEASE_NOTES.md` as the notes.
+- **Tentuitive Studios and splash.** The rail footer shows Tentuitive Studios
+  again. A skippable opening screen shows the studio, the app name and the
+  slogan, and closes by itself after 3.4 seconds.
+- **Player overlay fix.** Closing the player no longer waits for the native
+  window. The Rust side hides the video child, destroys it, then repaints the
+  webview host and the top window at once. A debug command
+  `uitest_video_windows` proves no video window is left; the on-screen test
+  checks it is 0 after closing the player.

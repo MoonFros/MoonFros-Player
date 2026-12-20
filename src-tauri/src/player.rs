@@ -1293,6 +1293,38 @@ pub fn parse_media(path: String) -> ParsedInfo {
     }
 }
 
+/// Debug-only: the on-screen test mode this launch was started with.
+/// Release builds always answer `None`.
+#[tauri::command]
+pub fn uitest_mode() -> Option<String> {
+    if cfg!(debug_assertions) {
+        std::env::var("MOONFROS_UITEST")
+            .ok()
+            .filter(|m| !m.is_empty())
+    } else {
+        None
+    }
+}
+
+/// Debug-only: number of native video windows still open under the app window.
+/// The on-screen test uses it to prove closing the player leaves no dark
+/// rectangle over the page.
+#[tauri::command]
+pub fn uitest_video_windows(window: tauri::WebviewWindow) -> Result<u32, String> {
+    let top = window.hwnd().map_err(|e| e.to_string())?.0 as isize;
+    Ok(unsafe { mpv::count_video_children(top) })
+}
+
+/// Debug-only: records the screen name the visual tour test is showing, so an
+/// outside script can take a screenshot at that moment.
+#[tauri::command]
+pub fn uitest_tour_step(step: String) {
+    if cfg!(debug_assertions) {
+        let path = std::env::temp_dir().join("mf_tour_step.txt");
+        let _ = std::fs::write(path, step);
+    }
+}
+
 /// Debug-only reporting channel for the automated on-screen control test.
 #[tauri::command]
 pub fn ui_test_log(app: tauri::AppHandle, message: String) {

@@ -42,6 +42,12 @@ pub fn open() -> Result<Database, Box<dyn std::error::Error>> {
         let _ = conn.execute("DELETE FROM settings WHERE key = 'reparse_required'", []);
     }
 
+    match crate::providers::upgrade_artwork_urls(&conn) {
+        Ok(n) if n > 0 => tracing::info!(rows = n, "artwork links upgraded to large images"),
+        Ok(_) => {}
+        Err(e) => tracing::warn!(error = %e, "artwork link upgrade failed"),
+    }
+
     Ok(Database {
         path,
         conn: Mutex::new(conn),

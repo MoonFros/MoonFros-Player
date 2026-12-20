@@ -26,13 +26,22 @@ a streaming service.
   episode drawer, media info, picture/subtitle/audio timing controls, A–B loop,
   frame stepping, screenshots, mini player, speed control and a full mpv/VLC-style
   keyboard map (press `?` in the player).
-- **Details, discovery and health** — an offline cache of genres, cast, crew,
-  keywords, ratings, runtime and status for each title; explained “Because you
-  watched” rows with reasons; similar titles on each details page; smart
-  filters (genre, decade, rating) and a details page with backdrops, cast and
-  file facts; a library health report for missing files, duplicates and
-  unmatched titles; and a Recap with movies vs episodes, top genres, actors,
-  directors, titles and a viewing personality.
+- **Details, discovery and health** — an offline cache of genres, cast
+  (with photos and roles), crew, taglines, keywords, ratings, runtime and
+  status for each title; explained “Because you watched” rows with reasons;
+  similar titles on each details page; smart filters (genre, decade, rating)
+  and a details page for both movies and series with backdrops, cast cards,
+  facts and your bookmarks; a library health report for missing files,
+  duplicates and unmatched titles; and a Recap with charts by month, weekday
+  and hour, a movies vs episodes ring, top genres, actors, directors, titles
+  and a viewing personality.
+- **App updates from GitHub** — the app asks
+  `MoonFros/MoonFros-Player` for the newest release. A popup at start lists
+  what changed and gives the zip download; it never installs anything by
+  itself. Releases are built by `.github/workflows/release.yml` on `v*` tags.
+- **Large artwork and new details hero** — movie and series pages use a crisp
+  full-size backdrop with a poster card; posters, backdrops and AniList covers
+  use the larger image sizes.
 - **Profile bookmarks and subtitle look** — save moments in a file and jump
   back to them, and change subtitle size and position from the player panel
   (the setting is remembered).

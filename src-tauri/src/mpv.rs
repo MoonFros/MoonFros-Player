@@ -13,10 +13,14 @@ use libloading::{Library, Symbol};
 use serde::Serialize;
 use windows_sys::Win32::Foundation::{HWND, RECT};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, EnumChildWindows, GetClassNameW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, EnumChildWindows, GetClassNameW, GetParent,
+    ShowWindow,
     GetClientRect, LoadCursorW, MoveWindow, RegisterClassW, SetWindowPos, CS_OWNDC, HWND_TOP,
     IDC_ARROW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, WS_CHILD, WS_CLIPSIBLINGS,
-    WS_VISIBLE, WNDCLASSW,
+    SW_HIDE, WS_VISIBLE, WNDCLASSW,
+};
+use windows_sys::Win32::Graphics::Gdi::{
+    RedrawWindow, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 
@@ -434,8 +438,51 @@ pub(crate) unsafe fn resize_video_child(child: isize, x: i32, y: i32, width: i32
     raise_video_child(child);
 }
 
+/// Forces Windows to paint `hwnd` and all of its children again right now, so
+/// no leftover video pixels stay on screen after the surface is removed.
+unsafe fn repaint_tree(hwnd: HWND) {
+    RedrawWindow(
+        hwnd,
+        std::ptr::null(),
+        std::ptr::null_mut(),
+        RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW | RDW_ALLCHILDREN,
+    );
+}
+
+/// Counts the native video surfaces under `top`. Used by the on-screen test
+/// to prove that closing the player leaves no window behind.
+pub(crate) unsafe fn count_video_children(top: isize) -> u32 {
+    unsafe extern "system" fn count(hwnd: HWND, lparam: isize) -> i32 {
+        let mut name = [0u16; 64];
+        let len = GetClassNameW(hwnd, name.as_mut_ptr(), name.len() as i32);
+        if len > 0 {
+            let class = String::from_utf16_lossy(&name[..len as usize]);
+            if class.eq_ignore_ascii_case("MoonFrosVideoSurface") {
+                *(lparam as *mut u32) += 1;
+            }
+        }
+        1
+    }
+    let mut found: u32 = 0;
+    EnumChildWindows(top as HWND, Some(count), &mut found as *mut u32 as isize);
+    found
+}
+
 pub(crate) unsafe fn destroy_video_child(child: isize) {
-    DestroyWindow(child as HWND);
+    if child == 0 {
+        return;
+    }
+    let hwnd = child as HWND;
+    let parent = GetParent(hwnd);
+    ShowWindow(hwnd, SW_HIDE);
+    DestroyWindow(hwnd);
+    if !parent.is_null() {
+        repaint_tree(parent);
+        let top = GetParent(parent);
+        if !top.is_null() {
+            repaint_tree(top);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

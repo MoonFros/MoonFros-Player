@@ -233,7 +233,7 @@ impl MetadataProvider for AniList {
 
     fn search(&self, query: &MetadataQuery) -> Result<Vec<MetadataCandidate>, String> {
         let payload = serde_json::json!({
-            "query": "query ($search: String) { Page(perPage: 8) { media(search: $search, type: ANIME, sort: SEARCH_MATCH) { id title { romaji english } seasonYear description(asHtml: false) coverImage { large } } } }",
+            "query": "query ($search: String) { Page(perPage: 8) { media(search: $search, type: ANIME, sort: SEARCH_MATCH) { id title { romaji english } seasonYear description(asHtml: false) coverImage { extraLarge large } bannerImage } } }",
             "variables": { "search": query.title }
         });
         let response = ureq::post("https://graphql.anilist.co")
@@ -294,7 +294,8 @@ impl MetadataProvider for AniList {
                         .unwrap_or(""),
                 ),
                 poster_url: item
-                    .pointer("/coverImage/large")
+                    .pointer("/coverImage/extraLarge")
+                    .or_else(|| item.pointer("/coverImage/large"))
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_string()),
                 backdrop_url: item
@@ -410,7 +411,7 @@ impl MetadataProvider for Tmdb {
                     .get("backdrop_path")
                     .and_then(|v| v.as_str())
                     .filter(|p| !p.is_empty())
-                    .map(|p| format!("https://image.tmdb.org/t/p/w1280{p}")),
+                    .map(|p| format!("https://image.tmdb.org/t/p/original{p}")),
                 aliases,
             });
         }
@@ -1053,9 +1054,97 @@ pub async fn metadata_clear_item(
     .map_err(|e| format!("metadata task failed: {e}"))?
 }
 
+/// Moves existing libraries to larger artwork: TMDB posters to w780, TMDB
+/// backdrops to original and AniList covers to extraLarge. Old local poster
+/// files are forgotten so the next load saves the larger picture.
+pub(crate) fn upgrade_artwork_urls(conn: &Connection) -> Result<usize, String> {
+    let mut changed = 0usize;
+    for size in ["w342", "w500"] {
+        let from = format!("/t/p/{size}/");
+        let to = "/t/p/w780/";
+        let like = format!("%/t/p/{size}/%");
+        for sql in [
+            "UPDATE shows SET poster_path = REPLACE(poster_path, ?1, ?2), poster_local = NULL WHERE poster_path LIKE ?3",
+            "UPDATE item_metadata SET poster_path = REPLACE(poster_path, ?1, ?2), poster_local = NULL WHERE poster_path LIKE ?3",
+        ] {
+            changed += conn
+                .execute(sql, params![from, to, like])
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    for size in ["w500", "w780", "w1280"] {
+        let from = format!("/t/p/{size}/");
+        let to = "/t/p/original/";
+        let like = format!("http%/t/p/{size}/%");
+        changed += conn
+            .execute(
+                "UPDATE shows SET backdrop_path = REPLACE(backdrop_path, ?1, ?2) WHERE backdrop_path LIKE ?3",
+                params![from, to, like],
+            )
+            .map_err(|e| e.to_string())?;
+    }
+    for table in ["shows", "item_metadata"] {
+        let sql = format!(
+            "UPDATE {table} SET poster_path = REPLACE(poster_path, '/cover/large/', '/cover/extraLarge/'), poster_local = NULL
+             WHERE provider = 'anilist' AND poster_path LIKE '%/cover/large/%'"
+        );
+        changed += conn.execute(&sql, []).map_err(|e| e.to_string())?;
+    }
+    Ok(changed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_artwork_links_are_upgraded_once() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        moonfros_core::db::migrate(&mut conn).unwrap();
+        conn.execute(
+            "INSERT INTO shows (title, provider, provider_id, poster_path, poster_local, backdrop_path)
+             VALUES ('A', 'tmdb', '1', 'https://image.tmdb.org/t/p/w500/a.jpg', 'C:/old/a.jpg', 'https://image.tmdb.org/t/p/w1280/b.jpg'),
+                    ('B', 'anilist', '2', 'https://s4.anilist.co/file/anilistcdn/media/anime/cover/large/bx2.jpg', NULL, NULL)",
+            [],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO library_folders (id, path) VALUES (1, 'C:/Lib')", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO media_items (id, library_folder_id, kind, title) VALUES (1, 1, 'movie', 'A')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO item_metadata (media_item_id, title, poster_path, poster_local, provider, provider_id)
+             VALUES (1, 'A', 'https://image.tmdb.org/t/p/w500/c.jpg', 'C:/old/c.jpg', 'tmdb', '1')",
+            [],
+        )
+        .unwrap();
+        let changed = upgrade_artwork_urls(&conn).unwrap();
+        assert!(changed >= 3, "changed {changed}");
+        let poster: String = conn
+            .query_row("SELECT poster_path FROM shows WHERE provider_id = '1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(poster, "https://image.tmdb.org/t/p/w780/a.jpg");
+        let local: Option<String> = conn
+            .query_row("SELECT poster_local FROM shows WHERE provider_id = '1'", [], |r| r.get(0))
+            .unwrap();
+        assert!(local.is_none());
+        let backdrop: String = conn
+            .query_row("SELECT backdrop_path FROM shows WHERE provider_id = '1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(backdrop, "https://image.tmdb.org/t/p/original/b.jpg");
+        let anime: String = conn
+            .query_row("SELECT poster_path FROM shows WHERE provider_id = '2'", [], |r| r.get(0))
+            .unwrap();
+        assert!(anime.contains("/cover/extraLarge/"), "{anime}");
+        let item_poster: String = conn
+            .query_row("SELECT poster_path FROM item_metadata WHERE media_item_id = 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(item_poster, "https://image.tmdb.org/t/p/w780/c.jpg");
+        assert_eq!(upgrade_artwork_urls(&conn).unwrap(), 0);
+    }
 
     #[test]
     fn clean_query_removes_release_noise() {

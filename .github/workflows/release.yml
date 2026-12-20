@@ -1,0 +1,72 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows-zip:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install frontend packages
+        run: npm ci
+
+      - name: Download libmpv-2.dll
+        shell: pwsh
+        run: |
+          $release = Invoke-RestMethod -Uri "https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest" -Headers @{ "User-Agent" = "MoonFros-Player" }
+          $asset = $release.assets | Where-Object { $_.name -like "mpv-dev-x86_64-*.7z" } | Select-Object -First 1
+          if (-not $asset) { throw "No mpv-dev-x86_64 archive found" }
+          New-Item -ItemType Directory -Force -Path src-tauri/lib | Out-Null
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile "$env:TEMP\mpv.7z"
+          & 7z x "$env:TEMP\mpv.7z" "-osrc-tauri\lib" "libmpv-2.dll" -y
+          if (-not (Test-Path "src-tauri\lib\libmpv-2.dll")) { throw "libmpv-2.dll missing after extract" }
+
+      - name: Build the app
+        run: npm run tauri build
+
+      - name: Make the zip
+        shell: pwsh
+        run: |
+          $version = (Get-Content src-tauri/Cargo.toml | Select-String '^version = ' | Select-Object -First 1).Line.Split('"')[1]
+          $tag = "${{ github.ref_name }}"
+          if (-not $tag -or $tag -eq "workflow_dispatch" -or $tag -eq "") { $tag = "v$version" }
+          $zip = "MoonFros-Player-$tag-win64.zip"
+          $stage = "dist-zip"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "target\release\moonfros.exe" "$stage\MoonFros Player.exe"
+          Copy-Item "src-tauri\lib\libmpv-2.dll" "$stage\libmpv-2.dll"
+          if (Test-Path "RELEASE_NOTES.md") { Copy-Item "RELEASE_NOTES.md" "$stage\RELEASE_NOTES.txt" }
+          Compress-Archive -Path "$stage\*" -DestinationPath $zip -Force
+          "ZIP_NAME=$zip" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $notes = ""
+          if (Test-Path "RELEASE_NOTES.md") { $notes = Get-Content "RELEASE_NOTES.md" -Raw }
+          if (-not $notes) { $notes = "MoonFros Player $env:RELEASE_TAG" }
+          $notes | Out-File -Encoding utf8 "$env:TEMP\notes.md"
+          gh release view "$env:RELEASE_TAG" --repo "${{ github.repository }}"
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload "$env:RELEASE_TAG" "$env:ZIP_NAME" --clobber --repo "${{ github.repository }}"
+          } else {
+            gh release create "$env:RELEASE_TAG" "$env:ZIP_NAME" --title "MoonFros Player $env:RELEASE_TAG" --notes-file "$env:TEMP\notes.md" --repo "${{ github.repository }}"
+          }
