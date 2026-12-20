@@ -1,6 +1,6 @@
 [package]
 name = "moonfros"
-version = "1.2.0"
+version = "1.2.1"
 description = "MoonFros Player - You shall not buffer."
 authors = ["Tentuitive Studios"]
 edition = "2021"

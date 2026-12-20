@@ -1,3 +1,12 @@
+# MoonFros Player 1.2.1
+
+- Opening screen: tap anywhere to skip; the Skip button is gone
+- The app always opens on Home, never on Library
+- Player: a quiet "Fix video" button in the controls, plus a hint when frames drop or the picture freezes
+- Player: if the picture freezes, the app tries another video output by itself once
+- Fix video now keeps your place in the video, plus volume, speed and pause state
+- Backend fixes for playback edge cases
+
 # MoonFros Player 1.2.0
 
 - Larger, crisp artwork: TMDB covers in 780px, backdrops in full size, AniList covers in extra large

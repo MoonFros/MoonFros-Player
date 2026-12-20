@@ -654,3 +654,23 @@ back door.
   webview host and the top window at once. A debug command
   `uitest_video_windows` proves no video window is left; the on-screen test
   checks it is 0 after closing the player.
+
+## D31 — Start on Home, tap-to-skip splash, quiet Fix video reminder (1.2.1)
+
+- **Version 1.2.1.** Bumped in `package.json`, `Cargo.toml`, `Cargo.lock`,
+  `tauri.conf.json`.
+- **Start on Home.** Shell starts with `page = "home"` and resets the hash to
+  `#/home` with `history.replaceState` at launch, so the app never opens on
+  Library, whatever page was open last time.
+- **Tap anywhere to skip.** The splash closes when the user clicks or taps
+  anywhere on it (Enter, Space and Esc also work). The Skip button is gone;
+  a quiet line at the bottom says "Tap anywhere to skip". It still closes by
+  itself after 4 seconds.
+- **Fix video reminder.** The player controls carry a quiet "Fix video" pill.
+  A hint line appears when frames are dropping, when a backup video output is
+  in use, or when the picture freezes. The help panel mentions Fix video too.
+- **Player robustness.** A watchdog checks the playback position every second.
+  If the picture stays frozen for 5 seconds while playing, the app switches
+  video output once by itself, and then shows the Fix video hint. `player_fix_video`
+  keeps the viewer's time, volume, speed and pause state, and the old output
+  stays alive until the new one works.

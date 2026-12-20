@@ -2164,9 +2164,11 @@ const UI_UPGRADE_TEST_SCRIPT: &str = r#"
       return;
     }
     log('player open title=' + st.title + ' dur=' + (st.duration || 0).toFixed(1));
+    if (!text().includes('Fix video')) fails.push('player has no Fix video reminder');
     if (!clickTitle('Picture, subtitle')) fails.push('no player settings button');
     await sleep(900);
     const adj = text();
+    if (!adj.includes('Fix video')) fails.push('player panel has no Fix video button');
     if (!adj.includes('Bookmarks')) fails.push('player panel has no Bookmarks');
     if (!adj.includes('Subtitle size')) fails.push('player panel has no subtitle size');
     if (!adj.includes('Subtitle position')) fails.push('player panel has no subtitle position');
@@ -2273,7 +2275,17 @@ const UI_TOUR_TEST_SCRIPT: &str = r#"
     const probeMode = await inv('uitest_mode').catch((e) => 'ERR ' + e);
     log('uitest_mode=' + JSON.stringify(probeMode) + ' winMode=' + JSON.stringify(window.__MF_UITEST_MODE));
     await step('splash');
-    await sleep(4200);
+    await sleep(1300);
+    let homeText = '';
+    let startHome = false;
+    const startHash = window.location.hash;
+    for (let i = 0; i < 15 && !startHome; i++) {
+      await sleep(300);
+      homeText = document.body.innerText || '';
+      startHome = startHash === '#/home' && (homeText.includes('Browse by genre') || homeText.includes('Your library is empty') || homeText.includes('Continue watching'));
+    }
+    log('start page hash=' + startHash + ' home=' + startHome);
+    if (!startHome) log('FAIL start page is not Home');
     let onLibrary = false;
     for (let i = 0; i < 120 && !onLibrary; i++) {
       const b = buttons().find((e) => e.getAttribute('title') === 'Library');
@@ -2305,6 +2317,16 @@ const UI_TOUR_TEST_SCRIPT: &str = r#"
     nav('Home'); await sleep(2800); await step('home'); await sleep(1800);
     nav('Movies'); await sleep(2400); await step('movies'); await sleep(1800);
     click('Details'); await sleep(2800); await step('details'); await sleep(1800);
+    const playBtn = buttons().find((b) => /^(Play|Resume)/.test((b.textContent || '').trim()));
+    if (playBtn) {
+      playBtn.click();
+      await sleep(3200);
+      await step('player');
+      await sleep(1600);
+      const closeBtn = buttons().find((b) => (b.getAttribute('title') || '').startsWith('Close player'));
+      if (closeBtn) closeBtn.click();
+      await sleep(1800);
+    }
     nav('Settings'); await sleep(2000);
     const upd = Array.from(document.querySelectorAll('h3')).find((h) => (h.textContent || '').trim() === 'App updates');
     if (upd) upd.scrollIntoView({ block: 'center' });

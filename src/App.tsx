@@ -1810,6 +1810,10 @@ function Player({
   const nextRef = useRef<NextEpisode | null>(null);
   const [panel, setPanel] = useState<"help" | "episodes" | "info" | "adjust" | null>(null);
   const [note, setNote] = useState<string | null>(null);
+  // A quiet hint about Fix video, shown when the picture drops frames or stops.
+  const [trouble, setTrouble] = useState<string | null>(null);
+  const fixing = useRef(false);
+  const stall = useRef({ pos: -1, since: 0, autoFixed: false });
   const noteTimer = useRef<number | null>(null);
   const [mini] = useState(false);
   const [episodes, setEpisodes] = useState<LibEntry[]>([]);
@@ -1826,7 +1830,11 @@ function Player({
   const fullRef = useRef(false);
   useEffect(() => { fullRef.current = full; }, [full]);
   // A queued video reuses this screen, so allow the close button again.
-  useEffect(() => { closing.current = false; }, [path]);
+  useEffect(() => {
+    closing.current = false;
+    setTrouble(null);
+    stall.current = { pos: -1, since: Date.now(), autoFixed: false };
+  }, [path]);
 
   useEffect(() => {
     if (!full) {
@@ -1986,6 +1994,36 @@ function Player({
     };
   }, [path, start]);
 
+  // Watchdog: if the picture stays frozen while playing, try another video
+  // output once by itself, then remind the user about Fix video.
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      const s = lastStatus.current;
+      if (!s || !openRef.current || s.paused || s.ended || s.duration < 1 || s.width <= 0) {
+        stall.current.pos = -1;
+        return;
+      }
+      const now = Date.now();
+      const w = stall.current;
+      if (w.pos < 0 || Math.abs(s.position - w.pos) > 0.2) {
+        w.pos = s.position;
+        w.since = now;
+        setTrouble((cur) => (cur ? null : cur));
+        return;
+      }
+      if (now - w.since > 5000) {
+        w.since = now;
+        if (!w.autoFixed) {
+          w.autoFixed = true;
+          void fixVideo(true);
+        } else {
+          setTrouble("The picture is frozen. Press Fix video to try another output.");
+        }
+      }
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [path]);
+
   useEffect(() => {
     if (!status?.ended || askedNext.current) return;
     askedNext.current = true;
@@ -2010,6 +2048,13 @@ function Player({
   const tags = status ? [...new Set(status.tags)] : [];
   const episodeText = status?.season != null && status.episode != null
     ? `S${pad(status.season)}E${pad(status.episode)}` : "";
+  const fixHint =
+    trouble ??
+    (status && status.dropped > 40
+      ? "Frames are dropping. If the picture stutters, press Fix video."
+      : status?.software_video
+        ? "Backup video output in use. If the picture looks wrong, press Fix video."
+        : null);
 
   function flash(text: string) {
     setNote(text);
@@ -2114,13 +2159,25 @@ function Player({
     } catch (e) { setError(String(e)); }
   }
 
-  async function fixVideo() {
+  async function fixVideo(auto = false) {
+    if (fixing.current) return;
+    fixing.current = true;
+    if (auto) flash("Picture stopped. Trying another video output…");
     try {
       const s = await invoke<PlayerStatus>("player_fix_video");
       setStatus(s);
       lastStatus.current = s;
-      flash(`Video output: ${s.renderer || "fallback"}.`);
-    } catch (e) { setError(String(e)); }
+      setError(null);
+      setTrouble(null);
+      resumed.current = true;
+      stall.current = { pos: -1, since: Date.now(), autoFixed: stall.current.autoFixed };
+      flash(`Video output: ${s.output_label || s.renderer || "fallback"}.`);
+    } catch (e) {
+      setError(String(e));
+      setTrouble("Fix video could not start another output. Press Reload file, or try another file.");
+    } finally {
+      fixing.current = false;
+    }
   }
 
   async function closePlayer() {
@@ -2359,6 +2416,13 @@ function Player({
               </div>
 
               <div className="mf-controls-right">
+                <button
+                  className="mf-pill mf-fix-pill"
+                  onClick={() => void fixVideo()}
+                  title="Black, frozen or glitchy picture? Press Fix video to switch video output"
+                >
+                  <Icon name="fix" size={13} /> Fix video
+                </button>
                 <button className="mf-pill" onClick={cycleSpeed} title="Playback speed (T, [ / ])">
                   {(status?.speed ?? 1)}×
                 </button>
@@ -2397,6 +2461,13 @@ function Player({
               </div>
             </div>
 
+            {fixHint && (
+              <p className="mf-fix-note">
+                <Icon name="fix" size={12} />
+                <span>{fixHint}</span>
+                <button onClick={() => void fixVideo()}>Fix video</button>
+              </p>
+            )}
             {error && <p className="mt-2 rounded-md border border-red-500/30 bg-red-950/30 px-2 py-1 text-[11px] text-red-300">{error}</p>}
             {note && <p className="mt-2 rounded-md border border-[var(--mf-line)] bg-[var(--mf-hover)] px-2 py-1 text-[11px] text-[var(--mf-text-2)]">{note}</p>}
             {!mini && (
@@ -2600,6 +2671,9 @@ function Player({
                   ].map(([key, what]) => (
                     <div key={key} className="flex items-center gap-2"><kbd>{key}</kbd><span>{what}</span></div>
                   ))}
+                  <p className="col-span-full mt-2 text-[10px] text-[var(--mf-text-3)]">
+                    Black, frozen or glitchy picture, or no sound? Press <strong>Fix video</strong> in the player controls. The app also switches video output by itself when it can.
+                  </p>
                 </div>
               )}
             </div>
@@ -4273,7 +4347,8 @@ function CategoryPage({
 }
 
 function Shell() {
-  const [page, setPage] = useState<Page>(readPage);
+  // Every launch opens on Home, whatever page was open last time.
+  const [page, setPage] = useState<Page>("home");
   const [libTab, setLibTab] = useState<LibraryTab>("all");
   const [look, setLook] = useState<Appearance>({ theme: "dark", accent: "#7aa2ff" });
   const [profiles, setProfiles] = useState<Profile[]>([]);
@@ -4343,6 +4418,7 @@ function Shell() {
   }, []);
 
   useEffect(() => {
+    if (window.location.hash !== "#/home") window.history.replaceState(null, "", "#/home");
     const onHash = () => setPage(readPage());
     window.addEventListener("hashchange", onHash);
     void invoke<DbStatus>("db_status").then(setDb).catch((e) => setError(String(e)));
@@ -4350,12 +4426,9 @@ function Shell() {
     void invoke<string | null>("uitest_mode")
       .catch(() => null)
       .then((testMode) => {
-        const wizardAllowed =
-          !testMode ||
-          testMode === "p8" ||
-          testMode === "p8e" ||
-          testMode === "upgrade" ||
-          testMode === "tour";
+        // Only the onboarding tests see the wizard. Tour and upgrade tests
+        // start as a returning user, so the app opens on Home.
+        const wizardAllowed = !testMode || testMode === "p8" || testMode === "p8e";
         return invoke<OnboardingStatus>("onboarding_status").then((s) => {
           setOnboarding(!s.complete && wizardAllowed);
         });
@@ -4719,13 +4792,22 @@ function Splash({ onDone }: { onDone: () => void }) {
     return () => window.clearTimeout(timer);
   }, [onDone]);
   return (
-    <div className="mf-splash" role="dialog" aria-label="MoonFros Player opening">
+    <div
+      className="mf-splash"
+      role="button"
+      tabIndex={0}
+      aria-label="MoonFros Player opening. Tap anywhere to skip."
+      onClick={onDone}
+      onKeyDown={(e) => {
+        if (e.key === "Enter" || e.key === " " || e.key === "Escape") onDone();
+      }}
+    >
       <div className="mf-splash-glow" />
       <div className="mf-splash-mark">M</div>
       <div className="mf-splash-maker">{brand.maker.toUpperCase()}</div>
       <h1 className="mf-splash-title">MoonFros <span>Player</span></h1>
       <p className="mf-splash-slogan">{brand.slogan}</p>
-      <button className="mf-splash-skip" onClick={onDone}>Skip</button>
+      <p className="mf-splash-hint">Tap anywhere to skip</p>
     </div>
   );
 }

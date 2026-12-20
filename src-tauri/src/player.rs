@@ -828,6 +828,8 @@ pub fn player_cycle_track(kind: String) -> Result<PlayerStatus, String> {
 
 /// Moves to the next video-output plan and reloads the same file. This is the
 /// manual counterpart of the automatic fallback used when a file opens.
+/// Playback time, volume, speed and pause state carry over to the new output,
+/// and the old output stays alive until the replacement is confirmed working.
 #[tauri::command]
 pub fn player_fix_video(app: tauri::AppHandle) -> Result<PlayerStatus, String> {
     let current = {
@@ -837,14 +839,26 @@ pub fn player_fix_video(app: tauri::AppHandle) -> Result<PlayerStatus, String> {
         let Some(session) = guard.as_ref() else {
             return Err("no video is open".to_string());
         };
+        let time_pos = session.api.get_f64(session.mpv, "time-pos").unwrap_or(0.0);
+        let volume = session.api.get_f64(session.mpv, "volume").unwrap_or(70.0);
+        let speed = session.api.get_f64(session.mpv, "speed").unwrap_or(1.0);
+        let paused = session
+            .api
+            .get_string(session.mpv, "pause")
+            .map(|v| v == "yes" || v == "true")
+            .unwrap_or(false);
         (
             session.child,
             session.path.clone(),
             session.plan,
             session.rect,
+            time_pos,
+            volume,
+            speed,
+            paused,
         )
     };
-    let (child, path, plan, rect) = current;
+    let (child, path, plan, rect, time_pos, volume, speed, paused) = current;
     let mut last_error = String::new();
     let mut next = None;
     for step in 1..=PLANS.len() {
@@ -860,6 +874,15 @@ pub fn player_fix_video(app: tauri::AppHandle) -> Result<PlayerStatus, String> {
     let Some((api, mpv, plan)) = next else {
         return Err(format!("no video output worked: {last_error}"));
     };
+    // Carry the viewer's place and settings into the new output.
+    let _ = api.set_property(mpv, "volume", &format!("{:.0}", volume.clamp(0.0, 100.0)));
+    let _ = api.set_property(mpv, "speed", &format!("{:.2}", speed.clamp(0.25, 4.0)));
+    if time_pos > 1.0 {
+        let _ = api.run_command(mpv, &["seek", &format!("{time_pos:.2}"), "absolute"]);
+    }
+    if paused {
+        let _ = api.set_property(mpv, "pause", "yes");
+    }
     // The old instance is only dropped once the replacement is live.
     if let Some(old) = take_session() {
         old.api.terminate(old.mpv);
