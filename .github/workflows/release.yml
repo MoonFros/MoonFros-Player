@@ -26,8 +26,21 @@ jobs:
 
       - name: Download libmpv-2.dll
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          $release = Invoke-RestMethod -Uri "https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest" -Headers @{ "User-Agent" = "MoonFros-Player" }
+          $headers = @{ "User-Agent" = "MoonFros-Player"; "Authorization" = "Bearer $env:GH_TOKEN" }
+          $release = $null
+          for ($try = 1; $try -le 4; $try++) {
+            try {
+              $release = Invoke-RestMethod -Uri "https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest" -Headers $headers
+              break
+            } catch {
+              Write-Host "mpv release lookup failed (try $try): $_"
+              Start-Sleep -Seconds (5 * $try)
+            }
+          }
+          if (-not $release) { throw "Could not read the mpv release list" }
           $asset = $release.assets | Where-Object { $_.name -like "mpv-dev-x86_64-*.7z" } | Select-Object -First 1
           if (-not $asset) { throw "No mpv-dev-x86_64 archive found" }
           New-Item -ItemType Directory -Force -Path src-tauri/lib | Out-Null
