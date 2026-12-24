@@ -1,0 +1,18 @@
+{
+  "bundle": {
+    "resources": {
+      "lib/libmpv-2.dll": "libmpv-2.dll"
+    },
+    "fileAssociations": [
+      {
+        "ext": [
+          "mkv", "mp4", "m4v", "avi", "mov", "webm", "wmv",
+          "flv", "mpg", "mpeg", "ts", "m2ts", "ogv", "3gp"
+        ],
+        "name": "Video file",
+        "description": "Play this video in MoonFros Player",
+        "role": "Viewer"
+      }
+    ]
+  }
+}

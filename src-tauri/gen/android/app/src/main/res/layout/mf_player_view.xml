@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Native video view for the React player screen. No built-in controls:
+     the React page draws every control. TextureView so the video layers
+     correctly above the WebView. -->
+<studio.tentuitive.moonfros.PassThroughPlayerView
+    xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    app:resize_mode="fit"
+    app:shutter_background_color="#000000"
+    app:surface_type="texture_view"
+    app:use_controller="false" />

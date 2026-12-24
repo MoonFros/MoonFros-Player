@@ -4,6 +4,7 @@
 //! user's API key, stored in the local `settings` table and never in the repo.
 //! Provider responses are cached in `metadata_cache` for seven days.
 
+use moonfros_core::details::TitleDetails;
 use moonfros_core::metadata::{
     best_match, normalize_title, MetadataCandidate, MetadataProvider, MetadataQuery,
 };
@@ -161,6 +162,7 @@ fn collect_candidates(
     provider: &dyn MetadataProvider,
     title: &str,
     year: Option<u16>,
+    refresh: bool,
 ) -> Result<Vec<MetadataCandidate>, String> {
     let mut out: Vec<MetadataCandidate> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
@@ -172,7 +174,10 @@ fn collect_candidates(
             normalize_title(&query),
             qyear.map(|y| y.to_string()).unwrap_or_default()
         );
-        let found = match read_cache(conn, &cache_key)? {
+        // A refresh ignores the live cache and asks the provider again; the
+        // stale cache is still kept as the offline fallback below.
+        let cached = if refresh { None } else { read_cache(conn, &cache_key)? };
+        let found = match cached {
             Some(cached) => cached,
             None => match provider.search(&MetadataQuery {
                 title: query.clone(),
@@ -303,6 +308,7 @@ impl MetadataProvider for AniList {
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_string()),
                 aliases,
+                media_type: Some("anime".to_string()),
             });
         }
         Ok(out)
@@ -413,11 +419,21 @@ impl MetadataProvider for Tmdb {
                     .filter(|p| !p.is_empty())
                     .map(|p| format!("https://image.tmdb.org/t/p/original{p}")),
                 aliases,
+                media_type: item
+                    .get("media_type")
+                    .and_then(|v| v.as_str())
+                    .filter(|t| *t == "movie" || *t == "tv")
+                    .map(str::to_string),
             });
         }
         Ok(out)
     }
 }
+
+pub(crate) const DETAILS_OK: &str = "ok";
+pub(crate) const DETAILS_PARTIAL: &str = "partial";
+pub(crate) const DETAILS_UNAVAILABLE: &str = "unavailable";
+pub(crate) const DETAILS_SKIPPED: &str = "skipped";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct MetadataResult {
@@ -430,6 +446,14 @@ pub struct MetadataResult {
     pub backdrop_url: Option<String>,
     pub score: f64,
     pub query: String,
+    /// "movie", "tv" or "anime" when the provider told us.
+    pub media_type: Option<String>,
+    /// How the coordinated detail fetch went: ok, partial, unavailable or
+    /// skipped (search suggestions are fetched before any details are asked for).
+    pub details_status: String,
+    pub details_error: Option<String>,
+    /// Rating, cast and crew, studios and the series season list.
+    pub details: Option<TitleDetails>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -505,8 +529,156 @@ fn write_cache(
     .map_err(|e| e.to_string())
 }
 
-/// Parses `path`, asks the right provider, and returns the best match.
-pub fn fetch(conn: &mut Connection, path: &str) -> Result<MetadataResult, String> {
+/// Whether the path looks like an episode, used only as a hint when the
+/// provider did not tell us if the title is a film or a series.
+fn path_media_type(path: &str) -> &'static str {
+    let parsed = moonfros_core::parse_path(path);
+    if parsed.kind == moonfros_core::MediaKind::Episode
+        || parsed.season.is_some()
+        || parsed.episode.is_some()
+    {
+        "tv"
+    } else {
+        "movie"
+    }
+}
+
+fn infer_media_type(
+    conn: &Connection,
+    provider: &str,
+    provider_id: &str,
+    hint: Option<&str>,
+) -> String {
+    if let Some(h) = hint.map(str::trim).filter(|h| !h.is_empty()) {
+        return match h.to_ascii_lowercase().as_str() {
+            "tv" | "series" => "tv".to_string(),
+            "anime" => "anime".to_string(),
+            _ => "movie".to_string(),
+        };
+    }
+    if !provider.eq_ignore_ascii_case("tmdb") {
+        return "anime".to_string();
+    }
+    if let Ok(Some(show_id)) = crate::details::show_id_for(conn, provider, provider_id) {
+        if let Ok(has_episodes) = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM media_items WHERE show_id = ?1 AND kind = 'episode')",
+            params![show_id],
+            |r| r.get::<_, i64>(0),
+        ) {
+            if has_episodes != 0 {
+                return "tv".to_string();
+            }
+        }
+    }
+    "movie".to_string()
+}
+
+fn details_look_partial(d: &TitleDetails) -> bool {
+    d.genres.is_empty()
+        || d.rating.is_none()
+        || (d.cast_details.is_empty() && d.directors.is_empty() && d.writers.is_empty())
+}
+
+/// The coordinated detail fetch. Called after a match is saved or chosen:
+/// one provider request brings the basic fields, rating, cast and crew and -
+/// for series - the season-by-season episode data. Results are merged over
+/// what was stored, so an empty or partial answer never clears good metadata.
+/// A plain lookup reuses stored details (works offline); `refresh` asks the
+/// provider again and still falls back to the stored set when that fails.
+pub(crate) fn attach_details(
+    conn: &Connection,
+    result: &mut MetadataResult,
+    media_type_hint: Option<&str>,
+    refresh: bool,
+) {
+    let provider = result.provider.to_ascii_lowercase();
+    if provider != "anilist" && provider != "tmdb" {
+        result.details = None;
+        result.details_status = DETAILS_SKIPPED.to_string();
+        result.details_error = None;
+        return;
+    }
+    let existing = crate::details::show_id_for(conn, &result.provider, &result.provider_id)
+        .ok()
+        .flatten()
+        .and_then(|id| crate::details::show_details(conn, id).ok())
+        .filter(|d| !d.is_empty());
+    if !refresh {
+        if let Some(cached) = existing {
+            result.details_status = if details_look_partial(&cached) {
+                DETAILS_PARTIAL
+            } else {
+                DETAILS_OK
+            }
+            .to_string();
+            result.details = Some(cached);
+            result.details_error = None;
+            return;
+        }
+    }
+    let hint = media_type_hint.or(result.media_type.as_deref());
+    let media_type = infer_media_type(conn, &result.provider, &result.provider_id, hint);
+    let tmdb_key = crate::details::tmdb_key(conn).ok();
+    match crate::details::fetch_details(
+        &result.provider,
+        &result.provider_id,
+        &media_type,
+        tmdb_key.as_deref(),
+    ) {
+        Ok(fresh) if !fresh.is_empty() => {
+            let merged = match &existing {
+                Some(old) => crate::details::merge_details(old, &fresh),
+                None => fresh.clone(),
+            };
+            if let Ok(Some(show_id)) =
+                crate::details::show_id_for(conn, &result.provider, &result.provider_id)
+            {
+                if let Err(e) = crate::details::store_details(conn, show_id, &fresh) {
+                    tracing::warn!(error = %e, "title details were not stored");
+                }
+            }
+            result.details_status = if details_look_partial(&merged) {
+                DETAILS_PARTIAL
+            } else {
+                DETAILS_OK
+            }
+            .to_string();
+            result.details_error = None;
+            result.details = Some(merged);
+        }
+        // An empty answer is a failed detail fetch, not a reason to erase
+        // anything that was already known.
+        Ok(_) => {
+            result.details = existing;
+            result.details_status = if result.details.is_some() {
+                DETAILS_PARTIAL
+            } else {
+                DETAILS_UNAVAILABLE
+            }
+            .to_string();
+            result.details_error = Some("The provider returned no extra details.".to_string());
+        }
+        Err(e) => {
+            result.details = existing;
+            result.details_status = if result.details.is_some() {
+                DETAILS_PARTIAL
+            } else {
+                DETAILS_UNAVAILABLE
+            }
+            .to_string();
+            result.details_error = Some(e);
+        }
+    }
+}
+
+/// Parses `path`, asks the right provider, and returns the best match together
+/// with its details. `refresh` bypasses the search cache and asks the provider
+/// for the whole set again.
+pub(crate) fn fetch_with(
+    conn: &mut Connection,
+    path: &str,
+    refresh: bool,
+) -> Result<MetadataResult, String> {
     let parsed = moonfros_core::parse_path(path);
     let title = if parsed.title.is_empty() {
         parsed.file_name.clone()
@@ -526,7 +698,7 @@ pub fn fetch(conn: &mut Connection, path: &str) -> Result<MetadataResult, String
         Box::new(Tmdb { api_key: key })
     };
 
-    let candidates = collect_candidates(conn, provider.as_ref(), &title, parsed.year)?;
+    let candidates = collect_candidates(conn, provider.as_ref(), &title, parsed.year, refresh)?;
 
     if candidates.is_empty() {
         return Err(format!(
@@ -543,7 +715,7 @@ pub fn fetch(conn: &mut Connection, path: &str) -> Result<MetadataResult, String
         )
     })?;
 
-    let result = MetadataResult {
+    let mut result = MetadataResult {
         provider: best.provider.clone(),
         provider_id: best.provider_id.clone(),
         title: best.title.clone(),
@@ -553,6 +725,10 @@ pub fn fetch(conn: &mut Connection, path: &str) -> Result<MetadataResult, String
         backdrop_url: best.backdrop_url.clone(),
         score,
         query: title,
+        media_type: best.media_type.clone(),
+        details_status: DETAILS_SKIPPED.to_string(),
+        details_error: None,
+        details: None,
     };
     let _ = crate::library::save_metadata(
         conn,
@@ -568,7 +744,19 @@ pub fn fetch(conn: &mut Connection, path: &str) -> Result<MetadataResult, String
         },
     );
     cache_poster(conn, &result);
+    // The provider told us whether this is a film or a series; the path is
+    // only a fallback when an older cache entry has no media type.
+    let hint = result
+        .media_type
+        .clone()
+        .unwrap_or_else(|| path_media_type(path).to_string());
+    attach_details(conn, &mut result, Some(&hint), refresh);
     Ok(result)
+}
+
+/// Parses `path`, asks the right provider, and returns the best match.
+pub fn fetch(conn: &mut Connection, path: &str) -> Result<MetadataResult, String> {
+    fetch_with(conn, path, false)
 }
 
 fn provider_for(
@@ -598,6 +786,17 @@ pub fn search(
     year: Option<i64>,
     choice: Option<&str>,
 ) -> Result<Vec<MetadataResult>, String> {
+    search_with(conn, path, query, year, choice, false)
+}
+
+pub(crate) fn search_with(
+    conn: &mut Connection,
+    path: &str,
+    query: &str,
+    year: Option<i64>,
+    choice: Option<&str>,
+    refresh: bool,
+) -> Result<Vec<MetadataResult>, String> {
     let trimmed = query.trim();
     if trimmed.is_empty() {
         return Err("type a title to search for".to_string());
@@ -606,7 +805,7 @@ pub fn search(
     let is_anime = choice == Some("anilist") || (choice.is_none() && (parsed.is_anime || parsed.is_ova));
     let provider = provider_for(conn, is_anime, choice)?;
     let search_year = year.and_then(|y| u16::try_from(y).ok()).or(parsed.year);
-    let candidates = collect_candidates(conn, provider.as_ref(), trimmed, search_year)?;
+    let candidates = collect_candidates(conn, provider.as_ref(), trimmed, search_year, refresh)?;
     let score_query = clean_query(trimmed);
     let score_query = if score_query.is_empty() {
         trimmed
@@ -632,6 +831,10 @@ pub fn search(
                 backdrop_url: c.backdrop_url,
                 score,
                 query: trimmed.to_string(),
+                media_type: c.media_type,
+                details_status: DETAILS_SKIPPED.to_string(),
+                details_error: None,
+                details: None,
             };
             (score, result)
         })
@@ -723,33 +926,57 @@ pub async fn metadata_test_key(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn metadata_fetch(
     state: tauri::State<'_, crate::storage::Database>,
     path: String,
     query: Option<String>,
     year: Option<i64>,
     provider: Option<String>,
+    refresh: Option<bool>,
 ) -> Result<MetadataResult, String> {
     let db_path = state.path.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let refresh = refresh.unwrap_or(false);
         let mut conn = moonfros_core::db::open(&db_path).map_err(|e| e.to_string())?;
         match query.filter(|q| !q.trim().is_empty()) {
             // A typed query means the user picked the title. Take the best
             // result and store it, instead of failing a strict match.
             Some(q) => {
-                let mut found = search(&mut conn, &path, &q, year, provider.as_deref())?;
+                let mut found = search_with(&mut conn, &path, &q, year, provider.as_deref(), refresh)?;
                 if found.is_empty() {
                     return Err("no results".to_string());
                 }
-                let best = found.remove(0);
+                let mut best = found.remove(0);
                 store(&mut conn, &path, &best)?;
+                let hint = best
+                    .media_type
+                    .clone()
+                    .unwrap_or_else(|| path_media_type(&path).to_string());
+                attach_details(&conn, &mut best, Some(&hint), refresh);
                 Ok(best)
             }
-            None => match fetch(&mut conn, &path) {
+            None => match fetch_with(&mut conn, &path, refresh) {
                 Ok(result) => Ok(result),
-                // No network: answer from what is already saved.
+                // A refresh reports the failure instead of quietly showing the
+                // old copy. A plain lookup falls back to saved metadata offline.
+                Err(e) if refresh => Err(e),
                 Err(e) => match stored(&conn, &path)? {
-                    Some(saved) => Ok(saved),
+                    Some(mut saved) => {
+                        saved.details = stored_details_for_path(&conn, &path);
+                        saved.details_status = if saved.details.is_some() {
+                            DETAILS_OK
+                        } else {
+                            DETAILS_UNAVAILABLE
+                        }
+                        .to_string();
+                        saved.details_error = if saved.details.is_some() {
+                            None
+                        } else {
+                            Some(e)
+                        };
+                        Ok(saved)
+                    }
                     None => Err(e),
                 },
             },
@@ -757,6 +984,27 @@ pub async fn metadata_fetch(
     })
     .await
     .map_err(|e| format!("metadata task failed: {e}"))?
+}
+
+/// Details already stored for the show this file belongs to (offline answer).
+fn stored_details_for_path(conn: &Connection, path: &str) -> Option<TitleDetails> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT sh.details_json
+             FROM media_items mi
+             JOIN file_identities fi ON fi.media_item_id = mi.id
+             JOIN shows sh ON sh.id = mi.show_id
+             WHERE fi.absolute_path = ?1",
+            params![path],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    raw.as_deref()
+        .filter(|r| !r.trim().is_empty())
+        .and_then(|r| serde_json::from_str::<TitleDetails>(r).ok())
+        .filter(|d| !d.is_empty())
 }
 
 /// Searches with an edited title and returns the choices without saving one.
@@ -853,6 +1101,10 @@ pub(crate) fn stored(conn: &Connection, path: &str) -> Result<Option<MetadataRes
                 backdrop_url: r.get(6)?,
                 score: 1.0,
                 query: String::new(),
+                media_type: None,
+                details_status: DETAILS_SKIPPED.to_string(),
+                details_error: None,
+                details: None,
             })
         },
     )
@@ -860,8 +1112,10 @@ pub(crate) fn stored(conn: &Connection, path: &str) -> Result<Option<MetadataRes
     .map_err(|e| e.to_string())
 }
 
-/// Saves a search result the user picked from the list.
+/// Saves a search result the user picked from the list, then fetches the full
+/// detail set (rating, cast and crew, seasons) for it in the same call.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn metadata_apply(
     state: tauri::State<'_, crate::storage::Database>,
     path: String,
@@ -871,11 +1125,14 @@ pub async fn metadata_apply(
     year: Option<i64>,
     overview: String,
     poster_url: Option<String>,
-) -> Result<(), String> {
+    media_type: Option<String>,
+    refresh: Option<bool>,
+) -> Result<MetadataResult, String> {
     let db_path = state.path.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let refresh = refresh.unwrap_or(false);
         let mut conn = moonfros_core::db::open(&db_path).map_err(|e| e.to_string())?;
-        let result = MetadataResult {
+        let mut result = MetadataResult {
             provider,
             provider_id,
             title,
@@ -885,8 +1142,18 @@ pub async fn metadata_apply(
             backdrop_url: None,
             score: 1.0,
             query: String::new(),
+            media_type,
+            details_status: DETAILS_SKIPPED.to_string(),
+            details_error: None,
+            details: None,
         };
-        store(&mut conn, &path, &result)
+        store(&mut conn, &path, &result)?;
+        let hint = result
+            .media_type
+            .clone()
+            .unwrap_or_else(|| path_media_type(&path).to_string());
+        attach_details(&conn, &mut result, Some(&hint), refresh);
+        Ok(result)
     })
     .await
     .map_err(|e| format!("metadata task failed: {e}"))?
@@ -962,7 +1229,9 @@ pub async fn offline_cache_all(
 
 /// Applies metadata to one file only. A choice made for a file inside a show
 /// folder does not touch its siblings: that file becomes an independent item.
+/// Like `metadata_apply`, it returns the full detail set for the choice.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn metadata_apply_item(
     state: tauri::State<'_, crate::storage::Database>,
     path: String,
@@ -972,9 +1241,12 @@ pub async fn metadata_apply_item(
     year: Option<i64>,
     overview: String,
     poster_url: Option<String>,
-) -> Result<(), String> {
+    media_type: Option<String>,
+    refresh: Option<bool>,
+) -> Result<MetadataResult, String> {
     let db_path = state.path.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let refresh = refresh.unwrap_or(false);
         let conn = moonfros_core::db::open(&db_path).map_err(|e| e.to_string())?;
         let media_id = crate::library::media_item_for_path(&conn, &path)?
             .ok_or_else(|| "that file is not in the library".to_string())?;
@@ -1017,7 +1289,27 @@ pub async fn metadata_apply_item(
             params![title, provider, provider_id, media_id],
         )
         .map_err(|e| e.to_string())?;
-        Ok(())
+        let mut result = MetadataResult {
+            provider,
+            provider_id,
+            title,
+            year,
+            overview,
+            poster_url,
+            backdrop_url: None,
+            score: 1.0,
+            query: String::new(),
+            media_type,
+            details_status: DETAILS_SKIPPED.to_string(),
+            details_error: None,
+            details: None,
+        };
+        let hint = result
+            .media_type
+            .clone()
+            .unwrap_or_else(|| path_media_type(&path).to_string());
+        attach_details(&conn, &mut result, Some(&hint), refresh);
+        Ok(result)
     })
     .await
     .map_err(|e| format!("metadata task failed: {e}"))?

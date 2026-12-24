@@ -27,6 +27,11 @@ pub struct MetadataCandidate {
     /// alongside `title` so an English display title does not hide a match.
     #[serde(default)]
     pub aliases: Vec<String>,
+    /// What the provider says the title is: "movie", "tv" or "anime". Used to
+    /// ask for the right detail sheet (films have no seasons, series have no
+    /// runtime until an episode exists).
+    #[serde(default)]
+    pub media_type: Option<String>,
 }
 
 /// A metadata source. Implementations may do network I/O; call them off the UI
@@ -128,8 +133,9 @@ mod tests {
             year,
             overview: String::new(),
             poster_url: None,
-        backdrop_url: None,
+            backdrop_url: None,
             aliases: Vec::new(),
+            media_type: None,
         }
     }
 
@@ -195,8 +201,9 @@ mod tests {
                 year: Some(2023),
                 overview: String::new(),
                 poster_url: None,
-        backdrop_url: None,
+                backdrop_url: None,
                 aliases: Vec::new(),
+                media_type: None,
             },
             MetadataCandidate {
                 provider: "anilist".into(),
@@ -205,8 +212,9 @@ mod tests {
                 year: Some(2023),
                 overview: String::new(),
                 poster_url: None,
-        backdrop_url: None,
+                backdrop_url: None,
                 aliases: vec!["Sousou no Frieren".into()],
+                media_type: None,
             },
         ];
         let (best, score) = best_match("Sousou no Frieren", None, &list).unwrap();

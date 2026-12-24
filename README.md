@@ -1,9 +1,10 @@
 # MoonFros Player
 
-A private, local-first media centre for Windows 10/11. Point it at the folders
-you already have; it indexes them, fetches artwork and show details from TMDB or
-AniList, and plays everything through **libmpv** — behind an interface built like
-a streaming service.
+A private, local-first media centre for Windows 10/11 and Android 7.0+. Point it
+at the folders you already have (or pick a phone folder through Android's system
+picker); it indexes them, fetches artwork and show details from TMDB or AniList,
+and plays them through **libmpv** on Windows and **Media3 / ExoPlayer** on
+Android — behind an interface built like a streaming service.
 
 *You shall not buffer.*
 
@@ -35,10 +36,30 @@ a streaming service.
   duplicates and unmatched titles; and a Recap with charts by month, weekday
   and hour, a movies vs episodes ring, top genres, actors, directors, titles
   and a viewing personality.
-- **App updates from GitHub** — the app asks
-  `MoonFros/MoonFros-Player` for the newest release. A popup at start lists
-  what changed and gives the zip download; it never installs anything by
-  itself. Releases are built by `.github/workflows/release.yml` on `v*` tags.
+- **Android app** — same library, progress, profiles and artwork on a phone.
+  Pick folders with Storage Access Framework, play in landscape with ExoPlayer,
+  use tap/double-tap/swipe seek, volume and brightness, share the playing video,
+  and open videos from other apps with Open With or Share. Revoked folder access
+  is explained and fixed with "Pick folder again" without deleting anything.
+- **A player that recovers** — auto-hiding controls, remembered Fit / Fill /
+  Original / Stretch aspect modes, one-tap playback speed presets (0.5×, 0.75×,
+  1×, 1.25×, 1.5×, 2×) with 0.25× fine-tuning, desktop Picture-in-Picture,
+  automatic black-screen and frozen-picture detection with Fix video retries,
+  a manual Fix video button, and on-device diagnostics on both Windows and
+  Android.
+- **A library that looks after itself** — background checks, Scan for Changes,
+  Review and Rescan modes, New Content Discovered held for review, per-folder
+  and per-file Check Again / Locate / Remove (database only, confirmed) /
+  Ignore tools, and Available, Drive Disconnected, Folder Missing and File
+  Missing states. Offline folders never count as deleted.
+- **App updates from GitHub** — the app asks `MoonFros/MoonFros-Player` at start
+  and periodically. The popup lists the real release notes and offers Update
+  Now, Later and View Changes. On Windows the portable zip is downloaded over
+  HTTPS, checked against the published SHA-256 (SHA256SUMS.txt or the GitHub
+  asset digest), staged, swapped in by a helper after the app exits and
+  relaunched without touching `%APPDATA%\MoonFros`. On Android the APK is opened
+  through the browser so the system installer asks first. Releases are built by
+  `.github/workflows/release.yml` on `v*` tags.
 - **Large artwork and new details hero** — movie and series pages use a crisp
   full-size backdrop with a poster card; posters, backdrops and AniList covers
   use the larger image sizes.
@@ -59,6 +80,12 @@ a streaming service.
 - Node.js 20+ and npm
 - Visual Studio Build Tools with the C++ workload and a Windows 10/11 SDK
 - WebView2 runtime (preinstalled on Windows 11 and current Windows 10)
+
+For Android builds: Android SDK with platform 37, build-tools 36, NDK
+`27.2.12479018`, JDK 21 and the `aarch64-linux-android` Rust target. Release
+APKs are signed from the repository Actions secrets `ANDROID_KEYSTORE_BASE64`,
+`ANDROID_KEY_ALIAS` and `ANDROID_KEY_PASSWORD`; when they are not configured
+the workflow signs the APK with the debug key so it still installs.
 
 ## Install and run
 

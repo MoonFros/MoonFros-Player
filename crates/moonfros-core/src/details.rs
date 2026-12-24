@@ -16,6 +16,18 @@ pub struct CastMember {
     pub photo: Option<String>,
 }
 
+/// One season of a series, from the provider's season list.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct SeasonInfo {
+    pub season_number: i64,
+    pub name: String,
+    pub episode_count: i64,
+    pub air_date: Option<String>,
+    pub poster_path: Option<String>,
+    pub overview: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct TitleDetails {
@@ -40,6 +52,8 @@ pub struct TitleDetails {
     pub episodes: Option<i64>,
     pub anime_format: Option<String>,
     pub first_air_date: Option<String>,
+    /// Season-by-season episode counts and air dates for series.
+    pub season_list: Vec<SeasonInfo>,
 }
 
 impl TitleDetails {
@@ -53,6 +67,9 @@ impl TitleDetails {
             && self.studios.is_empty()
             && self.rating.is_none()
             && self.runtime.is_none()
+            && self.season_list.is_empty()
+            && self.seasons.is_none()
+            && self.episodes.is_none()
     }
 }
 
@@ -214,6 +231,58 @@ pub fn parse_tmdb(media_type: &str, json: &Value) -> TitleDetails {
     } else {
         text(json, "/release_date")
     };
+    // TMDB returns the season list with the main series response, so the same
+    // call that brings rating, cast and crew also brings episode counts.
+    let season_list: Vec<SeasonInfo> = if is_tv {
+        json.get("seasons")
+            .and_then(|s| s.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|s| {
+                        let season_number = s.get("season_number").and_then(|n| n.as_i64())?;
+                        let name = s
+                            .get("name")
+                            .and_then(|n| n.as_str())
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        let episode_count = s
+                            .get("episode_count")
+                            .and_then(|n| n.as_i64())
+                            .unwrap_or(0)
+                            .max(0);
+                        let air_date = s
+                            .get("air_date")
+                            .and_then(|n| n.as_str())
+                            .map(str::trim)
+                            .filter(|v| !v.is_empty())
+                            .map(str::to_string);
+                        let poster_path = s
+                            .get("poster_path")
+                            .and_then(|n| n.as_str())
+                            .filter(|v| !v.is_empty())
+                            .map(|p| format!("https://image.tmdb.org/t/p/w342{p}"));
+                        let overview = s
+                            .get("overview")
+                            .and_then(|n| n.as_str())
+                            .map(str::trim)
+                            .filter(|v| !v.is_empty())
+                            .map(str::to_string);
+                        Some(SeasonInfo {
+                            season_number,
+                            name,
+                            episode_count,
+                            air_date,
+                            poster_path,
+                            overview,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
 
     TitleDetails {
         genres,
@@ -236,6 +305,7 @@ pub fn parse_tmdb(media_type: &str, json: &Value) -> TitleDetails {
         episodes: if is_tv { int(json, "/number_of_episodes") } else { None },
         anime_format: None,
         first_air_date,
+        season_list,
     }
 }
 
@@ -397,6 +467,7 @@ pub fn parse_anilist(media: &Value) -> TitleDetails {
         episodes: media.get("episodes").and_then(|x| x.as_i64()).filter(|n| *n > 0),
         anime_format: media.get("format").and_then(|x| x.as_str()).map(str::to_string),
         first_air_date,
+        season_list: Vec::new(),
     }
 }
 
@@ -466,7 +537,12 @@ mod tests {
             "number_of_seasons": 5,
             "number_of_episodes": 62,
             "first_air_date": "2008-01-20",
-            "vote_average": 8.9
+            "vote_average": 8.9,
+            "seasons": [
+                {"season_number": 1, "name": "Season 1", "episode_count": 7, "air_date": "2008-01-20", "poster_path": "/s1.jpg", "overview": "First run."},
+                {"season_number": 0, "name": "Specials", "episode_count": 3, "air_date": null, "poster_path": null},
+                {"name": "No number"}
+            ]
         });
         let d = parse_tmdb("tv", &json);
         assert_eq!(d.keywords, vec!["crime"]);
@@ -476,6 +552,24 @@ mod tests {
         assert_eq!(d.seasons, Some(5));
         assert_eq!(d.episodes, Some(62));
         assert_eq!(d.first_air_date.as_deref(), Some("2008-01-20"));
+        assert_eq!(d.season_list.len(), 2);
+        assert_eq!(d.season_list[0].season_number, 1);
+        assert_eq!(d.season_list[0].episode_count, 7);
+        assert_eq!(d.season_list[0].air_date.as_deref(), Some("2008-01-20"));
+        assert_eq!(d.season_list[0].poster_path.as_deref(), Some("https://image.tmdb.org/t/p/w342/s1.jpg"));
+        assert_eq!(d.season_list[1].season_number, 0);
+        assert_eq!(d.season_list[1].name, "Specials");
+        assert!(d.season_list[1].air_date.is_none());
+    }
+
+    #[test]
+    fn movies_have_no_season_list() {
+        let json = json!({
+            "title": "A Film",
+            "seasons": [{"season_number": 1, "name": "Should be ignored", "episode_count": 3}]
+        });
+        let d = parse_tmdb("movie", &json);
+        assert!(d.season_list.is_empty());
     }
 
     #[test]

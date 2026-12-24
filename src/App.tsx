@@ -1,12 +1,14 @@
-import { Fragment, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { Fragment, useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { getCurrentWindow } from "@tauri-apps/api/window";
+import { currentMonitor, getCurrentWindow } from "@tauri-apps/api/window";
+import { LogicalSize, PhysicalPosition, PhysicalSize } from "@tauri-apps/api/dpi";
 import { artwork, useArtwork } from "./artwork";
 import { MetadataDialog } from "./MetadataDialog";
-import { EnrichPanel, HealthPanel, UpdatePanel, UpdatePopup, type UpdateInfo } from "./Panels";
+import { EnrichPanel, HealthPanel, UpdatePanel, UpdatePopup, isUpdatePostponed, type UpdateInfo } from "./Panels";
 import { brand } from "./brand";
+import { MobileChrome, type MobileNavItem } from "./mobile";
 import {
   Hero,
   Icon,
@@ -21,13 +23,22 @@ import {
   type SearchItem,
 } from "./ui";
 
+// True on Android. Set when app_platform answers, so screens lower in the tree
+// can branch without passing a prop down every level.
+let ANDROID = false;
+function onAndroid(): boolean {
+  return ANDROID;
+}
+
 type ScanReport = {
   folder: string;
   files_seen: number;
   added: number;
   updated: number;
+  moved?: number;
   missing: number;
   errors: string[];
+  warning?: string | null;
   duration_ms: number;
 };
 
@@ -35,13 +46,75 @@ type CleanupReport = { files: number; items: number };
 
 type LibraryTab = "all" | "movies" | "series" | "anime" | "review";
 
+type FolderStatus = "available" | "drive_disconnected" | "folder_missing";
+
 type FolderInfo = {
   id: number;
   path: string;
   files: number;
   missing: number;
   online: boolean;
+  status: FolderStatus;
+  last_checked_at: string | null;
 };
+
+/** New file found by a change scan, waiting for the user to add it. */
+type PendingFile = {
+  id: number;
+  folder_id: number;
+  folder: string;
+  path: string;
+  relative_path: string;
+  title: string;
+  size_bytes: number;
+  discovered_at: string;
+};
+
+/** Registered file that is not at its path while its folder is reachable. */
+type MissingFile = {
+  file_id: number;
+  media_item_id: number;
+  folder_id: number;
+  folder: string;
+  folder_status: FolderStatus;
+  title: string;
+  path: string;
+  relative_path: string;
+  size_bytes: number;
+  last_seen_at: string;
+  ignored: boolean;
+};
+
+type MaintenanceInfo = { pending: PendingFile[]; missing: MissingFile[] };
+
+type FolderScanResult = {
+  folder_id: number;
+  path: string;
+  status: FolderStatus;
+  files_seen: number;
+  added: number;
+  updated: number;
+  moved: number;
+  discovered: number;
+  missing: number;
+  errors: string[];
+  message: string | null;
+  duration_ms: number;
+};
+
+type ReconcileReport = {
+  folders: FolderScanResult[];
+  scanned: number;
+  skipped_offline: number;
+  added: number;
+  moved: number;
+  discovered: number;
+  missing: number;
+  duration_ms: number;
+};
+
+type CheckResult = { status: FolderStatus; message: string };
+type AcceptReport = { added: number; pending: number };
 
 type OnboardingStatus = { complete: boolean };
 
@@ -269,7 +342,45 @@ type PlayerStatus = {
   credits: TimeRange | null;
   audio: Track[];
   subtitle: Track[];
+  video_live: boolean;
+  audio_live: boolean;
+  aspect: string;
 };
+
+type Diagnosis = {
+  engine: string;
+  version: string;
+  output: string;
+  vo: string;
+  gpu_api: string;
+  gpu_context: string;
+  plan: number;
+  hwdec: string;
+  video_format: string;
+  width: number;
+  height: number;
+  video_live: boolean;
+  audio_live: boolean;
+  audio_codec: string;
+  dropped: number;
+  position: number;
+  duration: number;
+  paused: boolean;
+  aspect: string;
+  software_video: boolean;
+};
+
+const ASPECT_MODES = ["fit", "fill", "original", "stretch"] as const;
+const ASPECT_LABELS: Record<string, string> = {
+  fit: "Fit",
+  fill: "Fill",
+  original: "Original",
+  stretch: "Stretch",
+};
+/// Common playback speeds offered as one-tap presets in the player. T cycles
+/// through them; [ and ] fine-tune in 0.25× steps for anything in between.
+const SPEED_PRESETS = [0.5, 0.75, 1, 1.25, 1.5, 2] as const;
+const speedLabel = (speed: number) => `${Math.round(speed * 100) / 100}×`;
 
 type Chapter = { index: number; title: string; start: number };
 type TimeRange = { start: number; end: number };
@@ -317,6 +428,58 @@ function savedNumber(key: string, fallback: number, min: number, max: number): n
   } catch {
     return fallback;
   }
+}
+
+// View state that outlives a screen: the Library keeps its search, sort and
+// filters when you open a series and come back.
+const viewCache = new Map<string, unknown>();
+function useCachedState<T>(key: string, initial: T): [T, (value: T | ((cur: T) => T)) => void] {
+  const [value, setValue] = useState<T>(() =>
+    viewCache.has(key) ? (viewCache.get(key) as T) : initial
+  );
+  const set = useCallback(
+    (next: T | ((cur: T) => T)) => {
+      setValue((cur) => {
+        const resolved =
+          typeof next === "function" ? (next as (c: T) => T)(cur) : next;
+        viewCache.set(key, resolved);
+        return resolved;
+      });
+    },
+    [key]
+  );
+  return [value, set];
+}
+
+function folderStatusLabel(status: FolderStatus): string {
+  if (status === "drive_disconnected") return "Drive Disconnected";
+  if (status === "folder_missing") return "Folder Missing";
+  return "Available";
+}
+
+function isAndroidFolder(path: string): boolean {
+  return path.startsWith("content://");
+}
+
+/** Human label for an Android folder URI: "Shared storage · Movies". */
+function folderLabel(path: string): string {
+  if (!path.startsWith("content://")) return path;
+  try {
+    const raw = decodeURIComponent(path);
+    const at = raw.indexOf("/tree/");
+    if (at >= 0) {
+      const id = raw.slice(at + 6).split("/document/")[0];
+      const colon = id.indexOf(":");
+      const volume = colon >= 0 ? id.slice(0, colon) : "";
+      const rest = (colon >= 0 ? id.slice(colon + 1) : id).replace(/^\/+|\/+$/g, "");
+      const leaf = rest.split("/").filter(Boolean).pop() || rest || id;
+      const where = volume.toLowerCase() === "primary" ? "Shared storage" : volume || "Storage";
+      return `${where} · ${leaf}`;
+    }
+  } catch {
+    // Not a well-formed URI: show it as it is.
+  }
+  return path;
 }
 
 function Stat({ label, value }: { label: string; value: number | string }) {
@@ -1233,6 +1396,7 @@ function Library({
   onInfo,
   onGo,
   onOpenSeries,
+  onLibraryChanged,
 }: {
   db: DbStatus | null;
   dbError: string | null;
@@ -1245,23 +1409,39 @@ function Library({
   onInfo: (path: string) => void;
   onGo: (page: Page) => void;
   onOpenSeries: (title: string, focusEpisodeId: number | null) => void;
+  /** Tells the shell the library changed, so Home and lists refresh too. */
+  onLibraryChanged: () => void;
 }) {
   const [view, setView] = useState<LibraryOverview | null>(null);
+  const [maint, setMaint] = useState<MaintenanceInfo | null>(null);
   const [busy, setBusy] = useState(false);
+  const [scanning, setScanning] = useState(false);
   const [report, setReport] = useState<ScanReport | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<{ kind: "ok" | "warn"; text: string } | null>(null);
   const [pathInput, setPathInput] = useState("");
-  const [query, setQuery] = useState("");
-  const [sort, setSort] = useState<SortKey>("title");
-  const [watchFilter, setWatchFilter] = useState<"all" | "watched" | "unwatched">("all");
-  const [resFilter, setResFilter] = useState("all");
-  const [yearFilter, setYearFilter] = useState("all");
+  // Filters survive opening a series or movie and coming back.
+  const [query, setQuery] = useCachedState("lib.query", "");
+  const [sort, setSort] = useCachedState<SortKey>("lib.sort", "title");
+  const [watchFilter, setWatchFilter] = useCachedState<"all" | "watched" | "unwatched">(
+    "lib.watch",
+    "all"
+  );
+  const [resFilter, setResFilter] = useCachedState("lib.res", "all");
+  const [yearFilter, setYearFilter] = useCachedState("lib.year", "all");
   const [pendingRemove, setPendingRemove] = useState<string | null>(null);
+  const [pendingRemoveItem, setPendingRemoveItem] = useState<number | null>(null);
+  const [busyFolder, setBusyFolder] = useState<number | null>(null);
   const [cleanup, setCleanup] = useState<CleanupReport | null>(null);
 
   const reload = useCallback(async () => {
     try {
-      setView(await invoke<LibraryOverview>("library_overview"));
+      const [nextView, nextMaint] = await Promise.all([
+        invoke<LibraryOverview>("library_overview"),
+        invoke<MaintenanceInfo>("library_maintenance"),
+      ]);
+      setView(nextView);
+      setMaint(nextMaint);
     } catch (e) {
       setError(String(e));
     }
@@ -1280,21 +1460,32 @@ function Library({
       setBusy(true);
       setError(null);
       setReport(null);
+      setNotice(null);
       try {
         const result = await invoke<ScanReport>("library_scan", { path });
         setReport(result);
+        if (result.warning) setNotice({ kind: "warn", text: result.warning });
         await reload();
+        onLibraryChanged();
       } catch (e) {
         setError(String(e));
       } finally {
         setBusy(false);
       }
     },
-    [reload]
+    [reload, onLibraryChanged]
   );
 
   async function addFolder() {
     try {
+      if (onAndroid()) {
+        // Phone: the system folder picker returns a folder URI.
+        const uri = await invoke<string | null>("media_pick_folder");
+        if (!uri) return;
+        setPathInput(uri);
+        await scan(uri);
+        return;
+      }
       const dir = await openDialog({ directory: true, multiple: false });
       if (typeof dir === "string" && dir) {
         setPathInput(dir);
@@ -1313,6 +1504,7 @@ function Library({
       await invoke("library_folder_remove", { path });
       setPendingRemove(null);
       await reload();
+      onLibraryChanged();
     } catch (e) {
       setError(String(e));
     }
@@ -1320,8 +1512,10 @@ function Library({
 
   async function runCleanup() {
     try {
-      setCleanup(await invoke<CleanupReport>("library_cleanup_missing"));
+      const result = await invoke<CleanupReport>("library_cleanup_missing");
+      setCleanup(result);
       await reload();
+      onLibraryChanged();
     } catch (e) {
       setError(String(e));
     }
@@ -1329,8 +1523,208 @@ function Library({
 
   async function rescanAll() {
     if (!view) return;
+    setError(null);
     for (const folder of view.folders) {
+      // Offline folders are skipped: rescanning one must never look like a
+      // reason to drop its files.
+      if (folder.status !== "available") continue;
       await scan(folder.path);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Folder health, change scans and new/missing content
+  // -------------------------------------------------------------------------
+
+  function showFolderResult(result: FolderScanResult, fallbackLabel: string) {
+    if (result.status !== "available") {
+      setNotice({ kind: "warn", text: result.message ?? `${folderStatusLabel(result.status)}: ${result.path}` });
+      return;
+    }
+    if (result.message) {
+      setNotice({ kind: "warn", text: result.message });
+      return;
+    }
+    const bits = [`${result.files_seen} files checked`];
+    if (result.moved > 0) bits.push(`${result.moved} moved`);
+    if (result.discovered > 0) bits.push(`${result.discovered} new`);
+    if (result.added > 0) bits.push(`${result.added} added`);
+    bits.push(`${result.missing} missing`);
+    setNotice({ kind: result.missing > 0 || result.errors.length > 0 ? "warn" : "ok", text: `${fallbackLabel}: ${bits.join(" · ")}` });
+  }
+
+  /** Manual check of every folder that changed on disk: new files are held for review. */
+  async function scanForChanges() {
+    setScanning(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const report = await invoke<ReconcileReport>("library_reconcile", { folderId: null });
+      const bits = [`${report.scanned} folder${report.scanned === 1 ? "" : "s"} checked`];
+      if (report.discovered > 0) bits.push(`${report.discovered} new for review`);
+      if (report.moved > 0) bits.push(`${report.moved} moved`);
+      if (report.missing > 0) bits.push(`${report.missing} missing`);
+      if (report.skipped_offline > 0) bits.push(`${report.skipped_offline} offline, left untouched`);
+      const problems = report.folders.filter((f) => f.errors.length > 0 || (f.message && f.status === "available"));
+      setNotice({
+        kind: report.skipped_offline > 0 || report.missing > 0 || problems.length > 0 ? "warn" : "ok",
+        text: `Scan for Changes: ${bits.join(" · ")}.`,
+      });
+      await reload();
+      onLibraryChanged();
+    } catch (e) {
+      setNotice({ kind: "warn", text: String(e) });
+    } finally {
+      setScanning(false);
+    }
+  }
+
+  async function checkFolder(folder: FolderInfo) {
+    setBusyFolder(folder.id);
+    setError(null);
+    setNotice(null);
+    try {
+      // Reachable folders are checked incrementally (new files are held for
+      // review); offline folders only report their state and files are untouched.
+      const result = await invoke<FolderScanResult>("library_folder_check", { folderId: folder.id });
+      showFolderResult(result, folder.path);
+      await reload();
+      onLibraryChanged();
+    } catch (e) {
+      setNotice({ kind: "warn", text: String(e) });
+    } finally {
+      setBusyFolder(null);
+    }
+  }
+
+  async function locateFolder(folder: FolderInfo) {
+    try {
+      const dir = await openDialog({ directory: true, multiple: false });
+      if (typeof dir !== "string" || !dir) return;
+      setBusyFolder(folder.id);
+      setError(null);
+      setNotice(null);
+      const result = await invoke<FolderScanResult>("library_folder_relocate", { folderId: folder.id, path: dir });
+      showFolderResult(result, result.path);
+      await reload();
+      onLibraryChanged();
+    } catch (e) {
+      setNotice({ kind: "warn", text: String(e) });
+    } finally {
+      setBusyFolder(null);
+    }
+  }
+
+  /** Android: picks the same folder again so the system renews read access. */
+  async function repickFolder(folder: FolderInfo) {
+    setBusyFolder(folder.id);
+    setError(null);
+    setNotice(null);
+    try {
+      const uri = await invoke<string | null>("media_pick_folder");
+      if (!uri) return;
+      const result = await invoke<FolderScanResult>("library_folder_relocate", { folderId: folder.id, path: uri });
+      setPathInput(uri);
+      showFolderResult(result, folderLabel(result.path));
+      await reload();
+      onLibraryChanged();
+    } catch (e) {
+      setNotice({ kind: "warn", text: String(e) });
+    } finally {
+      setBusyFolder(null);
+    }
+  }
+
+  async function acceptPending(ids: number[], label: string) {
+    setError(null);
+    try {
+      const result = await invoke<AcceptReport>("library_pending_accept", { ids, folderId: null });
+      setNotice({
+        kind: "ok",
+        text: `Added ${result.added} new ${result.added === 1 ? "title" : "titles"} to the library${label}.`,
+      });
+      await reload();
+      onLibraryChanged();
+    } catch (e) {
+      setNotice({ kind: "warn", text: String(e) });
+    }
+  }
+
+  async function dismissPending(ids: number[], label: string) {
+    setError(null);
+    try {
+      await invoke<number>("library_pending_dismiss", { ids });
+      setNotice({ kind: "ok", text: `Dismissed ${ids.length} new ${ids.length === 1 ? "file" : "files"}${label}. They will not be offered again.` });
+      await reload();
+    } catch (e) {
+      setNotice({ kind: "warn", text: String(e) });
+    }
+  }
+
+  async function checkMissing(item: MissingFile) {
+    setError(null);
+    try {
+      if (item.folder_status !== "available") {
+        const folderResult = await invoke<FolderScanResult>("library_folder_check", { folderId: item.folder_id });
+        showFolderResult(folderResult, item.folder);
+      } else {
+        const result = await invoke<CheckResult>("library_item_check", { mediaItemId: item.media_item_id });
+        setNotice({ kind: result.status === "available" ? "ok" : "warn", text: result.message });
+      }
+      await reload();
+      onLibraryChanged();
+    } catch (e) {
+      setNotice({ kind: "warn", text: String(e) });
+    }
+  }
+
+  async function locateMissingItem(item: MissingFile) {
+    try {
+      const file = await openDialog({ directory: false, multiple: false });
+      if (typeof file !== "string" || !file) return;
+      const result = await invoke<CheckResult>("library_item_locate", { mediaItemId: item.media_item_id, path: file });
+      setNotice({ kind: "ok", text: result.message });
+      await reload();
+      onLibraryChanged();
+    } catch (e) {
+      setNotice({ kind: "warn", text: String(e) });
+    }
+  }
+
+  async function locateMissingFolder(item: MissingFile) {
+    try {
+      const dir = await openDialog({ directory: true, multiple: false });
+      if (typeof dir !== "string" || !dir) return;
+      const result = await invoke<FolderScanResult>("library_folder_relocate", { folderId: item.folder_id, path: dir });
+      showFolderResult(result, result.path);
+      await reload();
+      onLibraryChanged();
+    } catch (e) {
+      setNotice({ kind: "warn", text: String(e) });
+    }
+  }
+
+  async function ignoreMissing(item: MissingFile) {
+    setError(null);
+    try {
+      await invoke("library_item_ignore", { mediaItemId: item.media_item_id, ignored: true });
+      setNotice({ kind: "ok", text: `Ignored the missing file for “${item.title}”. It stays in your library.` });
+      await reload();
+    } catch (e) {
+      setNotice({ kind: "warn", text: String(e) });
+    }
+  }
+
+  async function removeMissingItem(item: MissingFile) {
+    setError(null);
+    try {
+      await invoke("library_item_remove", { mediaItemId: item.media_item_id });
+      setPendingRemoveItem(null);
+      setNotice({ kind: "ok", text: `Removed “${item.title}” from the library. The file on disk was not touched.` });
+      await reload();
+      onLibraryChanged();
+    } catch (e) {
+      setNotice({ kind: "warn", text: String(e) });
     }
   }
 
@@ -1460,15 +1854,217 @@ function Library({
             Add folder…
           </button>
           <button
+            onClick={() => void scanForChanges()}
+            disabled={scanning || busy || !view || view.folders.length === 0}
+            title="Check all folders for added, moved, renamed or missing files"
+            className="rounded-lg border border-[var(--mf-line-2)] px-3 py-1.5 text-xs text-[var(--mf-text-2)] transition hover:bg-[var(--mf-hover)] disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            {scanning ? "Checking folders…" : "Scan for Changes"}
+          </button>
+          <button
             onClick={rescanAll}
             disabled={busy || !view || view.folders.length === 0}
             className="rounded-lg border border-[var(--mf-line-2)] px-3 py-1.5 text-xs text-[var(--mf-text-2)] transition hover:bg-[var(--mf-hover)] disabled:cursor-not-allowed disabled:opacity-40"
           >
             Rescan all
           </button>
+          {(maint?.pending.length ?? 0) > 0 && (
+            <span className="rounded-full border border-[var(--mf-accent)]/50 px-2.5 py-1 text-[11px] text-[var(--mf-accent)]">
+              {maint!.pending.length} new for review
+            </span>
+          )}
+          {(maint?.missing.length ?? 0) > 0 && (
+            <span className="rounded-full border border-amber-400/50 px-2.5 py-1 text-[11px] text-amber-300">
+              {maint!.missing.length} missing
+            </span>
+          )}
         </div>
 
+        {notice && (
+          <p
+            role="status"
+            className={`break-words rounded-lg border px-3 py-2 text-xs ${
+              notice.kind === "ok"
+                ? "border-emerald-400/40 text-emerald-300"
+                : "border-amber-400/50 text-amber-200"
+            }`}
+          >
+            {notice.text}
+          </p>
+        )}
+
+        {maint && maint.pending.length > 0 && (
+          <section
+            aria-label="New Content Discovered"
+            className="rounded-xl border border-[var(--mf-accent)]/40 bg-[var(--mf-panel)] p-4"
+          >
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="text-sm font-semibold text-[var(--mf-text)]">
+                New Content Discovered{" "}
+                <span className="ml-1 text-[var(--mf-text-4)]">{maint.pending.length}</span>
+              </h2>
+              <span className="text-[11px] text-[var(--mf-text-3)]">
+                Found by a change scan. Nothing joins your library until you add it.
+              </span>
+              <span className="ml-auto flex flex-wrap gap-2">
+                <button
+                  onClick={() =>
+                    void acceptPending(
+                      maint.pending.map((p) => p.id),
+                      " from this list"
+                    )
+                  }
+                  className="rounded-md border border-[var(--mf-accent)]/60 px-2 py-1 text-[11px] text-[var(--mf-accent)] transition hover:bg-[var(--mf-hover)]"
+                >
+                  Add all
+                </button>
+                <button
+                  onClick={() => {
+                    if (window.confirm(`Dismiss all ${maint.pending.length} new files? They stay out of your library and will not be offered again.`)) {
+                      void dismissPending(maint.pending.map((p) => p.id), " from this list");
+                    }
+                  }}
+                  className="rounded-md border border-[var(--mf-line-2)] px-2 py-1 text-[11px] text-[var(--mf-text-2)] transition hover:bg-[var(--mf-hover)]"
+                >
+                  Dismiss all
+                </button>
+              </span>
+            </div>
+            <ul className="mt-2 space-y-1">
+              {maint.pending.map((p) => (
+                <li
+                  key={p.id}
+                  className="flex flex-wrap items-center gap-3 rounded-lg border border-[var(--mf-line)] bg-[var(--mf-panel-2,var(--mf-panel))] px-3 py-2"
+                >
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate text-xs font-medium text-[var(--mf-text)]">{p.title}</span>
+                    <span className="block truncate font-mono text-[10px] text-[var(--mf-text-4)]">
+                      {p.relative_path} · {onAndroid() ? folderLabel(p.folder) : p.folder}
+                    </span>
+                  </span>
+                  <span className="text-[11px] text-[var(--mf-text-4)]">{bytes(p.size_bytes)}</span>
+                  <button
+                    onClick={() => void acceptPending([p.id], "")}
+                    className="rounded-md border border-[var(--mf-accent)]/60 px-2 py-1 text-[11px] text-[var(--mf-accent)] transition hover:bg-[var(--mf-hover)]"
+                  >
+                    Add to Library
+                  </button>
+                  <button
+                    onClick={() => void dismissPending([p.id], "")}
+                    className="rounded-md border border-[var(--mf-line-2)] px-2 py-1 text-[11px] text-[var(--mf-text-2)] transition hover:bg-[var(--mf-hover)]"
+                  >
+                    Dismiss
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </section>
+        )}
+
+        {maint && maint.missing.length > 0 && (
+          <section
+            aria-label="Missing content"
+            className="rounded-xl border border-amber-400/40 bg-[var(--mf-panel)] p-4"
+          >
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="text-sm font-semibold text-[var(--mf-text)]">
+                Missing content{" "}
+                <span className="ml-1 text-[var(--mf-text-4)]">{maint.missing.length}</span>
+              </h2>
+              <span className="text-[11px] text-[var(--mf-text-3)]">
+                These titles stay in your library until you decide. Nothing was deleted from disk.
+              </span>
+            </div>
+            <ul className="mt-2 space-y-1">
+              {maint.missing.map((item) => {
+                const status = item.folder_status;
+                const badge =
+                  status === "available"
+                    ? "border-red-400/50 text-red-400"
+                    : status === "drive_disconnected"
+                      ? "border-amber-400/60 text-amber-300"
+                      : "border-orange-400/60 text-orange-300";
+                const busyFolderRow = busyFolder === item.folder_id;
+                return (
+                  <li
+                    key={item.file_id}
+                    className="flex flex-wrap items-center gap-2 rounded-lg border border-[var(--mf-line)] bg-[var(--mf-panel)] px-3 py-2"
+                  >
+                    <span className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${badge}`}>
+                      {folderStatusLabel(status)}
+                    </span>
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate text-xs font-medium text-[var(--mf-text)]">{item.title}</span>
+                      <span className="block truncate font-mono text-[10px] text-[var(--mf-text-4)]">
+                        {item.relative_path} · {onAndroid() ? folderLabel(item.folder) : item.folder}
+                      </span>
+                    </span>
+                    <button
+                      onClick={() => void checkMissing(item)}
+                      disabled={busyFolderRow}
+                      className="rounded-md border border-[var(--mf-line-2)] px-2 py-1 text-[11px] text-[var(--mf-text-2)] transition hover:bg-[var(--mf-hover)] disabled:opacity-40"
+                    >
+                      Check Again
+                    </button>
+                    {!onAndroid() && status === "available" && (
+                      <button
+                        onClick={() => void locateMissingItem(item)}
+                        className="rounded-md border border-[var(--mf-line-2)] px-2 py-1 text-[11px] text-[var(--mf-text-2)] transition hover:bg-[var(--mf-hover)]"
+                      >
+                        Locate File…
+                      </button>
+                    )}
+                    {!onAndroid() && (
+                      <button
+                        onClick={() => void locateMissingFolder(item)}
+                        disabled={busyFolderRow}
+                        className="rounded-md border border-[var(--mf-line-2)] px-2 py-1 text-[11px] text-[var(--mf-text-2)] transition hover:bg-[var(--mf-hover)] disabled:opacity-40"
+                      >
+                        Locate Folder…
+                      </button>
+                    )}
+                    {status === "available" && (
+                      <button
+                        onClick={() => void ignoreMissing(item)}
+                        title="Keep it in the library and hide this warning"
+                        className="rounded-md border border-[var(--mf-line-2)] px-2 py-1 text-[11px] text-[var(--mf-text-2)] transition hover:bg-[var(--mf-hover)]"
+                      >
+                        Ignore
+                      </button>
+                    )}
+                    {pendingRemoveItem === item.media_item_id ? (
+                      <>
+                        <button
+                          onClick={() => void removeMissingItem(item)}
+                          className="rounded-md border border-red-400/60 px-2 py-1 text-[11px] text-red-400"
+                        >
+                          Confirm remove
+                        </button>
+                        <button
+                          onClick={() => setPendingRemoveItem(null)}
+                          className="rounded-md border border-[var(--mf-line-2)] px-2 py-1 text-[11px] text-[var(--mf-text-2)]"
+                        >
+                          Cancel
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        onClick={() => setPendingRemoveItem(item.media_item_id)}
+                        title="Remove from the library only; the file on disk is untouched"
+                        className="rounded-md border border-[var(--mf-line-2)] px-2 py-1 text-[11px] text-[var(--mf-text-2)] transition hover:bg-[var(--mf-hover)]"
+                      >
+                        Remove from Library
+                      </button>
+                    )}
+                  </li>
+                );
+              })}
+            </ul>
+          </section>
+        )}
+
           <section className="rounded-xl border border-[var(--mf-line)] bg-[var(--mf-panel)] p-4">
+            {!onAndroid() && (
             <div className="flex flex-wrap gap-2">
               <input
                 value={pathInput}
@@ -1491,6 +2087,10 @@ function Library({
                 Play file
               </button>
             </div>
+            )}
+            {busy && onAndroid() && (
+              <p className="text-xs text-[var(--mf-text-3)]">Scanning the folder…</p>
+            )}
             {error && <p className="mt-2 text-xs text-red-400">{error}</p>}
             {report && (
               <p className="mt-2 break-all font-mono text-[11px] text-[var(--mf-text-3)]">
@@ -1618,56 +2218,113 @@ function Library({
                 </p>
               )}
               <ul className="mt-2 space-y-1">
-                {view.folders.map((folder) => (
-                  <li
-                    key={folder.id}
-                    className="flex flex-wrap items-center gap-3 rounded-lg border border-[var(--mf-line)] bg-[var(--mf-panel)] px-3 py-2"
-                  >
-                    <span
-                      title={folder.online ? "Online" : "Offline"}
-                      className={`h-2 w-2 shrink-0 rounded-full ${
-                        folder.online ? "bg-emerald-400" : "bg-red-400"
-                      }`}
-                    />
-                    <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-[var(--mf-text-3)]">
-                      {folder.path}
-                    </span>
-                    <span className="text-[11px] text-[var(--mf-text-4)]">
-                      {folder.online ? "Online" : "Offline"} · {folder.files} files
-                      {folder.missing > 0 ? ` · ${folder.missing} missing` : ""}
-                    </span>
-                    <button
-                      onClick={() => scan(folder.path)}
-                      disabled={busy}
-                      className="rounded-md border border-[var(--mf-line-2)] px-2 py-1 text-[11px] text-[var(--mf-text-2)] transition hover:bg-[var(--mf-hover)] disabled:opacity-40"
+                {view.folders.map((folder) => {
+                  const status = folder.status;
+                  const badge =
+                    status === "available"
+                      ? "border-emerald-400/50 text-emerald-400"
+                      : status === "drive_disconnected"
+                        ? "border-amber-400/60 text-amber-300"
+                        : "border-orange-400/60 text-orange-300";
+                  const folderBusy = busyFolder === folder.id;
+                  return (
+                    <li
+                      key={folder.id}
+                      className="flex flex-wrap items-center gap-2 rounded-lg border border-[var(--mf-line)] bg-[var(--mf-panel)] px-3 py-2"
                     >
-                      Rescan
-                    </button>
-                    {pendingRemove === folder.path ? (
-                      <>
-                        <button
-                          onClick={() => void removeFolder(folder.path)}
-                          className="rounded-md border border-red-400/60 px-2 py-1 text-[11px] text-red-400"
-                        >
-                          Confirm remove
-                        </button>
-                        <button
-                          onClick={() => setPendingRemove(null)}
-                          className="rounded-md border border-[var(--mf-line-2)] px-2 py-1 text-[11px] text-[var(--mf-text-2)]"
-                        >
-                          Cancel
-                        </button>
-                      </>
-                    ) : (
-                      <button
-                        onClick={() => setPendingRemove(folder.path)}
-                        className="rounded-md border border-[var(--mf-line-2)] px-2 py-1 text-[11px] text-[var(--mf-text-2)] transition hover:bg-[var(--mf-hover)]"
+                      <span
+                        title={folderStatusLabel(status)}
+                        className={`h-2 w-2 shrink-0 rounded-full ${
+                          status === "available" ? "bg-emerald-400" : "bg-amber-400"
+                        }`}
+                      />
+                      <span
+                        className="min-w-0 flex-1 truncate font-mono text-[11px] text-[var(--mf-text-3)]"
+                        title={folder.path}
                       >
-                        Remove
+                        {onAndroid() ? folderLabel(folder.path) : folder.path}
+                      </span>
+                      <span className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${badge}`}>
+                        {folderStatusLabel(status)}
+                      </span>
+                      <span className="text-[11px] text-[var(--mf-text-4)]">
+                        {folder.files} files
+                        {folder.missing > 0 ? ` · ${folder.missing} missing` : ""}
+                        {status !== "available" ? " · files kept" : ""}
+                      </span>
+                      <button
+                        onClick={() => void checkFolder(folder)}
+                        disabled={folderBusy}
+                        title="Check this folder again"
+                        className="rounded-md border border-[var(--mf-line-2)] px-2 py-1 text-[11px] text-[var(--mf-text-2)] transition hover:bg-[var(--mf-hover)] disabled:opacity-40"
+                      >
+                        {folderBusy ? "Checking…" : "Check Again"}
                       </button>
-                    )}
-                  </li>
-                ))}
+                      {!onAndroid() && status !== "available" && (
+                        <button
+                          onClick={() => void locateFolder(folder)}
+                          disabled={folderBusy}
+                          title="Point to where this folder is now"
+                          className="rounded-md border border-[var(--mf-line-2)] px-2 py-1 text-[11px] text-[var(--mf-text-2)] transition hover:bg-[var(--mf-hover)] disabled:opacity-40"
+                        >
+                          Locate Folder…
+                        </button>
+                      )}
+                      {onAndroid() && isAndroidFolder(folder.path) && (
+                        <button
+                          onClick={() => void repickFolder(folder)}
+                          disabled={folderBusy}
+                          title="Pick this folder again so Android renews the app's read access"
+                          className="rounded-md border border-[var(--mf-accent)]/60 px-2 py-1 text-[11px] text-[var(--mf-accent)] transition hover:bg-[var(--mf-hover)] disabled:opacity-40"
+                        >
+                          Pick folder again
+                        </button>
+                      )}
+                      <button
+                        onClick={() => scan(folder.path)}
+                        disabled={busy || folderBusy}
+                        title="Scan every file in this folder now"
+                        className="rounded-md border border-[var(--mf-line-2)] px-2 py-1 text-[11px] text-[var(--mf-text-2)] transition hover:bg-[var(--mf-hover)] disabled:opacity-40"
+                      >
+                        Rescan
+                      </button>
+                      {pendingRemove === folder.path ? (
+                        <>
+                          <button
+                            onClick={() => void removeFolder(folder.path)}
+                            className="rounded-md border border-red-400/60 px-2 py-1 text-[11px] text-red-400"
+                          >
+                            Confirm remove
+                          </button>
+                          <button
+                            onClick={() => setPendingRemove(null)}
+                            className="rounded-md border border-[var(--mf-line-2)] px-2 py-1 text-[11px] text-[var(--mf-text-2)]"
+                          >
+                            Cancel
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          onClick={() => setPendingRemove(folder.path)}
+                          title="Remove this folder from the library (files on disk are untouched)"
+                          className="rounded-md border border-[var(--mf-line-2)] px-2 py-1 text-[11px] text-[var(--mf-text-2)] transition hover:bg-[var(--mf-hover)]"
+                        >
+                          Remove
+                        </button>
+                      )}
+                      {onAndroid() && isAndroidFolder(folder.path) && status !== "available" && (
+                        <p className="w-full rounded-md border border-amber-400/30 bg-amber-400/5 px-2 py-1.5 text-[11px] leading-relaxed text-amber-200">
+                          Android no longer lets the app read this folder (the system can revoke access after
+                          an update, clearing app data, or a long time unused). Nothing was deleted: the{" "}
+                          {folder.files} registered {folder.files === 1 ? "file stays" : "files stay"} in your
+                          library. Use <strong>Pick folder again</strong> to restore access, or remove the
+                          folder and add it again with <strong>Add folder…</strong>. Videos kept in shared
+                          storage can also be found through MediaStore while the folder grant is restricted.
+                        </p>
+                      )}
+                    </li>
+                  );
+                })}
               </ul>
             </section>
           )}
@@ -1784,6 +2441,7 @@ function Player({
   onNext,
   onPrev,
   onGoSeries,
+  mobile,
 }: {
   path: string;
   start: number;
@@ -1792,6 +2450,7 @@ function Player({
   onNext: (path: string) => void;
   onPrev: (path: string) => void;
   onGoSeries: (seriesKey: string, focusId: number | null) => void;
+  mobile: boolean;
 }) {
   const surfaceRef = useRef<HTMLDivElement>(null);
   const [status, setStatus] = useState<PlayerStatus | null>(null);
@@ -1809,35 +2468,101 @@ function Player({
   const askedNext = useRef(false);
   const nextRef = useRef<NextEpisode | null>(null);
   const [panel, setPanel] = useState<"help" | "episodes" | "info" | "adjust" | null>(null);
+  const panelRef = useRef(panel);
+  useEffect(() => { panelRef.current = panel; }, [panel]);
   const [note, setNote] = useState<string | null>(null);
   // A quiet hint about Fix video, shown when the picture drops frames or stops.
   const [trouble, setTrouble] = useState<string | null>(null);
   const fixing = useRef(false);
-  const stall = useRef({ pos: -1, since: 0, autoFixed: false });
+  const stall = useRef({ pos: -1, since: 0 });
+  const blackSince = useRef(0);
+  const autoFixes = useRef(0);
+  const reported = useRef(false);
   const noteTimer = useRef<number | null>(null);
+  const [diagnosis, setDiagnosis] = useState<Diagnosis | null>(null);
+  const [diagOpen, setDiagOpen] = useState(false);
+  const [diagError, setDiagError] = useState<string | null>(null);
   const [mini] = useState(false);
   const [episodes, setEpisodes] = useState<LibEntry[]>([]);
   const [infoText, setInfoText] = useState("");
   const [bookmarks, setBookmarks] = useState<Bookmark[]>([]);
   const [subSize, setSubSize] = useState(() => savedNumber("mf.subSize", 55, 20, 120));
   const [subPos, setSubPos] = useState(() => savedNumber("mf.subPos", 90, 0, 100));
-  // Full screen hides the bars after a couple of idle seconds, like VLC.
+  // Full screen and picture-in-picture hide the bars after a couple of idle
+  // seconds, like VLC. Phones hide them too while a video plays.
   const [full, setFull] = useState(false);
+  const [pipped, setPipped] = useState(false);
   const [chrome, setChrome] = useState(true);
+  const chromeRef = useRef(true);
+  useEffect(() => { chromeRef.current = chrome; }, [chrome]);
   const closing = useRef(false);
   const lastActivity = useRef(Date.now());
   const cursor = useRef<[number, number] | null>(null);
   const fullRef = useRef(false);
+  const pipRef = useRef(false);
+  const pipSaved = useRef<{ x: number; y: number; w: number; h: number; full: boolean } | null>(null);
   useEffect(() => { fullRef.current = full; }, [full]);
+  useEffect(() => { pipRef.current = pipped; }, [pipped]);
+  const playing = !!status && !status.paused && !status.ended;
+  const playingRef = useRef(false);
+  useEffect(() => { playingRef.current = playing; }, [playing]);
+  const [aspect, setAspect] = useState<string>(() => {
+    try {
+      const raw = window.localStorage.getItem("mf.aspect");
+      if (raw && (ASPECT_MODES as readonly string[]).includes(raw)) return raw;
+    } catch { /* storage may be unavailable */ }
+    return "fit";
+  });
+  const aspectRef = useRef(aspect);
+  useEffect(() => { aspectRef.current = aspect; }, [aspect]);
+  // Phone gestures: an active touch drag plus the double-tap bookkeeping.
+  const [gesture, setGesture] = useState<{ kind: "seek" | "volume" | "brightness"; text: string; value: number } | null>(null);
+  const gestureRef = useRef<typeof gesture>(null);
+  useEffect(() => { gestureRef.current = gesture; }, [gesture]);
+  const [, setBrightness] = useState(100);
+  const brightnessRef = useRef(100);
+  const touch = useRef<{
+    id: number;
+    x: number;
+    y: number;
+    mode: "none" | "seek" | "volume" | "brightness";
+    startPos: number;
+    startVol: number;
+    startBright: number;
+    target: number;
+    wasChrome: boolean;
+    moved: boolean;
+    rect: DOMRect;
+  } | null>(null);
+  const tap = useRef<{ timer: number | null; last: number; x: number; y: number }>({ timer: null, last: 0, x: 0, y: 0 });
+  const throttle = useRef({ volume: 0, brightness: 0 });
   // A queued video reuses this screen, so allow the close button again.
   useEffect(() => {
     closing.current = false;
     setTrouble(null);
-    stall.current = { pos: -1, since: Date.now(), autoFixed: false };
+    setDiagnosis(null);
+    setDiagOpen(false);
+    setDiagError(null);
+    setGesture(null);
+    setBrightness(100);
+    brightnessRef.current = 100;
+    fixing.current = false;
+    autoFixes.current = 0;
+    reported.current = false;
+    blackSince.current = 0;
+    stall.current = { pos: -1, since: Date.now() };
+    lastActivity.current = Date.now();
+    setChrome(true);
   }, [path]);
 
+  const markActive = () => {
+    lastActivity.current = Date.now();
+    if (!chromeRef.current) setChrome(true);
+  };
+
+  const immersive = full || pipped;
   useEffect(() => {
-    if (!full) {
+    if (!immersive && !mobile) {
       setChrome(true);
       return;
     }
@@ -1846,10 +2571,24 @@ function Player({
       setChrome(true);
     };
     const timer = window.setInterval(() => {
-      if (Date.now() - lastActivity.current > 2800) setChrome(false);
+      if (panelRef.current || gestureRef.current) {
+        lastActivity.current = Date.now();
+        return;
+      }
+      if (!playingRef.current) {
+        if (!chromeRef.current) setChrome(true);
+        return;
+      }
+      if (Date.now() - lastActivity.current > 3200) {
+        if (chromeRef.current) setChrome(false);
+      }
     }, 300);
-    window.addEventListener("pointermove", show);
-    window.addEventListener("pointerdown", show);
+    // On desktop the native video window hides the pointer from the page,
+    // so pointer movement is read from the cursor poll below.
+    if (!mobile) {
+      window.addEventListener("pointermove", show);
+      window.addEventListener("pointerdown", show);
+    }
     window.addEventListener("keydown", show);
     show();
     return () => {
@@ -1858,7 +2597,7 @@ function Player({
       window.removeEventListener("pointerdown", show);
       window.removeEventListener("keydown", show);
     };
-  }, [full]);
+  }, [immersive, mobile]);
 
   useEffect(() => {
     let cancelled = false;
@@ -1883,6 +2622,15 @@ function Player({
             setStatus(s);
             lastStatus.current = s;
             openRef.current = true;
+            // Restore the saved aspect mode before the first frames settle.
+            void invoke<PlayerStatus>("player_set_aspect", { mode: aspectRef.current })
+              .then((st) => {
+                if (!cancelled && st.open) {
+                  setStatus(st);
+                  lastStatus.current = st;
+                }
+              })
+              .catch(() => {});
             // Apply the saved subtitle look before the first subtitle frame.
             void invoke<PlayerStatus>("player_subtitle_style", {
               size: savedNumber("mf.subSize", 55, 20, 120),
@@ -1928,7 +2676,7 @@ function Player({
       void invoke("player_raise").catch(() => {});
       // The video window sits over the page, so moving the mouse over it never
       // reaches the page. Watch the pointer here to bring the controls back.
-      if (fullRef.current) {
+      if ((fullRef.current || pipRef.current) && !mobile) {
         void invoke<[number, number] | null>("cursor_position")
           .then((point) => {
             if (!point) return;
@@ -1994,35 +2742,56 @@ function Player({
     };
   }, [path, start]);
 
-  // Watchdog: if the picture stays frozen while playing, try another video
-  // output once by itself, then remind the user about Fix video.
+  // Watchdog for a black or frozen picture. While the clock is moving:
+  //  * sound decoding but no live video output -> black screen;
+  //  * a picture size is known but the position does not advance -> frozen.
+  // The player repairs itself with up to two Fix video attempts per file,
+  // then explains the problem in plain words and offers the diagnostics.
   useEffect(() => {
     const id = window.setInterval(() => {
       const s = lastStatus.current;
-      if (!s || !openRef.current || s.paused || s.ended || s.duration < 1 || s.width <= 0) {
-        stall.current.pos = -1;
+      if (!s || !openRef.current || !s.open || s.paused || s.ended || s.duration < 1 || s.position < 0.3) {
+        blackSince.current = 0;
+        stall.current = { pos: -1, since: Date.now() };
         return;
       }
       const now = Date.now();
+      const isBlack = s.audio_live && !s.video_live;
+      if (isBlack) {
+        if (!blackSince.current) blackSince.current = now;
+      } else {
+        blackSince.current = 0;
+      }
       const w = stall.current;
       if (w.pos < 0 || Math.abs(s.position - w.pos) > 0.2) {
         w.pos = s.position;
         w.since = now;
-        setTrouble((cur) => (cur ? null : cur));
-        return;
       }
-      if (now - w.since > 5000) {
-        w.since = now;
-        if (!w.autoFixed) {
-          w.autoFixed = true;
-          void fixVideo(true);
-        } else {
-          setTrouble("The picture is frozen. Press Fix video to try another output.");
-        }
+      // While the picture is healthy, forget the last reported trouble so a
+      // later problem is announced again.
+      if (!isBlack && s.video_live && now - w.since < 1500 && reported.current && !trouble) {
+        reported.current = false;
+      }
+      const blackFor = blackSince.current ? now - blackSince.current : 0;
+      const stalledFor = now - w.since;
+      const bad = blackFor > 3000 || (s.width > 0 && stalledFor > 4000);
+      if (!bad || fixing.current) return;
+      if (autoFixes.current < 2) {
+        autoFixes.current += 1;
+        void fixVideo(true);
+      } else if (!reported.current) {
+        reported.current = true;
+        setTrouble(
+          isBlack
+            ? "Sound is playing but the picture is black. The player already tried another output. Press Fix video to try again, or open Details."
+            : "The picture is frozen. The player already tried another output. Press Fix video to try again, or open Details."
+        );
+        void loadDiagnosis();
       }
     }, 1000);
     return () => window.clearInterval(id);
-  }, [path]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [path, trouble]);
 
   useEffect(() => {
     if (!status?.ended || askedNext.current) return;
@@ -2054,12 +2823,24 @@ function Player({
       ? "Frames are dropping. If the picture stutters, press Fix video."
       : status?.software_video
         ? "Backup video output in use. If the picture looks wrong, press Fix video."
-        : null);
+        : status && status.audio_live && !status.video_live && playing
+          ? "Sound is playing but no picture yet. If the screen stays black, press Fix video."
+          : null);
 
   function flash(text: string) {
     setNote(text);
     if (noteTimer.current) window.clearTimeout(noteTimer.current);
     noteTimer.current = window.setTimeout(() => setNote(null), 2400);
+  }
+
+  /** Android: opens the system share sheet for the file that is playing. */
+  async function shareVideo() {
+    if (!path) return;
+    try {
+      await invoke("media_share_file", { path });
+    } catch (e) {
+      flash(`Could not share: ${String(e)}`);
+    }
   }
 
   async function changeSubStyle(nextSize: number, nextPos: number) {
@@ -2119,14 +2900,18 @@ function Player({
   const togglePause = () => void callStatus("player_toggle_pause");
   const seekBy = (delta: number) => void callStatus("player_seek_relative", { delta });
   const setSpeed = (value: number) => {
-    const nextSpeed = Math.max(0.25, Math.min(4, value));
+    const nextSpeed = Math.round(Math.max(0.25, Math.min(4, value)) * 100) / 100;
     void callStatus("player_set_speed", { speed: nextSpeed }).then(() => flash(`Speed ${nextSpeed}×`));
   };
   const cycleSpeed = () => {
-    const steps = [1, 2, 0.25, 0.5];
     const current = lastStatus.current?.speed ?? 1;
-    const i = steps.findIndex((s) => Math.abs(s - current) < 0.01);
-    setSpeed(steps[(i + 1) % steps.length]);
+    const exact = SPEED_PRESETS.findIndex((s) => Math.abs(s - current) < 0.01);
+    if (exact >= 0) {
+      setSpeed(SPEED_PRESETS[(exact + 1) % SPEED_PRESETS.length]);
+      return;
+    }
+    // Between presets (after [ or ]): jump to the next preset above, or wrap.
+    setSpeed(SPEED_PRESETS.find((s) => s > current) ?? SPEED_PRESETS[0]);
   };
   const toggleMute = () => void callStatus("player_set_mute", { mute: !(lastStatus.current?.muted ?? false) });
   const cycleTrack = (kind: "audio" | "sub") => void callStatus("player_cycle_track", { kind });
@@ -2142,16 +2927,262 @@ function Player({
   function commitSeek(value: number) {
     seeking.current = false;
     setDragPos(null);
+    setGesture(null);
     void callStatus("player_seek", { position: value });
+  }
+
+  function loadDiagnosis() {
+    void invoke<Diagnosis>("player_diagnose")
+      .then((d) => { setDiagnosis(d); setDiagError(null); })
+      .catch((e) => { setDiagError(String(e)); });
+  }
+
+  function toggleDiag() {
+    const open = !diagOpen;
+    setDiagOpen(open);
+    if (open) loadDiagnosis();
+  }
+
+  async function setAspectMode(mode: string) {
+    setAspect(mode);
+    try {
+      window.localStorage.setItem("mf.aspect", mode);
+    } catch { /* storage may be unavailable */ }
+    flash(`Aspect: ${ASPECT_LABELS[mode] ?? mode}`);
+    await callStatus("player_set_aspect", { mode });
+  }
+
+  function cycleAspect() {
+    const i = (ASPECT_MODES as readonly string[]).indexOf(aspect);
+    void setAspectMode(ASPECT_MODES[(i + 1) % ASPECT_MODES.length]);
+  }
+
+  // Desktop picture-in-picture: a small always-on-top window over other apps.
+  // The saved window position and size are restored when leaving PiP.
+  async function exitPip() {
+    if (mobile || !pipRef.current) return;
+    try {
+      const win = getCurrentWindow();
+      await win.setAlwaysOnTop(false);
+      await win.setDecorations(true);
+      const saved = pipSaved.current;
+      pipSaved.current = null;
+      pipRef.current = false;
+      setPipped(false);
+      setChrome(true);
+      if (saved) {
+        await win.setSize(new PhysicalSize(saved.w, saved.h));
+        await win.setPosition(new PhysicalPosition(saved.x, saved.y));
+        if (saved.full) await win.setFullscreen(true);
+      }
+    } catch (e) { setError(String(e)); }
+  }
+
+  async function togglePip() {
+    if (mobile) return;
+    if (pipRef.current) {
+      await exitPip();
+      return;
+    }
+    try {
+      const win = getCurrentWindow();
+      const wasFull = await win.isFullscreen().catch(() => false);
+      if (wasFull) await win.setFullscreen(false);
+      const pos = await win.outerPosition();
+      const size = await win.outerSize();
+      pipSaved.current = { x: pos.x, y: pos.y, w: size.width, h: size.height, full: wasFull };
+      await win.setAlwaysOnTop(true);
+      await win.setDecorations(false);
+      await win.setSize(new LogicalSize(420, 236));
+      try {
+        const monitor = await currentMonitor();
+        if (monitor) {
+          const scale = monitor.scaleFactor || 1;
+          const right = monitor.position.x + monitor.size.width;
+          const bottom = monitor.position.y + monitor.size.height;
+          await win.setPosition(new PhysicalPosition(
+            Math.round(right - 420 * scale - 18 * scale),
+            Math.round(bottom - 236 * scale - 60 * scale),
+          ));
+        }
+      } catch { /* keep the current spot if the monitor is unknown */ }
+      pipRef.current = true;
+      setPipped(true);
+      setChrome(true);
+      lastActivity.current = Date.now();
+      flash("Picture-in-picture. Press Esc or the PiP button to return to the full window.");
+    } catch (e) { setError(String(e)); }
+  }
+
+  // Touch gestures on the video area (Android): tap toggles the controls,
+  // double tap seeks ±10 s (sides) or pauses (centre), slide sideways for a
+  // seek preview, slide up/down on the left for brightness and on the right
+  // for volume. Every value is clamped, so the gesture stays inside the bounds.
+  function onSurfacePointerDown(e: ReactPointerEvent<HTMLDivElement>) {
+    if (!mobile) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const s = lastStatus.current;
+    touch.current = {
+      id: e.pointerId,
+      x: e.clientX,
+      y: e.clientY,
+      mode: "none",
+      startPos: s?.position ?? 0,
+      startVol: s?.volume ?? 70,
+      startBright: brightnessRef.current,
+      target: s?.position ?? 0,
+      wasChrome: chromeRef.current,
+      moved: false,
+      rect,
+    };
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch { /* older webviews */ }
+    lastActivity.current = Date.now();
+    if (!chromeRef.current) setChrome(true);
+  }
+
+  function onSurfacePointerMove(e: ReactPointerEvent<HTMLDivElement>) {
+    const cur = touch.current;
+    if (!mobile || !cur || cur.id !== e.pointerId) return;
+    const dx = e.clientX - cur.x;
+    const dy = e.clientY - cur.y;
+    if (cur.mode === "none") {
+      if (Math.hypot(dx, dy) < 12) return;
+      cur.moved = true;
+      if (tap.current.timer) {
+        window.clearTimeout(tap.current.timer);
+        tap.current.timer = null;
+      }
+      if (Math.abs(dx) > Math.abs(dy)) cur.mode = "seek";
+      else cur.mode = cur.x - cur.rect.left < cur.rect.width / 2 ? "brightness" : "volume";
+    }
+    const now = Date.now();
+    lastActivity.current = now;
+    const w = Math.max(cur.rect.width, 1);
+    const h = Math.max(cur.rect.height, 1);
+    if (cur.mode === "seek") {
+      const dur = lastStatus.current?.duration ?? 0;
+      if (dur <= 0) return;
+      const span = Math.min(dur, Math.max(30, Math.min(300, dur)));
+      const target = Math.max(0, Math.min(dur, cur.startPos + (dx / w) * span));
+      cur.target = target;
+      seeking.current = true;
+      setDragPos(target);
+      setGesture({
+        kind: "seek",
+        text: `${target >= cur.startPos ? "+" : "−"}${clock(Math.abs(target - cur.startPos))} · ${clock(target)} / ${clock(dur)}`,
+        value: dur > 0 ? target / dur : 0,
+      });
+    } else if (cur.mode === "volume") {
+      const value = Math.max(0, Math.min(100, cur.startVol + (-dy / h) * 100));
+      cur.target = value;
+      setGesture({ kind: "volume", text: `Volume ${Math.round(value)}%`, value: value / 100 });
+      if (now - throttle.current.volume > 90) {
+        throttle.current.volume = now;
+        void invoke("player_set_volume", { volume: value }).catch(() => {});
+      }
+    } else if (cur.mode === "brightness") {
+      const value = Math.max(5, Math.min(100, cur.startBright + (-dy / h) * 100));
+      cur.target = value;
+      brightnessRef.current = value;
+      setBrightness(value);
+      setGesture({ kind: "brightness", text: `Brightness ${Math.round(value)}%`, value: value / 100 });
+      if (now - throttle.current.brightness > 90) {
+        throttle.current.brightness = now;
+        void invoke("player_set_brightness", { value }).catch(() => {});
+      }
+    }
+  }
+
+  function onSurfacePointerUp(e: ReactPointerEvent<HTMLDivElement>) {
+    const cur = touch.current;
+    if (!mobile || !cur || cur.id !== e.pointerId) return;
+    touch.current = null;
+    if (cur.moved) {
+      if (cur.mode === "seek") {
+        commitSeek(cur.target);
+      } else if (cur.mode === "volume") {
+        if (lastStatus.current) lastStatus.current = { ...lastStatus.current, volume: cur.target };
+        void callStatus("player_set_volume", { volume: cur.target });
+        flash(`Volume ${Math.round(cur.target)}%`);
+      } else if (cur.mode === "brightness") {
+        void invoke("player_set_brightness", { value: cur.target }).catch(() => {});
+        flash(`Brightness ${Math.round(cur.target)}%`);
+      }
+      setGesture(null);
+      lastActivity.current = Date.now();
+      return;
+    }
+    const prev = tap.current;
+    const now = Date.now();
+    const isDouble = now - prev.last < 320
+      && Math.abs(e.clientX - prev.x) < 90
+      && Math.abs(e.clientY - prev.y) < 90;
+    if (isDouble) {
+      if (prev.timer) {
+        window.clearTimeout(prev.timer);
+        prev.timer = null;
+      }
+      prev.last = 0;
+      const rel = (e.clientX - cur.rect.left) / Math.max(cur.rect.width, 1);
+      if (rel < 0.35) {
+        seekBy(-10);
+        flash("Back 10 seconds");
+      } else if (rel > 0.65) {
+        seekBy(10);
+        flash("Forward 10 seconds");
+      } else {
+        togglePause();
+      }
+      lastActivity.current = Date.now();
+      return;
+    }
+    prev.last = now;
+    prev.x = e.clientX;
+    prev.y = e.clientY;
+    prev.timer = window.setTimeout(() => {
+      prev.timer = null;
+      lastActivity.current = Date.now();
+      if (cur.wasChrome) {
+        const st = lastStatus.current;
+        if (st && !st.paused && !st.ended) setChrome(false);
+      } else {
+        setChrome(true);
+      }
+    }, 300);
+  }
+
+  function onSurfacePointerCancel(e: ReactPointerEvent<HTMLDivElement>) {
+    const cur = touch.current;
+    if (!cur || cur.id !== e.pointerId) return;
+    touch.current = null;
+    seeking.current = false;
+    setDragPos(null);
+    setGesture(null);
   }
 
   async function toggleFullscreen() {
     try {
+      if (mobile) {
+        // Android has no desktop window: hide the system bars instead.
+        const nextFull = !fullRef.current;
+        void invoke("player_fullscreen", { on: nextFull }).catch(() => {});
+        setFull(nextFull);
+        setChrome(true);
+        window.setTimeout(() => {
+          const r = surfaceRef.current?.getBoundingClientRect();
+          if (r) void invoke("player_set_rect", { x: r.left, y: r.top, w: r.width, h: r.height });
+        }, 400);
+        return;
+      }
+      if (pipRef.current) await exitPip();
       const win = getCurrentWindow();
       const next = !(await win.isFullscreen());
       await win.setFullscreen(next);
       setFull(next);
       setChrome(true);
+      lastActivity.current = Date.now();
       window.setTimeout(() => {
         const r = surfaceRef.current?.getBoundingClientRect();
         if (r) void invoke("player_set_rect", { x: r.left, y: r.top, w: r.width, h: r.height });
@@ -2169,12 +3200,19 @@ function Player({
       lastStatus.current = s;
       setError(null);
       setTrouble(null);
+      reported.current = false;
       resumed.current = true;
-      stall.current = { pos: -1, since: Date.now(), autoFixed: stall.current.autoFixed };
+      blackSince.current = 0;
+      stall.current = { pos: -1, since: Date.now() };
+      // A manual fix starts a fresh automatic retry budget.
+      if (!auto) autoFixes.current = 0;
+      else autoFixes.current = Math.max(autoFixes.current, 1);
       flash(`Video output: ${s.output_label || s.renderer || "fallback"}.`);
     } catch (e) {
       setError(String(e));
+      reported.current = true;
       setTrouble("Fix video could not start another output. Press Reload file, or try another file.");
+      loadDiagnosis();
     } finally {
       fixing.current = false;
     }
@@ -2199,13 +3237,30 @@ function Player({
     // Leave the player page at once. The Rust side hides, destroys and repaints
     // the native video window, so no dark rectangle stays over the page.
     void invoke("player_close", { path }).catch(() => {});
-    try {
-      const win = getCurrentWindow();
-      if (await win.isFullscreen()) await win.setFullscreen(false);
-    } catch { /* the window may already be gone */ }
+    if (mobile) {
+      void invoke("player_fullscreen", { on: false }).catch(() => {});
+    } else {
+      try {
+        if (pipRef.current) await exitPip();
+        const win = getCurrentWindow();
+        if (await win.isFullscreen()) await win.setFullscreen(false);
+      } catch { /* the window may already be gone */ }
+    }
     setFull(false);
+    setPipped(false);
     onClose();
   }
+
+  // Android back button: close the player and save progress. The Android side
+  // sends this event only while the native player is open.
+  const closeRef = useRef<() => void>(() => {});
+  closeRef.current = () => { void closePlayer(); };
+  useEffect(() => {
+    if (!mobile) return;
+    const onBack = () => closeRef.current();
+    window.addEventListener("mf-back", onBack);
+    return () => window.removeEventListener("mf-back", onBack);
+  }, [mobile]);
 
   async function openPanel(which: typeof panel) {
     setPanel(which);
@@ -2284,6 +3339,7 @@ function Player({
         case "?": case "/": void openPanel(panel === "help" ? null : "help"); break;
         case "Escape":
           if (panel) setPanel(null);
+          else if (pipRef.current) void exitPip();
           else if (full) void toggleFullscreen();
           else void closePlayer();
           break;
@@ -2305,11 +3361,14 @@ function Player({
 
   return (
     <div
-      className={mini ? "mf-mini" : full ? "mf-player mf-player-full" : "mf-player"}
-      onPointerDownCapture={() => void invoke("player_raise").catch(() => {})}
+      className={(mini ? "mf-mini" : full ? "mf-player mf-player-full" : "mf-player")
+        + (mobile ? " mf-player-mobile" : "")
+        + (pipped ? " mf-player-pip" : "")
+        + (immersive && !chrome ? " mf-chrome-off" : "")}
+      onPointerDownCapture={() => { if (!mobile) void invoke("player_raise").catch(() => {}); }}
     >
-      {(!full || chrome) && (
-        <div className="flex flex-wrap items-center gap-3 border-b border-white/10 bg-[#0b0e18] px-4 py-2">
+      {(!immersive || chrome) && (
+        <div className="mf-player-head flex flex-wrap items-center gap-3 border-b border-white/10 bg-[#0b0e18] px-4 py-2" onPointerDownCapture={markActive}>
           <button className="mf-round" title={mini ? "Close player (Esc)" : "Back to library (Esc)"} onClick={() => void closePlayer()}>
             <Icon name="back" size={17} />
           </button>
@@ -2332,14 +3391,25 @@ function Player({
                 <button className="mf-round" title="Episodes (E)" onClick={() => void openPanel("episodes")}><Icon name="episodes" size={17} /></button>
                 <button className="mf-round" title="Media info (I)" onClick={() => void openPanel("info")}><Icon name="info" size={17} /></button>
                 <button className="mf-round" title="Picture, subtitle and speed controls" onClick={() => void openPanel("adjust")}><Icon name="settings" size={17} /></button>
-                <button className="mf-round" title="Keyboard shortcuts (?)" onClick={() => void openPanel("help")}><Icon name="keys" size={17} /></button>
+                {!mobile && (
+                  <button className="mf-round" title="Keyboard shortcuts (?)" onClick={() => void openPanel("help")}><Icon name="keys" size={17} /></button>
+                )}
               </>
+            )}
+            {!mobile && (
+              <button
+                className={"mf-round" + (pipped ? " mf-on" : "")}
+                title={pipped ? "Leave picture-in-picture (Esc)" : "Picture in picture"}
+                onClick={() => void togglePip()}
+              >
+                <Icon name="pip" size={17} />
+              </button>
             )}
             <button className="mf-round" title={full ? "Exit full screen (F)" : "Full screen (F)"} onClick={() => void toggleFullscreen()}>
               <Icon name={full ? "exitfullscreen" : "fullscreen"} size={17} />
             </button>
             <button className="mf-round" title="Close player (Esc)" onClick={() => void closePlayer()}><Icon name="close" size={17} /></button>
-            {!full && <WindowControls />}
+            {!full && !mobile && !pipped && <WindowControls />}
           </div>
         </div>
       )}
@@ -2349,18 +3419,33 @@ function Player({
           <div
             ref={surfaceRef}
             className="mf-video-surface"
-            onDoubleClick={() => void toggleFullscreen()}
-            onClick={() => void invoke("player_raise").catch(() => {})}
+            onDoubleClick={mobile ? undefined : () => void toggleFullscreen()}
+            onClick={mobile ? undefined : () => { void invoke("player_raise").catch(() => {}); }}
+            onPointerDown={mobile ? onSurfacePointerDown : undefined}
+            onPointerMove={mobile ? onSurfacePointerMove : undefined}
+            onPointerUp={mobile ? onSurfacePointerUp : undefined}
+            onPointerCancel={mobile ? onSurfacePointerCancel : undefined}
           >
-            {status?.paused && (
+            {status?.paused && !mobile && (
               <button className="mf-center-play" title="Play (Space)" onClick={togglePause}>
                 <Icon name="play" size={34} />
               </button>
             )}
           </div>
 
-          {(!full || chrome) && (
-          <div className="mf-player-bar">
+          {(!immersive || chrome) && (
+          <div className="mf-player-bar" onPointerDownCapture={markActive}>
+            {gesture && (
+              <div className={`mf-gesture-hud ${gesture.kind}`} role="status" aria-live="polite">
+                <span className="mf-gesture-text">{gesture.text}</span>
+                <span className="mf-gesture-track">
+                  <span
+                    className="mf-gesture-fill"
+                    style={{ width: `${Math.round(Math.max(0, Math.min(1, gesture.value)) * 100)}%` }}
+                  />
+                </span>
+              </div>
+            )}
             {(status?.intro || status?.credits) && (
               <div className="mb-2 flex flex-wrap gap-2">
                 {status.intro && <button className="mf-btn-icon" onClick={() => skip("intro")}>Skip intro</button>}
@@ -2416,15 +3501,37 @@ function Player({
               </div>
 
               <div className="mf-controls-right">
+                {mobile && (
+                  <button
+                    className="mf-round"
+                    title="Share this video"
+                    aria-label="Share this video"
+                    onClick={() => void shareVideo()}
+                  >
+                    <Icon name="share" size={17} />
+                  </button>
+                )}
                 <button
                   className="mf-pill mf-fix-pill"
                   onClick={() => void fixVideo()}
-                  title="Black, frozen or glitchy picture? Press Fix video to switch video output"
+                  title="Black, frozen or glitchy picture? Press Fix video to rebuild the video output"
                 >
                   <Icon name="fix" size={13} /> Fix video
                 </button>
-                <button className="mf-pill" onClick={cycleSpeed} title="Playback speed (T, [ / ])">
-                  {(status?.speed ?? 1)}×
+                <button
+                  className="mf-pill"
+                  onClick={cycleAspect}
+                  title="Aspect ratio: Fit, Fill, Original, Stretch"
+                  aria-label={`Aspect ratio: ${ASPECT_LABELS[aspect] ?? aspect}`}
+                >
+                  Aspect: {ASPECT_LABELS[aspect] ?? "Fit"}
+                </button>
+                <button
+                  className="mf-pill"
+                  onClick={cycleSpeed}
+                  title={`Playback speed ${speedLabel(status?.speed ?? 1)} (T cycles 0.5×–2×, [ / ] fine-tune)`}
+                >
+                  {speedLabel(status?.speed ?? 1)}
                 </button>
                 {status && status.audio.length > 0 && (
                   <select
@@ -2447,9 +3554,20 @@ function Player({
                     {status.subtitle.map((t) => <option key={t.id} value={t.id}>{trackName(t)}</option>)}
                   </select>
                 )}
-                <button className="mf-round" title="Keyboard shortcuts (?)" onClick={() => void openPanel("help")}>
-                  <Icon name="keys" size={17} />
-                </button>
+                {!mobile && (
+                  <>
+                    <button
+                      className={"mf-round" + (pipped ? " mf-on" : "")}
+                      title={pipped ? "Leave picture-in-picture (Esc)" : "Picture in picture"}
+                      onClick={() => void togglePip()}
+                    >
+                      <Icon name="pip" size={17} />
+                    </button>
+                    <button className="mf-round" title="Keyboard shortcuts (?)" onClick={() => void openPanel("help")}>
+                      <Icon name="keys" size={17} />
+                    </button>
+                  </>
+                )}
                 <button className="mf-round" title={full ? "Exit full screen (F)" : "Full screen (F)"} onClick={() => void toggleFullscreen()}>
                   <Icon name={full ? "exitfullscreen" : "fullscreen"} size={17} />
                 </button>
@@ -2465,8 +3583,50 @@ function Player({
               <p className="mf-fix-note">
                 <Icon name="fix" size={12} />
                 <span>{fixHint}</span>
-                <button onClick={() => void fixVideo()}>Fix video</button>
+                <span className="mf-fix-actions">
+                  <button onClick={() => void fixVideo()}>Fix video</button>
+                  <button onClick={toggleDiag} aria-expanded={diagOpen}>
+                    {diagOpen ? "Hide details" : "Details"}
+                  </button>
+                </span>
               </p>
+            )}
+            {diagOpen && (
+              <div className="mf-diag" role="region" aria-label="Player diagnostics">
+                <div className="mf-diag-head">
+                  <span>Player details <em>· stays on this device</em></span>
+                  <span className="mf-diag-actions">
+                    <button onClick={loadDiagnosis}>Refresh</button>
+                    <button onClick={toggleDiag}>Hide</button>
+                  </span>
+                </div>
+                {diagError ? (
+                  <p className="py-1 text-[11px] text-amber-300">{diagError}</p>
+                ) : !diagnosis ? (
+                  <p className="py-1 text-[11px] text-[var(--mf-text-3)]">Reading player state…</p>
+                ) : (
+                  <div className="mf-diag-grid">
+                    {[
+                      ["Engine", diagnosis.version ? `${diagnosis.engine} · ${diagnosis.version}` : diagnosis.engine],
+                      ["Output", `${diagnosis.output}${diagnosis.vo ? ` · vo ${diagnosis.vo}` : ""}`],
+                      ["GPU", [diagnosis.gpu_api, diagnosis.gpu_context].filter(Boolean).join(" / ") || "—"],
+                      ["Decoding", diagnosis.hwdec || (diagnosis.software_video ? "software (backup)" : "—")],
+                      ["Video format", diagnosis.video_format || status?.video_codec || "—"],
+                      ["Picture size", diagnosis.width > 0 ? `${diagnosis.width}×${diagnosis.height}` : "unknown"],
+                      ["Picture live", diagnosis.video_live ? "yes" : "no"],
+                      ["Sound live", diagnosis.audio_live ? `yes${diagnosis.audio_codec ? ` · ${diagnosis.audio_codec}` : ""}` : "no"],
+                      ["Dropped frames", String(diagnosis.dropped)],
+                      ["Clock", `${clock(diagnosis.position)} / ${clock(diagnosis.duration)}${diagnosis.paused ? " · paused" : ""}`],
+                      ["Aspect", `${ASPECT_LABELS[diagnosis.aspect] ?? diagnosis.aspect}${diagnosis.software_video ? " · backup output" : ""}`],
+                    ].map(([label, value]) => (
+                      <div key={label} className="mf-diag-row">
+                        <span>{label}</span>
+                        <span>{value}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
             )}
             {error && <p className="mt-2 rounded-md border border-red-500/30 bg-red-950/30 px-2 py-1 text-[11px] text-red-300">{error}</p>}
             {note && <p className="mt-2 rounded-md border border-[var(--mf-line)] bg-[var(--mf-hover)] px-2 py-1 text-[11px] text-[var(--mf-text-2)]">{note}</p>}
@@ -2494,7 +3654,7 @@ function Player({
                   : panel === "info"
                     ? "Media info"
                     : panel === "adjust"
-                      ? "Picture, subtitles & speed"
+                      ? mobile ? "Subtitles & speed" : "Picture, subtitles & speed"
                       : "Keyboard shortcuts"}
               </h3>
               <button className="mf-round" title="Close panel" onClick={() => setPanel(null)}>
@@ -2528,13 +3688,71 @@ function Player({
               )}
 
               {panel === "info" && (
-                <pre className="whitespace-pre-wrap font-mono text-[11px] leading-relaxed text-[var(--mf-text-2)]">
-                  {infoText || "Reading…"}
-                </pre>
+                <>
+                  <div className="mb-2 flex flex-wrap items-center gap-2">
+                    <button
+                      className="mf-btn-icon px-2 py-1 text-[10px]"
+                      title="Show what the video pipeline is doing (stays on this device)"
+                      onClick={() => { loadDiagnosis(); setDiagOpen(true); }}
+                    >
+                      <Icon name="fix" size={12} /> Player diagnostics
+                    </button>
+                    {diagOpen && (
+                      <span className="text-[10px] text-[var(--mf-text-4)]">Shown below the player controls</span>
+                    )}
+                  </div>
+                  <pre className="whitespace-pre-wrap font-mono text-[11px] leading-relaxed text-[var(--mf-text-2)]">
+                    {infoText || "Reading…"}
+                  </pre>
+                </>
               )}
 
               {panel === "adjust" && (
                 <div className="space-y-2">
+                  <div className="space-y-1.5 rounded-lg border border-[var(--mf-line)] px-3 py-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs text-[var(--mf-text-2)]">Playback speed</span>
+                      <span className="font-mono text-[11px] text-[var(--mf-text-3)]">{speedLabel(status?.speed ?? 1)}</span>
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {SPEED_PRESETS.map((speed) => (
+                        <button
+                          key={speed}
+                          className={"mf-btn-icon px-2 py-1 text-[11px]" + (Math.abs((status?.speed ?? 1) - speed) < 0.01 ? " mf-on" : "")}
+                          title={`Play at ${speedLabel(speed)} speed`}
+                          onClick={() => setSpeed(speed)}
+                        >
+                          {speedLabel(speed)}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="space-y-1.5 rounded-lg border border-[var(--mf-line)] px-3 py-2">
+                    <span className="text-xs text-[var(--mf-text-2)]">Aspect ratio</span>
+                    <div className="flex flex-wrap gap-1.5">
+                      {ASPECT_MODES.map((mode) => (
+                        <button
+                          key={mode}
+                          className={"mf-btn-icon px-2 py-1 text-[11px]" + (aspect === mode ? " mf-on" : "")}
+                          title={
+                            mode === "fit" ? "Keep the aspect ratio inside the player"
+                              : mode === "fill" ? "Fill the player, cropping the overflow"
+                                : mode === "original" ? "Native pixel size, never enlarged"
+                                  : "Stretch to fill the player"
+                          }
+                          onClick={() => void setAspectMode(mode)}
+                        >
+                          {ASPECT_LABELS[mode]}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  {mobile && (
+                    <p className="rounded-lg border border-[var(--mf-line)] px-3 py-2 text-[10px] leading-relaxed text-[var(--mf-text-3)]">
+                      On the video: tap shows or hides the controls; double-tap the sides skips 10 seconds; double-tap the centre pauses;
+                      slide sideways to seek; slide up or down on the left for brightness and on the right for volume.
+                    </p>
+                  )}
                   <div className="rounded-lg border border-[var(--mf-line)] px-3 py-2">
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-xs font-medium text-[var(--mf-text-2)]">Bookmarks</span>
@@ -2594,7 +3812,7 @@ function Player({
                       </span>
                     </div>
                   </div>
-                  {[
+                  {!mobile && [
                     ["Subtitle timing", "sub-delay"],
                     ["Audio timing", "audio-delay"],
                     ["Brightness", "brightness"],
@@ -2614,43 +3832,49 @@ function Player({
                     <button className="mf-btn-icon" onClick={toggleSubs}>
                       <Icon name="subs" size={14} /> Toggle subtitles
                     </button>
-                    <button
-                      className="mf-btn-icon"
-                      title="Load an external .srt / .ass / .vtt file"
-                      onClick={() =>
-                        void openDialog({
-                          multiple: false,
-                          filters: [{ name: "Subtitles", extensions: ["srt", "ass", "ssa", "vtt"] }],
-                        })
-                          .then((file) => {
-                            if (typeof file === "string") {
-                              void invoke("player_add_subtitle", { path: file }).then(() => flash("Subtitle loaded"));
-                            }
+                    {!mobile && (
+                      <button
+                        className="mf-btn-icon"
+                        title="Load an external .srt / .ass / .vtt file"
+                        onClick={() =>
+                          void openDialog({
+                            multiple: false,
+                            filters: [{ name: "Subtitles", extensions: ["srt", "ass", "ssa", "vtt"] }],
                           })
-                          .catch(() => {})
-                      }
-                    >
-                      <Icon name="plus" size={14} /> Load subtitle…
-                    </button>
-                    <button
-                      className="mf-btn-icon"
-                      onClick={() => void invoke<string>("player_ab_loop").then(flash).catch((e) => setError(String(e)))}
-                    >
-                      A–B loop
-                    </button>
+                            .then((file) => {
+                              if (typeof file === "string") {
+                                void invoke("player_add_subtitle", { path: file }).then(() => flash("Subtitle loaded"));
+                              }
+                            })
+                            .catch(() => {})
+                        }
+                      >
+                        <Icon name="plus" size={14} /> Load subtitle…
+                      </button>
+                    )}
+                    {!mobile && (
+                      <button
+                        className="mf-btn-icon"
+                        onClick={() => void invoke<string>("player_ab_loop").then(flash).catch((e) => setError(String(e)))}
+                      >
+                        A–B loop
+                      </button>
+                    )}
                     <button
                       className="mf-btn-icon"
                       onClick={() => void invoke("player_reload").then(() => flash("Reloaded"))}
                     >
                       Reload file
                     </button>
-                    <button
-                      className="mf-btn-icon"
-                      onClick={() => void fixVideo()}
-                      title="Switch video output if the picture is black"
-                    >
-                      <Icon name="fix" size={14} /> Fix video
-                    </button>
+                    {!mobile && (
+                      <button
+                        className="mf-btn-icon"
+                        onClick={() => void fixVideo()}
+                        title="Switch video output if the picture is black"
+                      >
+                        <Icon name="fix" size={14} /> Fix video
+                      </button>
+                    )}
                   </div>
                 </div>
               )}
@@ -2662,7 +3886,7 @@ function Player({
                     ["J / L", "Seek 10s back / forward"], ["↑ / ↓", "Volume"],
                     ["M", "Mute"], ["F", "Full screen"],
                     ["C / A", "Subtitle / audio track"], ["V", "Subtitles on/off"],
-                    ["S", "Save screenshot"], ["T", "Cycle speed"],
+                    ["S", "Save screenshot"], ["T", "Cycle speed (0.5×–2×)"],
                     ["[ / ]", "Slower / faster"], ["Z / Shift+Z", "Subtitle delay"],
                     ["PgUp / PgDn", "Next / previous chapter"], [". / >", "Frame step back / forward"],
                     ["0–9", "Jump to 0–90%"], ["N / P", "Next / previous episode"],
@@ -2688,17 +3912,6 @@ function Player({
   }
 }
 
-const PAGES: { id: Page; label: string; glyph: string }[] = [
-  { id: "home", label: "Home", glyph: "⌂" },
-  { id: "library", label: "Library", glyph: "▦" },
-  { id: "movies", label: "Movies", glyph: "▷" },
-  { id: "series", label: "TV Shows", glyph: "▤" },
-  { id: "history", label: "Recently Watched", glyph: "◷" },
-  { id: "list", label: "My List", glyph: "♥" },
-  { id: "recap", label: "Recap", glyph: "▤" },
-  { id: "settings", label: "Settings", glyph: "⚙" },
-];
-
 const TAB_LABELS: Record<LibraryTab, string> = {
   all: "All",
   movies: "Movies",
@@ -2714,11 +3927,6 @@ const ACCENTS: { name: string; color: string; hover: string }[] = [
   { name: "Amber", color: "#f59e0b", hover: "#fbbf24" },
   { name: "Rose", color: "#fb7185", hover: "#fda4af" },
 ];
-
-function readPage(): Page {
-  const raw = window.location.hash.replace(/^#\/?/, "");
-  return (PAGES.find((p) => p.id === raw)?.id ?? "home") as Page;
-}
 
 /// Writes the look onto the document as data-theme plus two CSS variables.
 function paintLook(look: Appearance) {
@@ -4134,7 +5342,7 @@ function SettingsPage({
 
       <EnrichPanel />
       <HealthPanel />
-      <UpdatePanel />
+      <UpdatePanel android={onAndroid()} />
 
       <section className="rounded-xl border border-[var(--mf-line)] bg-[var(--mf-panel)] p-4">
         <h3 className="text-sm font-semibold text-[var(--mf-text)]">Storage</h3>
@@ -4346,32 +5554,187 @@ function CategoryPage({
   );
 }
 
-function Shell() {
+/** One place the user can be: a top-level page, a series page or a movie page. */
+type ShellView = {
+  page: Page;
+  libTab: LibraryTab;
+  genre: string;
+  series: { title: string; focus: number | null } | null;
+  movie: string | null;
+};
+
+const HOME_VIEW: ShellView = { page: "home", libTab: "all", genre: "", series: null, movie: null };
+
+function sameView(a: ShellView, b: ShellView): boolean {
+  return (
+    a.page === b.page &&
+    a.libTab === b.libTab &&
+    a.genre === b.genre &&
+    a.movie === b.movie &&
+    ((a.series === null && b.series === null) ||
+      (a.series !== null &&
+        b.series !== null &&
+        a.series.title === b.series.title &&
+        a.series.focus === b.series.focus))
+  );
+}
+
+type NavEntry = { view: ShellView; search: { query: string; open: boolean }; key: number };
+
+/** Everything the splash screen loads once, so the shell opens on Home fully drawn. */
+type ShellInitial = {
+  look: Appearance;
+  db: DbStatus | null;
+  dbError: string | null;
+  profiles: Profile[];
+  onboarding: boolean;
+  library: LibraryOverview | null;
+};
+
+function Shell({ platform, initial }: { platform: "unknown" | "android" | "desktop"; initial: ShellInitial }) {
   // Every launch opens on Home, whatever page was open last time.
-  const [page, setPage] = useState<Page>("home");
-  const [libTab, setLibTab] = useState<LibraryTab>("all");
-  const [look, setLook] = useState<Appearance>({ theme: "dark", accent: "#7aa2ff" });
-  const [profiles, setProfiles] = useState<Profile[]>([]);
-  const [activeId, setActiveId] = useState<number | null>(null);
-  const [db, setDb] = useState<DbStatus | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [nav, setNav] = useState<{ entries: NavEntry[]; index: number }>(() => ({
+    entries: [{ view: HOME_VIEW, search: { query: "", open: false }, key: 1 }],
+    index: 0,
+  }));
+  const navRef = useRef(nav);
+  const navKey = useRef(1);
+  const scrollPositions = useRef(new Map<number, number>());
+  const current = nav.entries[nav.index]?.view ?? HOME_VIEW;
+  const { page, series, movie: moviePath } = current;
+  const libTab = current.libTab;
+  const genreFilter = current.genre;
+  const [searchQuery, setSearchQuery] = useState("");
+  const [searchOpen, setSearchOpen] = useState(false);
+  const searchRef = useRef({ query: "", open: false });
+  searchRef.current = { query: searchQuery, open: searchOpen };
+
+  const [look, setLook] = useState<Appearance>(initial.look);
+  const [profiles, setProfiles] = useState<Profile[]>(initial.profiles);
+  const [activeId, setActiveId] = useState<number | null>(
+    () => initial.profiles.find((p) => p.active)?.id ?? null
+  );
+  const db: DbStatus | null = initial.db;
+  const [error, setError] = useState<string | null>(initial.dbError);
   const [play, setPlay] = useState<{ path: string; start: number } | null>(null);
   const [playCount, setPlayCount] = useState(0);
   const [refreshKey, setRefreshKey] = useState(0);
   const [pendingInfo, setPendingInfo] = useState<string | null>(null);
-  const [genreFilter, setGenreFilter] = useState("");
-  const [series, setSeries] = useState<{ title: string; focus: number | null } | null>(null);
-  const [moviePath, setMoviePath] = useState<string | null>(null);
-  const [onboarding, setOnboarding] = useState<boolean | null>(null);
-  const [library, setLibrary] = useState<LibraryOverview | null>(null);
+  const [onboarding, setOnboarding] = useState<boolean>(initial.onboarding);
+  const [library, setLibrary] = useState<LibraryOverview | null>(initial.library);
   const [showKeys, setShowKeys] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
+  // Android uses the phone shell and the native player.
+  const isMobile = platform === "android";
 
-  const openPlayer = useCallback((path: string, start: number) => {
-    setSeries(null);
-    setMoviePath(null);
-    setPlay({ path, start });
+  const scrollElement = useCallback(
+    () => document.querySelector<HTMLElement>(isMobile ? ".mf-m-main" : ".mf-main"),
+    [isMobile]
+  );
+
+  const captureScroll = useCallback(
+    (key: number) => {
+      const el = scrollElement();
+      if (el) scrollPositions.current.set(key, el.scrollTop);
+    },
+    [scrollElement]
+  );
+
+  const commitNav = useCallback((next: { entries: NavEntry[]; index: number }) => {
+    navRef.current = next;
+    setNav(next);
   }, []);
+
+  const writeHash = useCallback((view: ShellView) => {
+    const hash = view.series || view.movie ? "#/library" : `#/${view.page}`;
+    if (window.location.hash !== hash) window.history.replaceState(null, "", hash);
+  }, []);
+
+  const applySearch = useCallback((search: { query: string; open: boolean }) => {
+    searchRef.current = { ...search };
+    setSearchQuery(search.query);
+    setSearchOpen(search.open);
+  }, []);
+
+  /** Goes to a new place, remembering where we came from. No duplicate entries. */
+  const pushView = useCallback(
+    (patch: Partial<ShellView>) => {
+      const state = navRef.current;
+      const cur = state.entries[state.index];
+      if (!cur) return;
+      const nextView: ShellView = { ...cur.view, ...patch };
+      if (sameView(cur.view, nextView)) return;
+      captureScroll(cur.key);
+      const key = ++navKey.current;
+      const saved: NavEntry = { ...cur, search: { ...searchRef.current } };
+      const entries = [
+        ...state.entries.slice(0, state.index),
+        saved,
+        { view: nextView, search: { query: "", open: false }, key },
+      ];
+      commitNav({ entries, index: state.index + 1 });
+      applySearch({ query: "", open: false });
+      writeHash(nextView);
+    },
+    [applySearch, captureScroll, commitNav, writeHash]
+  );
+
+  /** Changes the current entry without adding history (tabs, filters). */
+  const replaceView = useCallback(
+    (patch: Partial<ShellView>) => {
+      const state = navRef.current;
+      const cur = state.entries[state.index];
+      if (!cur) return;
+      const nextView: ShellView = { ...cur.view, ...patch };
+      if (sameView(cur.view, nextView)) return;
+      const entries = state.entries.slice();
+      entries[state.index] = { ...cur, view: nextView };
+      commitNav({ entries, index: state.index });
+      writeHash(nextView);
+    },
+    [commitNav, writeHash]
+  );
+
+  const resetStack = useCallback(
+    (patch: Partial<ShellView>) => {
+      const state = navRef.current;
+      const cur = state.entries[state.index];
+      if (!cur) return;
+      const nextView: ShellView = { ...cur.view, ...patch };
+      scrollPositions.current.clear();
+      const key = ++navKey.current;
+      commitNav({ entries: [{ view: nextView, search: { query: "", open: false }, key }], index: 0 });
+      applySearch({ query: "", open: false });
+      writeHash(nextView);
+    },
+    [applySearch, commitNav, writeHash]
+  );
+
+  const backView = useCallback((): boolean => {
+    const state = navRef.current;
+    if (state.index <= 0) return false;
+    const cur = state.entries[state.index];
+    captureScroll(cur.key);
+    // Remember the open search on the entry we leave, so going Back to a
+    // search result reopens the same search.
+    const entries = state.entries.slice();
+    const index = state.index - 1;
+    const target = entries[index];
+    commitNav({ entries, index });
+    applySearch(target.search);
+    writeHash(target.view);
+    return true;
+  }, [applySearch, captureScroll, commitNav, writeHash]);
+
+  const openPlayer = useCallback(
+    (path: string, start: number) => {
+      const state = navRef.current;
+      const cur = state.entries[state.index];
+      if (cur) captureScroll(cur.key);
+      setPlay({ path, start });
+    },
+    [captureScroll]
+  );
 
   // Videos that arrived while another one plays, oldest first.
   const [queue, setQueue] = useState<string[]>([]);
@@ -4387,7 +5750,6 @@ function Shell() {
       setQueue((q) => (q.includes(next) ? q : [...q, next]));
       return;
     }
-    setSeries(null);
     setPlay({ path: next, start: 0 });
   }, []);
 
@@ -4401,6 +5763,21 @@ function Shell() {
       .catch(() => {});
     return () => stop?.();
   }, [openExternal]);
+
+  // Android Open With and Share: take the waiting content URI and play it.
+  // The page history is not touched, so closing the player returns to the
+  // screen that was open before (and the first screen when launched cold).
+  useEffect(() => {
+    if (!isMobile) return;
+    const take = () => {
+      void invoke<string | null>("media_take_external")
+        .then((uri) => { if (uri) openExternal(uri); })
+        .catch(() => {});
+    };
+    take();
+    window.addEventListener("mf-external-open", take);
+    return () => window.removeEventListener("mf-external-open", take);
+  }, [isMobile, openExternal]);
 
   const loadProfiles = useCallback(async () => {
     try {
@@ -4416,28 +5793,87 @@ function Shell() {
       setLibrary(await invoke<LibraryOverview>("library_overview"));
     } catch { /* the Library page shows its own errors */ }
   }, []);
+  const loadLibraryRef = useRef(loadLibrary);
+  loadLibraryRef.current = loadLibrary;
+
+  // The library monitor announces folder changes, new content and missing
+  // files; refresh what is on screen without interrupting anything.
+  useEffect(() => {
+    let stop: (() => void) | undefined;
+    void listen("library-changed", () => {
+      setRefreshKey((n) => n + 1);
+      void loadLibraryRef.current();
+    }).then((un) => { stop = un; });
+    return () => stop?.();
+  }, []);
 
   useEffect(() => {
-    if (window.location.hash !== "#/home") window.history.replaceState(null, "", "#/home");
-    const onHash = () => setPage(readPage());
-    window.addEventListener("hashchange", onHash);
-    void invoke<DbStatus>("db_status").then(setDb).catch((e) => setError(String(e)));
-    void invoke<Appearance>("appearance_get").then((l) => { setLook(l); paintLook(l); }).catch(() => {});
-    void invoke<string | null>("uitest_mode")
-      .catch(() => null)
-      .then((testMode) => {
-        // Only the onboarding tests see the wizard. Tour and upgrade tests
-        // start as a returning user, so the app opens on Home.
-        const wizardAllowed = !testMode || testMode === "p8" || testMode === "p8e";
-        return invoke<OnboardingStatus>("onboarding_status").then((s) => {
-          setOnboarding(!s.complete && wizardAllowed);
-        });
-      })
-      .catch(() => setOnboarding(false));
-    void loadProfiles();
-    void loadLibrary();
-    return () => window.removeEventListener("hashchange", onHash);
-  }, [loadProfiles, loadLibrary]);
+    // Kept for deep links and UI tests: the hash always mirrors the top page.
+    window.history.replaceState(null, "", "#/home");
+    if (initial.dbError) setError(initial.dbError);
+  }, [initial.dbError]);
+
+  // Bring back the scroll position of the place we returned to (or the top
+  // of a new place). Runs twice for layout that settles after data arrives.
+  useEffect(() => {
+    if (play || onboarding) return;
+    const el = scrollElement();
+    if (!el) return;
+    const entry = navRef.current.entries[navRef.current.index];
+    if (!entry) return;
+    const saved = scrollPositions.current.get(entry.key) ?? 0;
+    let second = 0;
+    let later = 0;
+    let latest = 0;
+    const raf = requestAnimationFrame(() => {
+      el.scrollTop = saved;
+      second = requestAnimationFrame(() => { el.scrollTop = saved; });
+      later = window.setTimeout(() => { el.scrollTop = saved; }, 160);
+      latest = window.setTimeout(() => { el.scrollTop = saved; }, 520);
+    });
+    return () => {
+      cancelAnimationFrame(raf);
+      cancelAnimationFrame(second);
+      window.clearTimeout(later);
+      window.clearTimeout(latest);
+    };
+  }, [nav, play, onboarding, isMobile, scrollElement]);
+
+  // Android system back and the desktop Back keys walk the history stack.
+  useEffect(() => {
+    const onBack = () => {
+      if (showKeys) { setShowKeys(false); return; }
+      if (pendingInfo) { setPendingInfo(null); return; }
+      if (updateInfo) { setUpdateInfo(null); return; }
+      if (searchRef.current.open) {
+        applySearch({ ...searchRef.current, open: false });
+        return;
+      }
+      if (backView()) return;
+      if (isMobile) void invoke("app_exit").catch(() => {});
+    };
+    if (isMobile) {
+      window.addEventListener("mf-back", onBack);
+      return () => window.removeEventListener("mf-back", onBack);
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || playRef.current) return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target?.isContentEditable) return;
+      if (e.altKey && e.key === "ArrowLeft") {
+        e.preventDefault();
+        onBack();
+      } else if (e.key === "Backspace" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (navRef.current.index > 0) {
+          e.preventDefault();
+          onBack();
+        }
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [isMobile, showKeys, pendingInfo, updateInfo, applySearch, backView]);
 
   useEffect(() => {
     if (look.theme !== "system") return;
@@ -4450,41 +5886,41 @@ function Shell() {
   useEffect(() => { void loadLibrary(); }, [activeId, playCount, refreshKey, loadLibrary]);
 
   function go(next: Page) {
-    window.location.hash = `#/${next}`;
-    setPage(next);
-    setSeries(null);
-    setMoviePath(null);
-    setGenreFilter("");
-    if (next === "library") setLibTab("all");
+    if (next === "library") {
+      pushView({ page: "library", libTab: "all", genre: "", series: null, movie: null });
+    } else {
+      pushView({ page: next, libTab: "all", genre: "", series: null, movie: null });
+    }
   }
 
   function goTab(tab: LibraryTab) {
-    setLibTab(tab);
-    setPage("library");
-    setSeries(null);
-    setMoviePath(null);
-    setGenreFilter("");
-    window.location.hash = "#/library";
+    const state = navRef.current;
+    const cur = state.entries[state.index];
+    if (!cur) return;
+    if (cur.view.page === "library" && !cur.view.series && !cur.view.movie) {
+      if (cur.view.libTab !== tab || cur.view.genre) {
+        captureScroll(cur.key);
+        replaceView({ libTab: tab, genre: "" });
+      }
+      return;
+    }
+    pushView({ page: "library", libTab: tab, series: null, movie: null, genre: "" });
   }
 
   function openMovie(path: string) {
-    setSeries(null);
-    setMoviePath(path);
+    pushView({ movie: path, series: null });
   }
 
   function goGenre(genre: string) {
-    setGenreFilter(genre);
-    window.location.hash = "#/movies";
-    setPage("movies");
-    setSeries(null);
-    setMoviePath(null);
+    pushView({ page: "movies", genre, libTab: "all", series: null, movie: null });
   }
 
   function openSeries(title: string, focus: number | null) {
-    window.location.hash = "#/library";
-    setPage("library");
-    setMoviePath(null);
-    setSeries({ title, focus });
+    const state = navRef.current;
+    const cur = state.entries[state.index]?.view ?? HOME_VIEW;
+    if (cur.series && cur.series.title === title && cur.series.focus === focus) return;
+    const libTab = cur.page === "library" ? cur.libTab : "all";
+    pushView({ page: "library", libTab, genre: "", series: { title, focus }, movie: null });
   }
 
   async function saveLook(next: Appearance) {
@@ -4499,7 +5935,9 @@ function Shell() {
     try {
       await invoke("profile_set_active", { id });
       setActiveId(id);
-      setSeries(null);
+      // Another profile sees other folders and ratings: start again from the
+      // same page without the old profile's series/movie pages in history.
+      resetStack({ series: null, movie: null, genre: "" });
       await loadProfiles();
     } catch (e) { setError(String(e)); }
   }
@@ -4535,6 +5973,15 @@ function Shell() {
 
   async function addFolder() {
     try {
+      if (isMobile) {
+        // Phone: the system folder picker returns a folder URI.
+        const uri = await invoke<string | null>("media_pick_folder");
+        if (!uri) return;
+        await invoke("library_scan", { path: uri });
+        setRefreshKey((n) => n + 1);
+        goTab("all");
+        return;
+      }
       const dir = await openDialog({ directory: true, multiple: false });
       if (typeof dir === "string" && dir) {
         await invoke("library_scan", { path: dir });
@@ -4583,16 +6030,48 @@ function Shell() {
   const activeNav =
     page === "library" ? (libTab === "series" ? "series" : libTab === "movies" ? "movies" : "library") : page;
 
-  // Check GitHub once at start for a newer release, after the splash screen.
+  // Android shows a short bottom bar: five destinations, no desktop rail.
+  const mobileNav: MobileNavItem[] = [
+    { id: "home", label: "Home", icon: "home" },
+    { id: "movies", label: "Movies", icon: "film" },
+    { id: "series", label: "TV shows", icon: "tv" },
+    { id: "library", label: "Library", icon: "folder" },
+    { id: "settings", label: "Settings", icon: "settings" },
+  ];
+  const mobileTitles: Record<string, string> = {
+    home: "Home",
+    library: "Library",
+    movies: "Movies",
+    series: "TV shows",
+    history: "Recently watched",
+    list: "My list",
+    recap: "Recap",
+    settings: "Settings",
+  };
+
+  // Check GitHub at start and every few hours for a newer release. Network
+  // hiccups are ignored here; Settings shows them when the user asks.
   useEffect(() => {
     const testMode = (window as unknown as { __MF_UITEST_MODE?: string }).__MF_UITEST_MODE;
     if (testMode) return;
-    const timer = window.setTimeout(() => {
+    let cancelled = false;
+    const check = () => {
+      if (playRef.current) return; // never interrupt a video with a popup
       void invoke<UpdateInfo>("update_check")
-        .then((info) => { if (info.available) setUpdateInfo(info); })
+        .then((info) => {
+          if (cancelled) return;
+          // "Later" remembers that version; a newer release asks again.
+          if (info.available && !isUpdatePostponed(info)) setUpdateInfo(info);
+        })
         .catch(() => {});
-    }, 4200);
-    return () => window.clearTimeout(timer);
+    };
+    const first = window.setTimeout(check, 4200);
+    const repeat = window.setInterval(check, 6 * 60 * 60 * 1000);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(first);
+      window.clearInterval(repeat);
+    };
   }, []);
 
   if (onboarding && !play) {
@@ -4603,7 +6082,7 @@ function Shell() {
         onDone={() => {
           void loadProfiles().then(() => {
             setOnboarding(false);
-            go("home");
+            resetStack(HOME_VIEW);
           });
         }}
       />
@@ -4616,6 +6095,7 @@ function Shell() {
         path={play.path}
         start={play.start}
         queueCount={queue.length}
+        mobile={isMobile}
         onClose={() => {
           setPlayCount((n) => n + 1);
           const nextUp = queue[0] ?? null;
@@ -4638,29 +6118,18 @@ function Shell() {
     );
   }
 
-  return (
-    <AppChrome
-      items={navItems}
-      active={activeNav}
-      onNavigate={(id) => go(id as Page)}
-      searchItems={searchItems}
-      profiles={profiles}
-      activeProfile={activeId}
-      onProfile={(id) => void switchProfile(id)}
-      onNewProfile={() => void newProfile()}
-      onAddFolder={() => void addFolder()}
-      onOpenPlayerHelp={() => setShowKeys(true)}
-    >
+  const body = (
+    <>
       {error && <p className="mx-8 mt-3 text-xs text-red-400">{error}</p>}
       {series && (
         <SeriesPage
           title={series.title}
           focusEpisodeId={series.focus}
-          onBack={() => setSeries(null)}
+          onBack={() => { backView(); }}
           onPlay={openPlayer}
-          onInfo={(path) => { setSeries(null); setPendingInfo(path); }}
-          onOpenSeries={(key) => setSeries({ title: key, focus: null })}
-          onOpenMovie={(path) => { setSeries(null); setMoviePath(path); }}
+          onInfo={(path) => setPendingInfo(path)}
+          onOpenSeries={(key) => openSeries(key, null)}
+          onOpenMovie={(path) => openMovie(path)}
         />
       )}
       {!series && moviePath && (
@@ -4668,11 +6137,11 @@ function Shell() {
           path={moviePath}
           profileId={activeId}
           version={playCount + refreshKey}
-          onBack={() => setMoviePath(null)}
+          onBack={() => { backView(); }}
           onPlay={openPlayer}
           onInfo={(path) => setPendingInfo(path)}
-          onOpenSeries={(key) => { setMoviePath(null); setSeries({ title: key, focus: null }); }}
-          onOpenMovie={(path) => setMoviePath(path)}
+          onOpenSeries={(key) => openSeries(key, null)}
+          onOpenMovie={(path) => openMovie(path)}
         />
       )}
       {!series && !moviePath && page === "movies" && (
@@ -4685,7 +6154,7 @@ function Shell() {
           onOpenSeries={openSeries}
           onInfo={(path) => setPendingInfo(path)}
           onAddFolder={() => void addFolder()}
-          onDetails={(path) => setMoviePath(path)}
+          onDetails={openMovie}
         />
       )}
       {!series && !moviePath && page === "series" && (
@@ -4698,7 +6167,7 @@ function Shell() {
           onOpenSeries={openSeries}
           onInfo={(path) => setPendingInfo(path)}
           onAddFolder={() => void addFolder()}
-          onDetails={(path) => setMoviePath(path)}
+          onDetails={openMovie}
         />
       )}
       {!series && !moviePath && page === "library" && (
@@ -4710,10 +6179,14 @@ function Shell() {
           playVersion={playCount}
           refreshKey={refreshKey}
           tab={libTab}
-          onTab={setLibTab}
+          onTab={goTab}
           onInfo={(path) => setPendingInfo(path)}
           onGo={go}
           onOpenSeries={openSeries}
+          onLibraryChanged={() => {
+            void loadLibrary();
+            setRefreshKey((n) => n + 1);
+          }}
         />
       )}
       {!series && !moviePath && page === "home" && (
@@ -4770,8 +6243,8 @@ function Shell() {
                 ["J / L", "Seek 10s back / forward"], ["↑ / ↓", "Volume"],
                 ["M", "Mute"], ["F", "Full screen"],
                 ["C / A", "Subtitle / audio track"], ["V", "Subtitles on/off"],
-                ["S", "Save screenshot"], ["T", "Cycle speed"],
-                ["[ / ]", "Slower / faster"], ["Z / Shift+Z", "Subtitle delay"],
+                ["S", "Save screenshot"], ["T", "Cycle speed (0.5×–2×)"],
+                ["[ / ]", "Slower / faster (0.25×)"], ["Z / Shift+Z", "Subtitle delay"],
                 ["PgUp / PgDn", "Next / previous chapter"], ["0–9", "Jump to 0–90%"],
                 ["N / P", "Next / previous episode"], ["E / I", "Episodes / media info"], ["Esc", "Close player"],
               ].map(([key, what]) => (
@@ -4781,25 +6254,67 @@ function Shell() {
           </div>
         </div>
       )}
-      {updateInfo && <UpdatePopup info={updateInfo} onClose={() => setUpdateInfo(null)} />}
+      {updateInfo && <UpdatePopup info={updateInfo} android={isMobile} onClose={() => setUpdateInfo(null)} />}
+    </>
+  );
+
+  const backFromDetail = series || moviePath ? () => { backView(); } : undefined;
+  const searchProps = {
+    searchQuery,
+    searchOpen,
+    onSearchQuery: setSearchQuery,
+    onSearchOpen: setSearchOpen,
+  };
+
+  if (isMobile) {
+    return (
+      <MobileChrome
+        items={mobileNav}
+        active={activeNav}
+        onNavigate={(id) => go(id as Page)}
+        searchItems={searchItems}
+        title={series ? series.title : (mobileTitles[page] ?? "Home")}
+        onBack={backFromDetail}
+        onProfile={() => go("settings")}
+        {...searchProps}
+      >
+        {body}
+      </MobileChrome>
+    );
+  }
+
+  return (
+    <AppChrome
+      items={navItems}
+      active={activeNav}
+      onNavigate={(id) => go(id as Page)}
+      searchItems={searchItems}
+      profiles={profiles}
+      activeProfile={activeId}
+      onProfile={(id) => void switchProfile(id)}
+      onNewProfile={() => void newProfile()}
+      onAddFolder={() => void addFolder()}
+      onOpenPlayerHelp={() => setShowKeys(true)}
+      {...searchProps}
+    >
+      {body}
     </AppChrome>
   );
 }
 
-function Splash({ onDone }: { onDone: () => void }) {
-  useEffect(() => {
-    const timer = window.setTimeout(onDone, 4000);
-    return () => window.clearTimeout(timer);
-  }, [onDone]);
+function Splash({ ready, onDone }: { ready: boolean; onDone: () => void }) {
+  const skip = () => {
+    if (ready) onDone();
+  };
   return (
     <div
       className="mf-splash"
       role="button"
       tabIndex={0}
-      aria-label="MoonFros Player opening. Tap anywhere to skip."
-      onClick={onDone}
+      aria-label={ready ? "MoonFros Player is ready. Tap anywhere to continue." : "MoonFros Player is opening."}
+      onClick={skip}
       onKeyDown={(e) => {
-        if (e.key === "Enter" || e.key === " " || e.key === "Escape") onDone();
+        if (e.key === "Enter" || e.key === " " || e.key === "Escape") skip();
       }}
     >
       <div className="mf-splash-glow" />
@@ -4807,18 +6322,89 @@ function Splash({ onDone }: { onDone: () => void }) {
       <div className="mf-splash-maker">{brand.maker.toUpperCase()}</div>
       <h1 className="mf-splash-title">MoonFros <span>Player</span></h1>
       <p className="mf-splash-slogan">{brand.slogan}</p>
-      <p className="mf-splash-hint">Tap anywhere to skip</p>
+      <p className="mf-splash-hint">{ready ? "Tap anywhere to skip" : "Getting your library ready…"}</p>
     </div>
   );
 }
 
+type Boot = {
+  platform: "android" | "desktop";
+  look: Appearance;
+  db: DbStatus | null;
+  dbError: string | null;
+  profiles: Profile[];
+  onboarding: boolean;
+  library: LibraryOverview | null;
+};
+
+const DEFAULT_LOOK: Appearance = { theme: "dark", accent: "#7aa2ff" };
+// Long enough to read the logo, short enough to never feel like a wait.
+const MIN_SPLASH_MS = 1800;
+
+/// Loads everything the first screen needs in one pass, while the splash is
+/// the only thing on screen. A failed call never blocks startup: the shell
+/// shows the error (or its own empty state) instead.
+async function loadBoot(): Promise<Boot> {
+  const [platform, look, db, testMode, onboarding, profiles, library] = await Promise.allSettled([
+    invoke<string>("app_platform"),
+    invoke<Appearance>("appearance_get"),
+    invoke<DbStatus>("db_status"),
+    invoke<string | null>("uitest_mode"),
+    invoke<OnboardingStatus>("onboarding_status"),
+    invoke<Profile[]>("profiles_list"),
+    invoke<LibraryOverview>("library_overview"),
+  ]);
+  const platformValue = platform.status === "fulfilled" ? platform.value : "desktop";
+  const mobile = platformValue === "android";
+  ANDROID = mobile;
+  const test = testMode.status === "fulfilled" ? testMode.value : null;
+  // Only the onboarding tests see the wizard. Tour and upgrade tests start as
+  // a returning user, so the app opens on Home.
+  const wizardAllowed = !test || test === "p8" || test === "p8e";
+  const complete = onboarding.status === "fulfilled" ? onboarding.value.complete : true;
+  return {
+    platform: mobile ? "android" : "desktop",
+    look: look.status === "fulfilled" ? look.value : DEFAULT_LOOK,
+    db: db.status === "fulfilled" ? db.value : null,
+    dbError: db.status === "rejected" ? String(db.reason) : null,
+    profiles: profiles.status === "fulfilled" ? profiles.value : [],
+    onboarding: !complete && wizardAllowed,
+    library: library.status === "fulfilled" ? library.value : null,
+  };
+}
+
 export default function App() {
+  const [boot, setBoot] = useState<Boot | null>(null);
   const [splash, setSplash] = useState(true);
-  const done = useCallback(() => setSplash(false), []);
-  return (
-    <>
-      <Shell />
-      {splash && <Splash onDone={done} />}
-    </>
-  );
+  const startedAt = useRef(Date.now());
+
+  // The shell is not mounted until the splash is gone, so pages never paint
+  // behind it and the app lands straight on Home with its data already there.
+  useEffect(() => {
+    let cancelled = false;
+    void loadBoot().then((result) => {
+      if (cancelled) return;
+      paintLook(result.look);
+      setBoot(result);
+    });
+    return () => { cancelled = true; };
+  }, []);
+
+  useEffect(() => {
+    if (!boot) return;
+    // Android has its own native splash, so the HTML splash is skipped there.
+    if (boot.platform !== "desktop") {
+      setSplash(false);
+      return;
+    }
+    const wait = Math.max(0, MIN_SPLASH_MS - (Date.now() - startedAt.current));
+    const timer = window.setTimeout(() => setSplash(false), wait);
+    return () => window.clearTimeout(timer);
+  }, [boot]);
+
+  if (!boot) return <div className="mf-boot" />;
+  if (boot.platform === "desktop" && splash) {
+    return <Splash ready onDone={() => setSplash(false)} />;
+  }
+  return <Shell platform={boot.platform} initial={boot} />;
 }

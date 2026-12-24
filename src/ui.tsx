@@ -69,6 +69,7 @@ export type IconName =
   | "mute"
   | "fullscreen"
   | "exitfullscreen"
+  | "pip"
   | "forward"
   | "rewind"
   | "settings"
@@ -83,6 +84,7 @@ export type IconName =
   | "list"
   | "keys"
   | "fix"
+  | "share"
   | "episodes"
   | "home"
   | "tv"
@@ -105,6 +107,7 @@ const PATHS: Record<IconName, string> = {
   mute: "M3 9v6h4l5 5V4L7 9zm13.6 3 2.1-2.1-1.4-1.4-2.1 2.1L13 8.5 11.6 10l2.1 2-2.1 2.1 1.4 1.4 2.1-2.1 2.1 2.1 1.4-1.4z",
   fullscreen: "M7 14H5v5h5v-2H7zm-2-4h2V7h3V5H5zm12 7h-3v2h5v-5h-2zM14 5v2h3v3h2V5z",
   exitfullscreen: "M5 16h3v3h2v-5H5zm3-8H5v2h5V5H8zm6 11h2v-3h3v-2h-5zm2-11V5h-2v5h5V8z",
+  pip: "M19 11h-8v6h8zm4-7H1v16h22zm-2 14H3V6h18z",
   forward: "M4 6v12l7-6zM12 6v12l7-6z",
   rewind: "M20 6v12l-7-6zM12 6v12l-7-6z",
   settings:
@@ -120,6 +123,8 @@ const PATHS: Record<IconName, string> = {
   list: "M3 5h18v2H3zm0 6h18v2H3zm0 6h12v2H3zm14-2 5 3-5 3z",
   keys: "M7 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8zm0 6a2 2 0 1 1 0-4 2 2 0 0 1 0 4zm4-2h10v2H11zm0 4h10v2H11zm0-8h10v2H11z",
   fix: "M19.4 13a7.8 7.8 0 0 0 0-2l2-1.6-2-3.4-2.4 1a8 8 0 0 0-1.7-1L15 3H9l-.3 2a8 8 0 0 0-1.7 1l-2.4-1-2 3.4L4.6 11a7.8 7.8 0 0 0 0 2l-2 1.6 2 3.4 2.4-1a8 8 0 0 0 1.7 1l.3 2h6l.3-2a8 8 0 0 0 1.7-1l2.4 1 2-3.4zM12 15.5a3.5 3.5 0 1 1 0-7 3.5 3.5 0 0 1 0 7z",
+  share:
+    "M18 16.08c-.76 0-1.44.3-1.96.77L8.91 12.7c.05-.23.09-.46.09-.7s-.04-.47-.09-.7l7.05-4.11c.54.5 1.25.81 2.04.81 1.66 0 3-1.34 3-3s-1.34-3-3-3-3 1.34-3 3c0 .24.04.47.09.7L8.04 9.81C7.5 9.31 6.79 9 6 9c-1.66 0-3 1.34-3 3s1.34 3 3 3c.79 0 1.5-.31 2.04-.81l7.12 4.16c-.05.21-.08.43-.08.65 0 1.61 1.31 2.92 2.92 2.92s2.92-1.31 2.92-2.92-1.31-2.92-2.92-2.92z",
   episodes: "M3 5h18v2H3zm0 5h18v2H3zm0 5h18v2H3zm0 5h12v2H3z",
   home: "M12 3 2 12h3v9h6v-6h2v6h6v-9h3z",
   tv: "M21 3H3a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h18a2 2 0 0 0 2-2V5a2 2 0 0 0-2-2zm0 14H3V5h18zM7 21h10v-2H7z",
@@ -601,6 +606,10 @@ export function AppChrome({
   onNewProfile,
   onAddFolder,
   onOpenPlayerHelp,
+  searchQuery,
+  searchOpen,
+  onSearchQuery,
+  onSearchOpen,
   children,
 }: {
   items: NavItem[];
@@ -613,10 +622,19 @@ export function AppChrome({
   onNewProfile: () => void;
   onAddFolder: () => void;
   onOpenPlayerHelp: () => void;
+  /** Optional controlled search state, owned by the shell so Back can reopen a search. */
+  searchQuery?: string;
+  searchOpen?: boolean;
+  onSearchQuery?: (value: string) => void;
+  onSearchOpen?: (open: boolean) => void;
   children: ReactNode;
 }) {
-  const [query, setQuery] = useState("");
-  const [open, setOpen] = useState(false);
+  const [queryState, setQueryState] = useState("");
+  const [openState, setOpenState] = useState(false);
+  const query = searchQuery ?? queryState;
+  const open = searchOpen ?? openState;
+  const setQuery = onSearchQuery ?? setQueryState;
+  const setOpen = onSearchOpen ?? setOpenState;
   const results = query.trim()
     ? searchItems
         .filter((i) => `${i.title} ${i.subtitle}`.toLowerCase().includes(query.trim().toLowerCase()))

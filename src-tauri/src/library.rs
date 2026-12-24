@@ -4,12 +4,19 @@
 //! One media item is kept per file for now. Grouping files of the same episode
 //! and metadata matching are later phases.
 
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::Serialize;
 use walkdir::WalkDir;
+
+/// Folder states shown in the Library. A disconnected drive is never treated
+/// as deleted content, so these are kept apart on purpose.
+pub const FOLDER_AVAILABLE: &str = "available";
+pub const FOLDER_DRIVE_DISCONNECTED: &str = "drive_disconnected";
+pub const FOLDER_MISSING: &str = "folder_missing";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ScanReport {
@@ -17,8 +24,14 @@ pub struct ScanReport {
     pub files_seen: u64,
     pub added: u64,
     pub updated: u64,
+    pub moved: u64,
+    /// New videos held for review by a change scan (never set by a full scan).
+    pub discovered: u64,
     pub missing: u64,
     pub errors: Vec<String>,
+    /// Non-fatal notice from the scan (for example, Android folder access was
+    /// revoked and shared storage was used instead).
+    pub warning: Option<String>,
     pub duration_ms: u64,
 }
 
@@ -29,6 +42,110 @@ pub struct FolderInfo {
     pub files: i64,
     pub missing: i64,
     pub online: bool,
+    /// `available`, `drive_disconnected` or `folder_missing`.
+    pub status: String,
+    pub last_checked_at: Option<String>,
+}
+
+/// One folder's result from a change scan.
+#[derive(Debug, Clone, Serialize)]
+pub struct FolderScanResult {
+    pub folder_id: i64,
+    pub path: String,
+    pub status: String,
+    pub files_seen: u64,
+    pub added: u64,
+    pub updated: u64,
+    pub moved: u64,
+    pub discovered: u64,
+    pub missing: u64,
+    pub errors: Vec<String>,
+    pub message: Option<String>,
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ReconcileReport {
+    pub folders: Vec<FolderScanResult>,
+    pub scanned: u64,
+    pub skipped_offline: u64,
+    pub added: u64,
+    pub moved: u64,
+    pub discovered: u64,
+    pub missing: u64,
+    pub duration_ms: u64,
+}
+
+/// A new file found by a change scan, waiting for the user to add it.
+#[derive(Debug, Clone, Serialize)]
+pub struct PendingFile {
+    pub id: i64,
+    pub folder_id: i64,
+    pub folder: String,
+    pub path: String,
+    pub relative_path: String,
+    pub title: String,
+    pub size_bytes: i64,
+    pub discovered_at: String,
+}
+
+/// A registered file that is not on disk while its folder is available.
+#[derive(Debug, Clone, Serialize)]
+pub struct MissingFile {
+    pub file_id: i64,
+    pub media_item_id: i64,
+    pub folder_id: i64,
+    pub folder: String,
+    pub folder_status: String,
+    pub title: String,
+    pub path: String,
+    pub relative_path: String,
+    pub size_bytes: i64,
+    pub last_seen_at: String,
+    pub ignored: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MaintenanceInfo {
+    pub pending: Vec<PendingFile>,
+    pub missing: Vec<MissingFile>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CheckResult {
+    pub status: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AcceptReport {
+    pub added: u64,
+    pub pending: i64,
+}
+
+/// One video file reported by the Android folder scan. `uri` is the content
+/// URI the player opens and `relative` is the display path inside the picked
+/// folder.
+#[cfg(mobile)]
+#[derive(Debug, Clone, serde::Deserialize)]
+pub(crate) struct MobileFile {
+    pub uri: String,
+    pub relative: String,
+    #[serde(default)]
+    pub size: i64,
+    #[serde(default)]
+    pub mtime: i64,
+}
+
+/// Result of the Android folder scan: the merged, de-duplicated video files
+/// plus an optional notice when the SAF grant was revoked or restricted.
+#[cfg(mobile)]
+#[derive(Debug, Clone, serde::Deserialize)]
+pub(crate) struct AndroidScan {
+    #[serde(default)]
+    pub files: Vec<MobileFile>,
+    #[serde(default)]
+    pub warning: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -199,16 +316,459 @@ fn series_identity(folder: &str, relative: &str, parsed_title: &str) -> (String,
     (moonfros_core::metadata::normalize_title(title), title.to_string())
 }
 
+/// The drive or share root a folder path lives on (`C:\` or `\\server\share\`).
+pub fn folder_root(path: &str) -> Option<String> {
+    let norm = path.replace('/', "\\");
+    if let Some(rest) = norm.strip_prefix(r"\\") {
+        let mut parts = rest.splitn(3, '\\');
+        let server = parts.next().unwrap_or("");
+        let share = parts.next().unwrap_or("");
+        if server.is_empty() || share.is_empty() {
+            return None;
+        }
+        return Some(format!(r"\\{}\{}\", server, share));
+    }
+    let bytes = norm.as_bytes();
+    if bytes.len() >= 2 && bytes[1] == b':' && (bytes[0] as char).is_ascii_alphabetic() {
+        return Some(format!("{}:\\", &norm[..1]));
+    }
+    None
+}
+
+/// Classifies a library folder without touching the database. A phone folder
+/// (content URI) is always reachable while it is registered; the folder scan
+/// itself reports a revoked permission.
+pub fn classify_folder(path: &str) -> &'static str {
+    if path.starts_with("content://") {
+        return FOLDER_AVAILABLE;
+    }
+    let p = Path::new(path);
+    if p.is_dir() {
+        return FOLDER_AVAILABLE;
+    }
+    if let Some(root) = folder_root(path) {
+        if !Path::new(&root).exists() {
+            return FOLDER_DRIVE_DISCONNECTED;
+        }
+    }
+    FOLDER_MISSING
+}
+
+pub fn status_message(status: &str, path: &str) -> String {
+    match status {
+        FOLDER_DRIVE_DISCONNECTED => format!(
+            "Drive Disconnected: the drive for {path} is not connected. Its files stay in your library."
+        ),
+        FOLDER_MISSING => format!(
+            "Folder Missing: {path} cannot be found. Its files stay in your library."
+        ),
+        _ => String::new(),
+    }
+}
+
+fn update_folder_status(conn: &Connection, path: &str, status: &str) -> Result<(), String> {
+    let trimmed = path.trim_end_matches(['\\', '/']);
+    conn.execute(
+        "UPDATE library_folders SET last_status = ?1, last_checked_at = datetime('now')
+         WHERE path = ?2 OR path = ?3",
+        params![status, path, trimmed],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn touch_volume(tx: &Transaction, folder_id: i64, path: &str) -> Result<(), String> {
+    let Some(mount) = folder_root(path) else {
+        return Ok(());
+    };
+    tx.execute(
+        "INSERT INTO volumes(mount_path, last_seen_at) VALUES(?1, datetime('now'))
+         ON CONFLICT(mount_path) DO UPDATE SET last_seen_at = datetime('now')",
+        params![mount],
+    )
+    .map_err(|e| e.to_string())?;
+    let volume_id: i64 = tx
+        .query_row(
+            "SELECT id FROM volumes WHERE mount_path = ?1",
+            params![mount],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    tx.execute(
+        "UPDATE library_folders SET volume_id = ?1 WHERE id = ?2",
+        params![volume_id, folder_id],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// One physical video file as seen on disk (or through a phone content URI).
+#[derive(Debug, Clone)]
+struct SeenFile {
+    absolute: String,
+    relative: String,
+    size: i64,
+    mtime: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScanMode {
+    /// Add every new video straight away (adding/rescanning a folder).
+    Full,
+    /// Stage new videos in `pending_files` for review; move matching files and
+    /// flag missing ones.
+    Review,
+    /// Only refresh the folder status; never walk the folder or change files.
+    StatusOnly,
+}
+
+#[derive(Debug, Default)]
+struct ScanCounts {
+    files_seen: u64,
+    added: u64,
+    updated: u64,
+    moved: u64,
+    discovered: u64,
+    missing: u64,
+}
+
+struct ExistingFile {
+    file_id: i64,
+    media_id: i64,
+    absolute: String,
+    relative: String,
+    size: i64,
+    mtime: i64,
+    missing: bool,
+}
+
+fn file_name_of(relative: &str) -> &str {
+    relative.rsplit(['/', '\\']).next().unwrap_or(relative)
+}
+
+fn title_for_relative(relative: &str) -> String {
+    let path: std::path::PathBuf = relative
+        .split(['/', '\\'])
+        .filter(|part| !part.is_empty())
+        .collect();
+    let parsed = moonfros_core::parse_path(&path);
+    if parsed.title.is_empty() {
+        parsed.file_name.clone()
+    } else {
+        parsed.title.clone()
+    }
+}
+
+/// Writes the parser result for a relinked or updated file.
+fn touch_media(tx: &Connection, media_id: i64, relative: &str) -> Result<(), String> {
+    let path: std::path::PathBuf = relative
+        .split(['/', '\\'])
+        .filter(|part| !part.is_empty())
+        .collect();
+    let parsed = moonfros_core::parse_path(&path);
+    let title = if parsed.title.is_empty() {
+        parsed.file_name.clone()
+    } else {
+        parsed.title.clone()
+    };
+    tx.execute(
+        "UPDATE media_items
+         SET kind = ?1, parsed_title = ?2, parsed_year = ?3, season = ?4,
+             episode = ?5, absolute_number = ?6, title = ?7,
+             updated_at = datetime('now')
+         WHERE id = ?8",
+        params![
+            parsed.kind.as_str(),
+            title,
+            parsed.year.map(i64::from),
+            parsed.season.map(i64::from),
+            parsed.episode.map(i64::from),
+            parsed.absolute_episode.map(i64::from),
+            title,
+            media_id
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Older rows stored the Windows verbatim prefix (`\\?\C:\...`). Clean them so
+/// a moved or renamed file still matches its old row. Collisions are left alone.
+fn clean_file_paths(tx: &Transaction) -> Result<(), String> {
+    let rows: Vec<(i64, String)> = {
+        let mut stmt = tx
+            .prepare("SELECT id, absolute_path FROM file_identities")
+            .map_err(|e| e.to_string())?;
+        let iter = stmt
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+            .map_err(|e| e.to_string())?;
+        iter.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+    };
+    for (id, existing) in rows {
+        let cleaned = clean_string(&existing);
+        if cleaned != existing {
+            tx.execute(
+                "UPDATE OR IGNORE file_identities SET absolute_path = ?1 WHERE id = ?2",
+                params![cleaned, id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+/// The heart of scanning: compares what is on disk (`seen`) with the rows of a
+/// folder. Present files are refreshed, moved/renamed files keep their item
+/// (so metadata, progress, ratings and bookmarks survive), new files are either
+/// added or held for review, and vanished files are only marked missing.
+fn reconcile_seen(
+    tx: &Transaction,
+    folder_id: i64,
+    seen: &[SeenFile],
+    mode: ScanMode,
+) -> Result<ScanCounts, String> {
+    clean_file_paths(tx)?;
+    let mut counts = ScanCounts::default();
+    let mut seen_map: HashMap<&str, &SeenFile> = HashMap::new();
+    for file in seen {
+        seen_map.entry(file.absolute.as_str()).or_insert(file);
+    }
+    counts.files_seen = seen_map.len() as u64;
+
+    // Files the user relinked to a location outside this folder are checked
+    // individually (Check Again) and never judged by this folder's walk.
+    let folder_root_path: Option<String> = tx
+        .query_row(
+            "SELECT path FROM library_folders WHERE id = ?1",
+            params![folder_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let scope = folder_root_path.as_deref().and_then(|p| {
+        if p.starts_with("content://") {
+            None
+        } else {
+            let base = clean_string(p);
+            let trimmed = base.trim_end_matches(['\\', '/']).to_string();
+            Some(format!("{}{}", trimmed.to_lowercase(), std::path::MAIN_SEPARATOR))
+        }
+    });
+    let in_scope = |abs: &str| match &scope {
+        Some(prefix) => abs.to_lowercase().starts_with(prefix.as_str()),
+        None => true,
+    };
+
+    let existing: Vec<ExistingFile> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT fi.id, fi.media_item_id, fi.absolute_path, fi.relative_path,
+                        fi.size_bytes, fi.mtime_unix, fi.missing
+                 FROM file_identities fi
+                 JOIN media_items mi ON mi.id = fi.media_item_id
+                 WHERE mi.library_folder_id = ?1",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![folder_id], |r| {
+                Ok(ExistingFile {
+                    file_id: r.get(0)?,
+                    media_id: r.get(1)?,
+                    absolute: r.get(2)?,
+                    relative: r.get(3)?,
+                    size: r.get(4)?,
+                    mtime: r.get(5)?,
+                    missing: r.get::<_, i64>(6)? != 0,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        let all: Vec<ExistingFile> = rows
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        all.into_iter().filter(|row| in_scope(&row.absolute)).collect()
+    };
+    let existing_by_abs: HashMap<&str, usize> = existing
+        .iter()
+        .enumerate()
+        .map(|(i, row)| (row.absolute.as_str(), i))
+        .collect();
+
+    // 1. Files that are still there: refresh changed rows (or every row on a full scan).
+    for row in &existing {
+        let Some(s) = seen_map.get(row.absolute.as_str()) else {
+            continue;
+        };
+        let changed =
+            row.missing || row.size != s.size || row.mtime != s.mtime || row.relative != s.relative;
+        if mode == ScanMode::Full || changed {
+            touch_media(tx, row.media_id, &s.relative)?;
+            tx.execute(
+                "UPDATE file_identities
+                 SET relative_path = ?1, size_bytes = ?2, mtime_unix = ?3,
+                     missing = 0, missing_ignored = 0, last_seen_at = datetime('now')
+                 WHERE id = ?4",
+                params![s.relative, s.size, s.mtime, row.file_id],
+            )
+            .map_err(|e| e.to_string())?;
+            counts.updated += 1;
+        }
+    }
+
+    // 2. New paths: first try to match a vanished row of the same size (a move
+    //    or rename), otherwise add the file or stage it for review.
+    let stale: Vec<usize> = existing
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| !seen_map.contains_key(row.absolute.as_str()))
+        .map(|(i, _)| i)
+        .collect();
+    let mut reassigned: HashSet<usize> = HashSet::new();
+    for s in seen_map.values() {
+        if existing_by_abs.contains_key(s.absolute.as_str()) {
+            continue;
+        }
+        let mut best: Option<(usize, i32)> = None;
+        for &idx in &stale {
+            if reassigned.contains(&idx) {
+                continue;
+            }
+            let row = &existing[idx];
+            if row.size != s.size || row.size <= 0 {
+                continue;
+            }
+            let same_name = file_name_of(&row.relative).eq_ignore_ascii_case(file_name_of(&s.relative));
+            let dt = (row.mtime - s.mtime).abs();
+            let score = if same_name { 2 } else { 0 }
+                + if dt == 0 {
+                    2
+                } else if dt <= 2 {
+                    1
+                } else {
+                    0
+                };
+            if score < 2 {
+                continue;
+            }
+            if best.map(|(_, b)| score > b).unwrap_or(true) {
+                best = Some((idx, score));
+            }
+        }
+        if let Some((idx, _)) = best {
+            let row = &existing[idx];
+            let moved = tx.execute(
+                "UPDATE file_identities
+                 SET absolute_path = ?1, relative_path = ?2, size_bytes = ?3, mtime_unix = ?4,
+                     missing = 0, missing_ignored = 0, last_seen_at = datetime('now')
+                 WHERE id = ?5",
+                params![s.absolute, s.relative, s.size, s.mtime, row.file_id],
+            );
+            match moved {
+                Ok(_) => {
+                    touch_media(tx, row.media_id, &s.relative)?;
+                    reassigned.insert(idx);
+                    counts.moved += 1;
+                    continue;
+                }
+                Err(e) => {
+                    // Path already taken by another row: treat as a new file.
+                    tracing::debug!(error = %e, "move match could not be relinked");
+                }
+            }
+        }
+        match mode {
+            ScanMode::Review => {
+                let inserted = tx
+                    .execute(
+                        "INSERT OR IGNORE INTO pending_files
+                            (folder_id, absolute_path, relative_path, size_bytes, mtime_unix)
+                         VALUES(?1, ?2, ?3, ?4, ?5)",
+                        params![folder_id, s.absolute, s.relative, s.size, s.mtime],
+                    )
+                    .map_err(|e| e.to_string())?;
+                if inserted > 0 {
+                    counts.discovered += 1;
+                }
+            }
+            ScanMode::Full => {
+                if upsert_file(tx, folder_id, &s.absolute, &s.relative, s.size, s.mtime)? {
+                    counts.added += 1;
+                } else {
+                    counts.updated += 1;
+                }
+            }
+            ScanMode::StatusOnly => unreachable!("status-only checks never reconcile files"),
+        }
+    }
+
+    // 3. Rows that are no longer on disk are marked missing, never deleted. A
+    //    drive or folder that is offline never reaches this function.
+    for &idx in &stale {
+        if reassigned.contains(&idx) {
+            continue;
+        }
+        let row = &existing[idx];
+        if !row.missing {
+            tx.execute(
+                "UPDATE file_identities SET missing = 1, missing_ignored = 0 WHERE id = ?1",
+                params![row.file_id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+    }
+
+    // 4. Pending rows that vanished, or already joined the library, are dropped.
+    let pending: Vec<(i64, String)> = {
+        let mut stmt = tx
+            .prepare("SELECT id, absolute_path FROM pending_files WHERE folder_id = ?1")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![folder_id], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+    };
+    for (id, absolute) in pending {
+        let still_new = seen_map.contains_key(absolute.as_str());
+        let in_library: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM file_identities WHERE absolute_path = ?1",
+                params![absolute],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if !still_new || in_library.is_some() {
+            tx.execute("DELETE FROM pending_files WHERE id = ?1", params![id])
+                .map_err(|e| e.to_string())?;
+        }
+    }
+
+    counts.missing = missing_count(tx, folder_id)?;
+    Ok(counts)
+}
+
 /// Walks `root`, parses every video file, and upserts it into the database.
 pub(crate) fn scan(conn: &mut Connection, root: &Path) -> Result<ScanReport, String> {
     let started = Instant::now();
-    if !root.is_dir() {
-        return Err(format!("not a folder: {}", root.display()));
+    let input_path = clean_string(&root.display().to_string());
+    let status = classify_folder(&input_path);
+    if status != FOLDER_AVAILABLE {
+        let _ = update_folder_status(conn, &input_path, status);
+        return Err(status_message(status, &input_path));
     }
     let canonical = root
         .canonicalize()
         .map_err(|e| format!("could not resolve {}: {e}", root.display()))?;
     let folder_path = clean_path(&canonical);
+    let resolved = classify_folder(&folder_path);
+    if resolved != FOLDER_AVAILABLE {
+        let _ = update_folder_status(conn, &folder_path, resolved);
+        return Err(status_message(resolved, &folder_path));
+    }
+
+    let mut errors: Vec<String> = Vec::new();
+    let seen = collect_seen(Path::new(&folder_path), &mut errors)?;
 
     let tx = conn.transaction().map_err(|e| e.to_string())?;
 
@@ -255,31 +815,43 @@ pub(crate) fn scan(conn: &mut Connection, root: &Path) -> Result<ScanReport, Str
         params![profile, folder_id],
     )
     .map_err(|e| e.to_string())?;
-
-    // Everything under this folder starts as missing; each file we see clears it.
+    touch_volume(&tx, folder_id, &folder_path)?;
     tx.execute(
-        "UPDATE file_identities SET missing = 1
-         WHERE media_item_id IN (SELECT id FROM media_items WHERE library_folder_id = ?1)",
+        "UPDATE library_folders
+         SET last_status = 'available', last_checked_at = datetime('now'), last_scan_at = datetime('now')
+         WHERE id = ?1",
         params![folder_id],
     )
     .map_err(|e| e.to_string())?;
 
-    let mut report = ScanReport {
-        folder: folder_path.clone(),
-        files_seen: 0,
-        added: 0,
-        updated: 0,
-        missing: 0,
-        errors: Vec::new(),
-        duration_ms: 0,
-    };
+    let counts = reconcile_seen(&tx, folder_id, &seen, ScanMode::Full)?;
+    tx.commit().map_err(|e| e.to_string())?;
 
-    for entry in WalkDir::new(&canonical).follow_links(false) {
+    Ok(ScanReport {
+        folder: folder_path,
+        files_seen: counts.files_seen,
+        added: counts.added,
+        updated: counts.updated,
+        moved: counts.moved,
+        discovered: 0,
+        missing: counts.missing,
+        errors,
+        warning: None,
+        duration_ms: started.elapsed().as_millis() as u64,
+    })
+}
+
+/// Lists the video files under `root`. An unreadable root is an error, never an
+/// empty folder, so files are not marked missing when a share is unreachable.
+fn collect_seen(root: &Path, errors: &mut Vec<String>) -> Result<Vec<SeenFile>, String> {
+    std::fs::read_dir(root).map_err(|e| format!("could not open {}: {e}", root.display()))?;
+    let mut seen = Vec::new();
+    for entry in WalkDir::new(root).follow_links(false) {
         let entry = match entry {
             Ok(e) => e,
             Err(e) => {
-                if report.errors.len() < 20 {
-                    report.errors.push(e.to_string());
+                if errors.len() < 20 {
+                    errors.push(e.to_string());
                 }
                 continue;
             }
@@ -291,52 +863,458 @@ pub(crate) fn scan(conn: &mut Connection, root: &Path) -> Result<ScanReport, Str
         if !moonfros_core::parser::is_video_path(path) {
             continue;
         }
-        report.files_seen += 1;
-        match upsert(&tx, folder_id, &canonical, path) {
-            Ok(true) => report.added += 1,
-            Ok(false) => report.updated += 1,
+        let meta = match entry.metadata() {
+            Ok(m) => m,
             Err(e) => {
-                if report.errors.len() < 20 {
-                    report.errors.push(format!("{}: {e}", path.display()));
+                if errors.len() < 20 {
+                    errors.push(format!("{}: {e}", path.display()));
                 }
+                continue;
+            }
+        };
+        let relative = path
+            .strip_prefix(root)
+            .unwrap_or(path)
+            .display()
+            .to_string();
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        seen.push(SeenFile {
+            absolute: clean_string(&path.display().to_string()),
+            relative,
+            size: meta.len() as i64,
+            mtime,
+        });
+    }
+    Ok(seen)
+}
+
+/// Incremental check of one registered folder. Never touches files when the
+/// drive or folder is offline; new videos are only staged for review.
+pub(crate) fn reconcile_folder(
+    conn: &mut Connection,
+    folder_id: i64,
+    path: &str,
+    mode: ScanMode,
+    app: Option<&tauri::AppHandle>,
+) -> Result<FolderScanResult, String> {
+    let started = Instant::now();
+    let status = classify_folder(path);
+    if mode == ScanMode::StatusOnly || status != FOLDER_AVAILABLE {
+        conn.execute(
+            "UPDATE library_folders SET last_status = ?1, last_checked_at = datetime('now') WHERE id = ?2",
+            params![status, folder_id],
+        )
+        .map_err(|e| e.to_string())?;
+        return Ok(FolderScanResult {
+            folder_id,
+            path: path.to_string(),
+            status: status.to_string(),
+            files_seen: 0,
+            added: 0,
+            updated: 0,
+            moved: 0,
+            discovered: 0,
+            missing: if status == FOLDER_AVAILABLE {
+                missing_count(conn, folder_id)?
+            } else {
+                0
+            },
+            errors: Vec::new(),
+            message: if status == FOLDER_AVAILABLE {
+                None
+            } else {
+                Some(status_message(status, path))
+            },
+            duration_ms: started.elapsed().as_millis() as u64,
+        });
+    }
+
+    let mut errors: Vec<String> = Vec::new();
+    // Only the Android scan path below ever sets a notice.
+    #[cfg_attr(not(mobile), allow(unused_mut))]
+    let mut notice: Option<String> = None;
+    let seen: Vec<SeenFile>;
+
+    if path.starts_with("content://") {
+        #[cfg(mobile)]
+        {
+            let _ = app;
+            match android_seen(app_or_err(app)?, path) {
+                Ok((files, warning)) => {
+                    seen = files;
+                    notice = warning;
+                }
+                Err(e) => {
+                    conn.execute(
+                        "UPDATE library_folders SET last_status = 'folder_missing', last_checked_at = datetime('now') WHERE id = ?1",
+                        params![folder_id],
+                    )
+                    .map_err(|e| e.to_string())?;
+                    return Ok(FolderScanResult {
+                        folder_id,
+                        path: path.to_string(),
+                        status: FOLDER_MISSING.to_string(),
+                        files_seen: 0,
+                        added: 0,
+                        updated: 0,
+                        moved: 0,
+                        discovered: 0,
+                        missing: 0,
+                        errors: Vec::new(),
+                        message: Some(format!(
+                            "Folder access is not available ({e}). Pick the folder again or add a different folder."
+                        )),
+                        duration_ms: started.elapsed().as_millis() as u64,
+                    });
+                }
+            }
+        }
+        #[cfg(not(mobile))]
+        {
+            let _ = app;
+            return Err("Android folders can only be scanned on a phone.".to_string());
+        }
+    } else {
+        let _ = app;
+        match collect_seen(Path::new(path), &mut errors) {
+            Ok(files) => seen = files,
+            Err(e) => {
+                // Keep the files registered: an unreadable folder is not a deletion.
+                conn.execute(
+                    "UPDATE library_folders SET last_status = 'folder_missing', last_checked_at = datetime('now') WHERE id = ?1",
+                    params![folder_id],
+                )
+                .map_err(|err| err.to_string())?;
+                return Ok(FolderScanResult {
+                    folder_id,
+                    path: path.to_string(),
+                    status: FOLDER_MISSING.to_string(),
+                    files_seen: 0,
+                    added: 0,
+                    updated: 0,
+                    moved: 0,
+                    discovered: 0,
+                    missing: 0,
+                    errors: Vec::new(),
+                    message: Some(format!("{e}. Files were left untouched.")),
+                    duration_ms: started.elapsed().as_millis() as u64,
+                });
             }
         }
     }
 
-    report.missing = tx
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    touch_volume(&tx, folder_id, path)?;
+    tx.execute(
+        "UPDATE library_folders
+         SET last_status = 'available', last_checked_at = datetime('now'),
+             last_scan_at = CASE WHEN ?1 = 'full' THEN datetime('now') ELSE last_scan_at END
+         WHERE id = ?2",
+        params![
+            if mode == ScanMode::Full { "full" } else { "review" },
+            folder_id
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+    let counts = reconcile_seen(&tx, folder_id, &seen, mode)?;
+    tx.commit().map_err(|e| e.to_string())?;
+
+    Ok(FolderScanResult {
+        folder_id,
+        path: path.to_string(),
+        status: FOLDER_AVAILABLE.to_string(),
+        files_seen: counts.files_seen,
+        added: counts.added,
+        updated: counts.updated,
+        moved: counts.moved,
+        discovered: counts.discovered,
+        missing: counts.missing,
+        errors,
+        message: notice,
+        duration_ms: started.elapsed().as_millis() as u64,
+    })
+}
+
+#[cfg(mobile)]
+fn app_or_err(app: Option<&tauri::AppHandle>) -> Result<&tauri::AppHandle, String> {
+    app.ok_or_else(|| "no app handle for the folder scan".to_string())
+}
+
+#[cfg(mobile)]
+fn android_seen(
+    app: &tauri::AppHandle,
+    tree_uri: &str,
+) -> Result<(Vec<SeenFile>, Option<String>), String> {
+    let scan = scan_android_files(app, tree_uri)?;
+    Ok((
+        scan.files
+            .into_iter()
+            .map(|f| SeenFile {
+                absolute: f.uri,
+                relative: f.relative.replace('\\', "/"),
+                size: f.size,
+                mtime: f.mtime,
+            })
+            .collect(),
+        scan.warning,
+    ))
+}
+
+fn reconcile_folders(
+    conn: &mut Connection,
+    targets: &[(i64, String)],
+    mode: ScanMode,
+    app: Option<&tauri::AppHandle>,
+) -> ReconcileReport {
+    let started = Instant::now();
+    let mut folders = Vec::new();
+    let mut report = ReconcileReport {
+        folders: Vec::new(),
+        scanned: 0,
+        skipped_offline: 0,
+        added: 0,
+        moved: 0,
+        discovered: 0,
+        missing: 0,
+        duration_ms: 0,
+    };
+    for (folder_id, path) in targets {
+        let result = match reconcile_folder(conn, *folder_id, path, mode, app) {
+            Ok(r) => r,
+            Err(e) => FolderScanResult {
+                folder_id: *folder_id,
+                path: path.clone(),
+                status: classify_folder(path).to_string(),
+                files_seen: 0,
+                added: 0,
+                updated: 0,
+                moved: 0,
+                discovered: 0,
+                missing: 0,
+                errors: Vec::new(),
+                message: Some(e),
+                duration_ms: 0,
+            },
+        };
+        if result.status == FOLDER_AVAILABLE && result.message.is_none() {
+            report.scanned += 1;
+        } else {
+            report.skipped_offline += 1;
+        }
+        report.added += result.added;
+        report.moved += result.moved;
+        report.discovered += result.discovered;
+        report.missing += result.missing;
+        folders.push(result);
+    }
+    report.folders = folders;
+    report.duration_ms = started.elapsed().as_millis() as u64;
+    report
+}
+
+fn profile_folder_targets(conn: &Connection, profile_id: i64) -> Result<Vec<(i64, String)>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT lf.id, lf.path FROM library_folders lf
+             JOIN profile_folders pf ON pf.folder_id = lf.id AND pf.profile_id = ?1
+             ORDER BY lf.path COLLATE NOCASE",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![profile_id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+}
+
+/// Background folder monitor. Cheap status checks run every 45 seconds; a full
+/// incremental pass runs at startup, every 10 minutes, and immediately when a
+/// folder comes back online. It only uses its own database connection, so it
+/// never blocks the UI or playback, and it announces changes with an event.
+pub(crate) fn start_monitor(app: tauri::AppHandle) {
+    use tauri::Emitter;
+
+    let spawned = std::thread::Builder::new()
+        .name("moonfros-library-monitor".to_string())
+        .spawn(move || {
+            std::thread::sleep(Duration::from_secs(6));
+            let mut last_deep: Option<Instant> = None;
+            let mut known_status: HashMap<i64, String> = HashMap::new();
+            loop {
+                let db_path = crate::app_paths::database_path();
+                let outcome = (|| -> Result<(), String> {
+                    let mut conn = moonfros_core::db::open(&db_path).map_err(|e| e.to_string())?;
+                    let targets: Vec<(i64, String)> = {
+                        let mut stmt = conn
+                            .prepare("SELECT id, path FROM library_folders ORDER BY id")
+                            .map_err(|e| e.to_string())?;
+                        let rows = stmt
+                            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                            .map_err(|e| e.to_string())?;
+                        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+                    };
+                    if targets.is_empty() {
+                        return Ok(());
+                    }
+                    // 1. Cheap status check: did a drive/folder go away or come back?
+                    //    Android folders are content URIs whose access can only be
+                    //    judged by the scanner, so leave their status to step 2.
+                    let mut status_changed = false;
+                    for (id, path) in &targets {
+                        if path.starts_with("content://") {
+                            known_status.entry(*id).or_insert_with(|| FOLDER_AVAILABLE.to_string());
+                            continue;
+                        }
+                        let status = classify_folder(path).to_string();
+                        let previous = known_status.insert(*id, status.clone());
+                        if previous.as_deref() != Some(status.as_str()) {
+                            if previous.is_some() {
+                                status_changed = true;
+                            }
+                            let _ = conn.execute(
+                                "UPDATE library_folders
+                                 SET last_status = ?1, last_checked_at = datetime('now')
+                                 WHERE id = ?2",
+                                params![status, id],
+                            );
+                        }
+                    }
+                    // 2. Incremental pass: startup, every 10 minutes, or right
+                    //    after a folder changed state (for example a drive returning).
+                    let due = last_deep
+                        .map(|t| t.elapsed() >= Duration::from_secs(600))
+                        .unwrap_or(true)
+                        || status_changed;
+                    if due {
+                        last_deep = Some(Instant::now());
+                        let report =
+                            reconcile_folders(&mut conn, &targets, ScanMode::Review, Some(&app));
+                        let _ = app.emit("library-changed", &report);
+                    } else if status_changed {
+                        let _ = app.emit("library-changed", ());
+                    }
+                    Ok(())
+                })();
+                if let Err(e) = outcome {
+                    tracing::debug!(error = %e, "library monitor pass skipped");
+                }
+                std::thread::sleep(Duration::from_secs(45));
+            }
+        });
+    if let Err(e) = spawned {
+        tracing::warn!(error = %e, "could not start the library monitor");
+    }
+}
+
+fn missing_count(conn: &Connection, folder_id: i64) -> Result<u64, String> {
+    let count = conn
         .query_row(
             "SELECT COUNT(*) FROM file_identities fi
              JOIN media_items mi ON mi.id = fi.media_item_id
-             WHERE mi.library_folder_id = ?1 AND fi.missing = 1",
+             WHERE mi.library_folder_id = ?1 AND fi.missing = 1 AND fi.missing_ignored = 0",
             params![folder_id],
             |r| r.get::<_, i64>(0),
         )
-        .unwrap_or(0) as u64;
-
-    tx.commit().map_err(|e| e.to_string())?;
-    report.duration_ms = started.elapsed().as_millis() as u64;
-    Ok(report)
+        .unwrap_or(0);
+    Ok(count as u64)
 }
 
-/// Returns `true` when the file was new.
-fn upsert(tx: &Transaction, folder_id: i64, root: &Path, path: &Path) -> Result<bool, String> {
-    let absolute = path.display().to_string();
-    let relative = path
-        .strip_prefix(root)
-        .unwrap_or(path)
-        .display()
-        .to_string();
+/// Android scan: `tree_uri` is the folder the user picked with the system
+/// picker and each file carries its content URI, display path, size and
+/// modified time from the plugin. The rows go into the same tables as a
+/// desktop scan, so the rest of the app does not know the difference.
+#[cfg(mobile)]
+fn scan_android(
+    conn: &mut Connection,
+    tree_uri: &str,
+    files: &[MobileFile],
+    warning: Option<String>,
+) -> Result<ScanReport, String> {
+    let started = Instant::now();
+    let folder_path = tree_uri.to_string();
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    tx.execute(
+        "INSERT INTO library_folders(path, kind) VALUES(?1, 'mixed')
+         ON CONFLICT(path) DO NOTHING",
+        params![folder_path],
+    )
+    .map_err(|e| e.to_string())?;
+    let folder_id: i64 = tx
+        .query_row(
+            "SELECT id FROM library_folders WHERE path = ?1",
+            params![folder_path],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    let profile = crate::profiles::active_id(&tx)?;
+    tx.execute(
+        "INSERT OR IGNORE INTO profile_folders (profile_id, folder_id) VALUES (?1, ?2)",
+        params![profile, folder_id],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.execute(
+        "UPDATE library_folders
+         SET last_status = 'available', last_checked_at = datetime('now'), last_scan_at = datetime('now')
+         WHERE id = ?1",
+        params![folder_id],
+    )
+    .map_err(|e| e.to_string())?;
 
-    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
-    let size = meta.len() as i64;
-    let mtime = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
+    let seen: Vec<SeenFile> = files
+        .iter()
+        .map(|f| SeenFile {
+            absolute: f.uri.clone(),
+            relative: f.relative.replace('\\', "/"),
+            size: f.size,
+            mtime: f.mtime,
+        })
+        .collect();
+    let counts = reconcile_seen(&tx, folder_id, &seen, ScanMode::Full)?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(ScanReport {
+        folder: folder_path,
+        files_seen: counts.files_seen,
+        added: counts.added,
+        updated: counts.updated,
+        moved: counts.moved,
+        discovered: 0,
+        missing: counts.missing,
+        errors: Vec::new(),
+        warning,
+        duration_ms: started.elapsed().as_millis() as u64,
+    })
+}
 
-    let parsed = moonfros_core::parse_path(path);
+/// Runs the plugin's folder scan for a content URI on a worker thread.
+#[cfg(mobile)]
+fn scan_android_files(app: &tauri::AppHandle, tree_uri: &str) -> Result<AndroidScan, String> {
+    let value = crate::mobile_media::call_blocking(
+        app,
+        "scanFolder",
+        serde_json::json!({ "uri": tree_uri }),
+    )?;
+    serde_json::from_value(value).map_err(|e| format!("bad folder scan result: {e}"))
+}
+
+/// Returns `true` when the file was new. `relative` is the display path with
+/// '/' between folders on every platform.
+fn upsert_file(
+    tx: &Transaction,
+    folder_id: i64,
+    absolute: &str,
+    relative: &str,
+    size: i64,
+    mtime: i64,
+) -> Result<bool, String> {
+    let path: std::path::PathBuf = relative
+        .split(['/', '\\'])
+        .filter(|part| !part.is_empty())
+        .collect();
+    let parsed = moonfros_core::parse_path(&path);
     let title = if parsed.title.is_empty() {
         parsed.file_name.clone()
     } else {
@@ -371,7 +1349,7 @@ fn upsert(tx: &Transaction, folder_id: i64, root: &Path, path: &Path) -> Result<
             tx.execute(
                 "UPDATE file_identities
                  SET relative_path = ?1, size_bytes = ?2, mtime_unix = ?3,
-                     missing = 0, last_seen_at = datetime('now')
+                     missing = 0, missing_ignored = 0, last_seen_at = datetime('now')
                  WHERE id = ?4",
                 params![relative, size, mtime, file_id],
             )
@@ -457,7 +1435,8 @@ pub(crate) fn overview(conn: &Connection) -> Result<LibraryOverview, String> {
             .prepare(
                 "SELECT lf.id, lf.path,
                         COUNT(CASE WHEN fi.missing = 0 THEN 1 END),
-                        COUNT(CASE WHEN fi.missing = 1 THEN 1 END)
+                        COUNT(CASE WHEN fi.missing = 1 AND fi.missing_ignored = 0 THEN 1 END),
+                        lf.last_checked_at
                  FROM library_folders lf
                  JOIN profile_folders pf ON pf.folder_id = lf.id AND pf.profile_id = ?1
                  LEFT JOIN media_items mi ON mi.library_folder_id = lf.id
@@ -469,12 +1448,15 @@ pub(crate) fn overview(conn: &Connection) -> Result<LibraryOverview, String> {
         let rows = stmt
             .query_map(params![active_profile], |r| {
                 let path: String = r.get(1)?;
+                let status = classify_folder(&path);
                 Ok(FolderInfo {
                     id: r.get(0)?,
-                    online: std::path::Path::new(&path).exists(),
+                    online: status == FOLDER_AVAILABLE,
+                    status: status.to_string(),
                     path,
                     files: r.get(2)?,
                     missing: r.get(3)?,
+                    last_checked_at: r.get(4)?,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -598,6 +1580,594 @@ pub(crate) fn overview(conn: &Connection) -> Result<LibraryOverview, String> {
     })
 }
 
+// ---------------------------------------------------------------------------
+// Missing content, new content review and folder recovery
+// ---------------------------------------------------------------------------
+
+fn pending_title(relative: &str) -> String {
+    let title = title_for_relative(relative);
+    if title.is_empty() {
+        file_name_of(relative).to_string()
+    } else {
+        title
+    }
+}
+
+/// Lists new content waiting for review and registered files that are missing
+/// while their folder is available. Offline folders are reported at folder
+/// level only, so a disconnected drive never produces thousands of warnings.
+pub(crate) fn maintenance(conn: &Connection) -> Result<MaintenanceInfo, String> {
+    let active_profile = crate::profiles::active_id(conn)?;
+    let mut pending = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT pf.id, pf.folder_id, lf.path, pf.absolute_path, pf.relative_path,
+                        pf.size_bytes, pf.discovered_at
+                 FROM pending_files pf
+                 JOIN library_folders lf ON lf.id = pf.folder_id
+                 JOIN profile_folders pfo ON pfo.folder_id = lf.id AND pfo.profile_id = ?1
+                 WHERE pf.dismissed = 0
+                 ORDER BY pf.discovered_at DESC, pf.relative_path COLLATE NOCASE
+                 LIMIT 1000",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![active_profile], |r| {
+                let relative: String = r.get(4)?;
+                Ok(PendingFile {
+                    title: pending_title(&relative),
+                    id: r.get(0)?,
+                    folder_id: r.get(1)?,
+                    folder: r.get(2)?,
+                    path: r.get(3)?,
+                    relative_path: relative,
+                    size_bytes: r.get(5)?,
+                    discovered_at: r.get(6)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            pending.push(row.map_err(|e| e.to_string())?);
+        }
+    }
+
+    let mut missing = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT fi.id, fi.media_item_id, lf.id, lf.path, fi.absolute_path,
+                        fi.relative_path, fi.size_bytes, fi.last_seen_at, fi.missing_ignored,
+                        COALESCE(im.title, sh.title, mi.title, mi.parsed_title, fi.relative_path)
+                 FROM file_identities fi
+                 JOIN media_items mi ON mi.id = fi.media_item_id
+                 JOIN library_folders lf ON lf.id = mi.library_folder_id
+                 JOIN profile_folders pfo ON pfo.folder_id = lf.id AND pfo.profile_id = ?1
+                 LEFT JOIN item_metadata im ON im.media_item_id = mi.id
+                 LEFT JOIN shows sh ON sh.id = mi.show_id
+                 WHERE fi.missing = 1 AND fi.missing_ignored = 0
+                 ORDER BY lf.path COLLATE NOCASE, fi.relative_path COLLATE NOCASE
+                 LIMIT 2000",
+            )
+            .map_err(|e| e.to_string())?;
+        let mut statuses: HashMap<String, String> = HashMap::new();
+        let rows = stmt
+            .query_map(params![active_profile], |r| {
+                let folder: String = r.get(3)?;
+                Ok(MissingFile {
+                    file_id: r.get(0)?,
+                    media_item_id: r.get(1)?,
+                    folder_id: r.get(2)?,
+                    path: r.get(4)?,
+                    relative_path: r.get(5)?,
+                    size_bytes: r.get(6)?,
+                    last_seen_at: r.get(7)?,
+                    ignored: r.get::<_, i64>(8)? != 0,
+                    title: r.get(9)?,
+                    folder,
+                    folder_status: String::new(),
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            let mut item = row.map_err(|e| e.to_string())?;
+            let status = statuses
+                .entry(item.folder.clone())
+                .or_insert_with(|| classify_folder(&item.folder).to_string())
+                .clone();
+            item.folder_status = status;
+            missing.push(item);
+        }
+    }
+
+    Ok(MaintenanceInfo { pending, missing })
+}
+
+/// Adds pending files to the library. Empty `ids` means every pending file in
+/// `folder_id` (or every folder when that is None).
+fn accept_pending(
+    conn: &mut Connection,
+    ids: &[i64],
+    folder_id: Option<i64>,
+) -> Result<AcceptReport, String> {
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let rows: Vec<(i64, i64, String, String, i64, i64)> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT id, folder_id, absolute_path, relative_path, size_bytes, mtime_unix
+                 FROM pending_files WHERE dismissed = 0 ORDER BY id",
+            )
+            .map_err(|e| e.to_string())?;
+        let iter = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        iter.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?
+    };
+    let want: HashSet<i64> = ids.iter().copied().collect();
+    let mut added = 0u64;
+    for (id, fid, absolute, relative, size, mtime) in rows {
+        if !want.is_empty() && !want.contains(&id) {
+            continue;
+        }
+        if let Some(only) = folder_id {
+            if only != fid {
+                continue;
+            }
+        }
+        upsert_file(&tx, fid, &absolute, &relative, size, mtime)?;
+        tx.execute("DELETE FROM pending_files WHERE id = ?1", params![id])
+            .map_err(|e| e.to_string())?;
+        added += 1;
+    }
+    let pending: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM pending_files WHERE dismissed = 0",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(AcceptReport { added, pending })
+}
+
+/// Dismisses new content without adding it. The file stays out of the library
+/// and is not offered again, even after future change scans.
+fn dismiss_pending(conn: &Connection, ids: &[i64]) -> Result<u64, String> {
+    let mut changed = 0u64;
+    for id in ids {
+        changed += conn
+            .execute(
+                "UPDATE pending_files SET dismissed = 1 WHERE id = ?1",
+                params![id],
+            )
+            .map_err(|e| e.to_string())? as u64;
+    }
+    Ok(changed)
+}
+
+/// Removes a title from the library database only. Files on disk are untouched.
+fn remove_item(conn: &Connection, media_item_id: i64) -> Result<bool, String> {
+    let changed = conn
+        .execute(
+            "DELETE FROM media_items WHERE id = ?1",
+            params![media_item_id],
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(changed > 0)
+}
+
+fn set_item_ignored(conn: &Connection, media_item_id: i64, ignored: bool) -> Result<bool, String> {
+    let changed = conn
+        .execute(
+            "UPDATE file_identities SET missing_ignored = ?1
+             WHERE media_item_id = ?2 AND missing = 1",
+            params![ignored as i64, media_item_id],
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(changed > 0)
+}
+
+fn item_folder_and_path(conn: &Connection, media_item_id: i64) -> Result<Option<(String, String)>, String> {
+    conn.query_row(
+        "SELECT lf.path, fi.absolute_path
+         FROM file_identities fi
+         JOIN media_items mi ON mi.id = fi.media_item_id
+         JOIN library_folders lf ON lf.id = mi.library_folder_id
+         WHERE fi.media_item_id = ?1
+         LIMIT 1",
+        params![media_item_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .optional()
+    .map_err(|e| e.to_string())
+}
+
+fn check_item(conn: &Connection, media_item_id: i64) -> Result<CheckResult, String> {
+    let Some((folder, absolute)) = item_folder_and_path(conn, media_item_id)? else {
+        return Err("This title is no longer in the library.".to_string());
+    };
+    let folder_status = classify_folder(&folder);
+    if folder_status != FOLDER_AVAILABLE {
+        return Ok(CheckResult {
+            status: folder_status.to_string(),
+            message: status_message(folder_status, &folder),
+        });
+    }
+    let exists = absolute.starts_with("content://") || Path::new(&absolute).is_file();
+    if exists {
+        conn.execute(
+            "UPDATE file_identities
+             SET missing = 0, missing_ignored = 0, last_seen_at = datetime('now')
+             WHERE media_item_id = ?1",
+            params![media_item_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(CheckResult {
+            status: FOLDER_AVAILABLE.to_string(),
+            message: format!("File is available: {absolute}"),
+        })
+    } else {
+        conn.execute(
+            "UPDATE file_identities SET missing = 1 WHERE media_item_id = ?1",
+            params![media_item_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(CheckResult {
+            status: FOLDER_MISSING.to_string(),
+            message: format!(
+                "File Missing: {absolute} is not at its registered path. Use Locate file to point to it, or Remove from Library."
+            ),
+        })
+    }
+}
+
+fn relative_for_file(folder: &str, file: &str) -> String {
+    let folder_path = Path::new(folder);
+    if let Ok(rel) = Path::new(file).strip_prefix(folder_path) {
+        let text = rel.display().to_string();
+        if !text.is_empty() {
+            return text.replace('\\', "/");
+        }
+    }
+    Path::new(file)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| file.to_string())
+}
+
+fn locate_item(conn: &Connection, media_item_id: i64, new_path: &str) -> Result<CheckResult, String> {
+    let raw = new_path.trim();
+    if raw.is_empty() {
+        return Err("Choose the file first.".to_string());
+    }
+    let canonical = Path::new(raw)
+        .canonicalize()
+        .map_err(|e| format!("could not find {raw}: {e}"))?;
+    if !canonical.is_file() {
+        return Err(format!("Not a file: {raw}"));
+    }
+    let clean = clean_string(&canonical.display().to_string());
+    let meta = std::fs::metadata(&canonical).map_err(|e| e.to_string())?;
+    let size = meta.len() as i64;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let Some((folder, old_abs)) = item_folder_and_path(conn, media_item_id)? else {
+        return Err("This title is no longer in the library.".to_string());
+    };
+    let owner: Option<i64> = conn
+        .query_row(
+            "SELECT media_item_id FROM file_identities WHERE absolute_path = ?1",
+            params![clean],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    if let Some(other) = owner {
+        if other != media_item_id {
+            return Err("That file is already linked to another library title.".to_string());
+        }
+    }
+    if clean == old_abs {
+        conn.execute(
+            "UPDATE file_identities
+             SET missing = 0, missing_ignored = 0, last_seen_at = datetime('now')
+             WHERE media_item_id = ?1",
+            params![media_item_id],
+        )
+        .map_err(|e| e.to_string())?;
+    } else {
+        let relative = relative_for_file(&folder, &clean);
+        conn.execute(
+            "UPDATE file_identities
+             SET absolute_path = ?1, relative_path = ?2, size_bytes = ?3, mtime_unix = ?4,
+                 missing = 0, missing_ignored = 0, last_seen_at = datetime('now')
+             WHERE media_item_id = ?5",
+            params![clean, relative, size, mtime, media_item_id],
+        )
+        .map_err(|e| e.to_string())?;
+        touch_media(conn, media_item_id, &relative)?;
+    }
+    Ok(CheckResult {
+        status: FOLDER_AVAILABLE.to_string(),
+        message: format!("File linked: {clean}"),
+    })
+}
+
+fn folder_path_by_id(conn: &Connection, folder_id: i64) -> Result<Option<String>, String> {
+    conn.query_row(
+        "SELECT path FROM library_folders WHERE id = ?1",
+        params![folder_id],
+        |r| r.get(0),
+    )
+    .optional()
+    .map_err(|e| e.to_string())
+}
+
+fn relocate_folder(
+    conn: &mut Connection,
+    folder_id: i64,
+    new_path: &str,
+    app: Option<&tauri::AppHandle>,
+) -> Result<FolderScanResult, String> {
+    let Some(old_path) = folder_path_by_id(conn, folder_id)? else {
+        return Err("This folder is no longer in the library.".to_string());
+    };
+    let raw = new_path.trim();
+    if raw.is_empty() {
+        return Err("Choose the folder first.".to_string());
+    }
+    let new_clean: String = if raw.starts_with("content://") {
+        #[cfg(mobile)]
+        {
+            // A re-picked Android folder (SAF tree URI): make sure the new
+            // grant actually gives access before changing the library.
+            scan_android_files(app_or_err(app)?, raw)?;
+            raw.to_string()
+        }
+        #[cfg(not(mobile))]
+        {
+            return Err("Android folders can only be scanned on a phone.".to_string());
+        }
+    } else {
+        let canonical = Path::new(raw)
+            .canonicalize()
+            .map_err(|e| format!("could not resolve {raw}: {e}"))?;
+        if !canonical.is_dir() {
+            return Err(format!("Not a folder: {raw}"));
+        }
+        clean_path(&canonical)
+    };
+    if new_clean == old_path {
+        return reconcile_folder(conn, folder_id, &old_path, ScanMode::Full, app);
+    }
+    let clash: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM library_folders WHERE path = ?1 AND id <> ?2",
+            params![new_clean, folder_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    if clash.is_some() {
+        return Err("That folder is already in your library.".to_string());
+    }
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    tx.execute(
+        "UPDATE library_folders
+         SET path = ?1, last_status = 'available', last_checked_at = datetime('now')
+         WHERE id = ?2",
+        params![new_clean, folder_id],
+    )
+    .map_err(|e| e.to_string())?;
+    let files: Vec<(i64, String)> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT fi.id, fi.relative_path
+                 FROM file_identities fi
+                 JOIN media_items mi ON mi.id = fi.media_item_id
+                 WHERE mi.library_folder_id = ?1",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![folder_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?
+    };
+    if !new_clean.starts_with("content://") {
+        for (file_id, relative) in files {
+            let candidate = Path::new(&new_clean).join(relative.replace('/', std::path::MAIN_SEPARATOR_STR));
+            let candidate_clean = clean_string(&candidate.display().to_string());
+            tx.execute(
+                "UPDATE OR IGNORE file_identities SET absolute_path = ?1 WHERE id = ?2",
+                params![candidate_clean, file_id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    reconcile_folder(conn, folder_id, &new_clean, ScanMode::Full, app)
+}
+
+// ---------------------------------------------------------------------------
+// Commands for monitoring and missing content
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub async fn library_reconcile(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, crate::storage::Database>,
+    folder_id: Option<i64>,
+) -> Result<ReconcileReport, String> {
+    let db_path = state.path.clone();
+    let targets: Vec<(i64, String)> = {
+        let conn = state
+            .conn
+            .lock()
+            .map_err(|_| "database lock was poisoned".to_string())?;
+        match folder_id {
+            Some(id) => folder_path_by_id(&conn, id)?
+                .map(|path| vec![(id, path)])
+                .unwrap_or_default(),
+            None => {
+                let profile = crate::profiles::active_id(&conn)?;
+                profile_folder_targets(&conn, profile)?
+            }
+        }
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut conn = moonfros_core::db::open(&db_path).map_err(|e| e.to_string())?;
+        Ok(reconcile_folders(
+            &mut conn,
+            &targets,
+            ScanMode::Review,
+            Some(&app),
+        ))
+    })
+    .await
+    .map_err(|e| format!("reconcile task failed: {e}"))?
+}
+
+#[tauri::command]
+pub fn library_maintenance(
+    state: tauri::State<'_, crate::storage::Database>,
+) -> Result<MaintenanceInfo, String> {
+    let conn = state
+        .conn
+        .lock()
+        .map_err(|_| "database lock was poisoned".to_string())?;
+    maintenance(&conn)
+}
+
+#[tauri::command]
+pub async fn library_pending_accept(
+    state: tauri::State<'_, crate::storage::Database>,
+    ids: Vec<i64>,
+    folder_id: Option<i64>,
+) -> Result<AcceptReport, String> {
+    let db_path = state.path.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut conn = moonfros_core::db::open(&db_path).map_err(|e| e.to_string())?;
+        accept_pending(&mut conn, &ids, folder_id)
+    })
+    .await
+    .map_err(|e| format!("accept task failed: {e}"))?
+}
+
+#[tauri::command]
+pub fn library_pending_dismiss(
+    state: tauri::State<'_, crate::storage::Database>,
+    ids: Vec<i64>,
+) -> Result<u64, String> {
+    let conn = state
+        .conn
+        .lock()
+        .map_err(|_| "database lock was poisoned".to_string())?;
+    dismiss_pending(&conn, &ids)
+}
+
+#[tauri::command]
+pub fn library_item_remove(
+    state: tauri::State<'_, crate::storage::Database>,
+    media_item_id: i64,
+) -> Result<bool, String> {
+    let conn = state
+        .conn
+        .lock()
+        .map_err(|_| "database lock was poisoned".to_string())?;
+    remove_item(&conn, media_item_id)
+}
+
+#[tauri::command]
+pub fn library_item_ignore(
+    state: tauri::State<'_, crate::storage::Database>,
+    media_item_id: i64,
+    ignored: bool,
+) -> Result<bool, String> {
+    let conn = state
+        .conn
+        .lock()
+        .map_err(|_| "database lock was poisoned".to_string())?;
+    set_item_ignored(&conn, media_item_id, ignored)
+}
+
+#[tauri::command]
+pub fn library_item_check(
+    state: tauri::State<'_, crate::storage::Database>,
+    media_item_id: i64,
+) -> Result<CheckResult, String> {
+    let conn = state
+        .conn
+        .lock()
+        .map_err(|_| "database lock was poisoned".to_string())?;
+    check_item(&conn, media_item_id)
+}
+
+#[tauri::command]
+pub fn library_item_locate(
+    state: tauri::State<'_, crate::storage::Database>,
+    media_item_id: i64,
+    path: String,
+) -> Result<CheckResult, String> {
+    let conn = state
+        .conn
+        .lock()
+        .map_err(|_| "database lock was poisoned".to_string())?;
+    locate_item(&conn, media_item_id, &path)
+}
+
+#[tauri::command]
+pub async fn library_folder_check(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, crate::storage::Database>,
+    folder_id: i64,
+) -> Result<FolderScanResult, String> {
+    let db_path = state.path.clone();
+    let path = {
+        let conn = state
+            .conn
+            .lock()
+            .map_err(|_| "database lock was poisoned".to_string())?;
+        folder_path_by_id(&conn, folder_id)?.ok_or_else(|| "This folder is no longer in the library.".to_string())?
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut conn = moonfros_core::db::open(&db_path).map_err(|e| e.to_string())?;
+        reconcile_folder(&mut conn, folder_id, &path, ScanMode::Review, Some(&app))
+    })
+    .await
+    .map_err(|e| format!("folder check task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn library_folder_relocate(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, crate::storage::Database>,
+    folder_id: i64,
+    path: String,
+) -> Result<FolderScanResult, String> {
+    let db_path = state.path.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut conn = moonfros_core::db::open(&db_path).map_err(|e| e.to_string())?;
+        relocate_folder(&mut conn, folder_id, &path, Some(&app))
+    })
+    .await
+    .map_err(|e| format!("relocate task failed: {e}"))?
+}
+
 /// Finds the library item that owns `path`, if the file is scanned.
 pub(crate) fn media_item_for_path(conn: &Connection, path: &str) -> Result<Option<i64>, String> {
     conn.query_row(
@@ -707,16 +2277,18 @@ pub(crate) fn save_metadata(
         "INSERT INTO shows (title, year, provider, provider_id, overview, poster_path, backdrop_path)
          VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)
          ON CONFLICT(provider, provider_id) WHERE provider_id IS NOT NULL DO UPDATE SET
-             title = excluded.title,
-             year = excluded.year,
-             overview = excluded.overview,
-             -- A new poster URL means the old local file no longer applies.
+             -- An empty answer never replaces a good stored value.
+             title = CASE WHEN excluded.title IS NULL OR trim(excluded.title) = '' THEN shows.title ELSE excluded.title END,
+             year = COALESCE(excluded.year, shows.year),
+             overview = CASE WHEN excluded.overview IS NULL OR trim(excluded.overview) = '' THEN shows.overview ELSE excluded.overview END,
+             -- A new non-empty poster URL means the old local file no longer applies.
              poster_local = CASE
+                 WHEN excluded.poster_path IS NULL OR trim(excluded.poster_path) = '' THEN shows.poster_local
                  WHEN shows.poster_path IS excluded.poster_path THEN shows.poster_local
                  ELSE NULL
              END,
-             poster_path = excluded.poster_path,
-             backdrop_path = excluded.backdrop_path,
+             poster_path = CASE WHEN excluded.poster_path IS NULL OR trim(excluded.poster_path) = '' THEN shows.poster_path ELSE excluded.poster_path END,
+             backdrop_path = CASE WHEN excluded.backdrop_path IS NULL OR trim(excluded.backdrop_path) = '' THEN shows.backdrop_path ELSE excluded.backdrop_path END,
              updated_at = datetime('now')",
         params![
             meta.title,
@@ -814,12 +2386,25 @@ pub(crate) fn progress_for_path(
 
 #[tauri::command]
 pub async fn library_scan(
+    app: tauri::AppHandle,
     state: tauri::State<'_, crate::storage::Database>,
     path: String,
 ) -> Result<ScanReport, String> {
     let db_path = state.path.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let mut conn = moonfros_core::db::open(&db_path).map_err(|e| e.to_string())?;
+        if path.starts_with("content://") {
+            #[cfg(mobile)]
+            {
+                let scan = scan_android_files(&app, &path)?;
+                return scan_android(&mut conn, &path, &scan.files, scan.warning);
+            }
+            #[cfg(not(mobile))]
+            {
+                let _ = &app;
+                return Err("Android folders can only be scanned on a phone.".to_string());
+            }
+        }
         scan(&mut conn, Path::new(&path))
     })
     .await
@@ -922,19 +2507,47 @@ pub(crate) fn remove_folder(conn: &Connection, path: &str) -> Result<bool, Strin
     Ok(changed > 0)
 }
 
-/// Deletes file rows marked missing, then any item left without a file.
-/// Returns (files removed, items removed).
+/// Deletes file rows marked missing whose folder is currently reachable, then
+/// any item left without a file. Files in a disconnected drive or a missing
+/// folder are never cleaned up: they might come back. Returns (files removed,
+/// items removed).
 pub(crate) fn cleanup_missing(conn: &Connection) -> Result<(i64, i64), String> {
-    let files = conn
-        .execute("DELETE FROM file_identities WHERE missing = 1", [])
-        .map_err(|e| e.to_string())? as i64;
-    let items = conn
-        .execute(
+    let rows: Vec<(i64, String)> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT fi.id, lf.path FROM file_identities fi
+                 JOIN media_items mi ON mi.id = fi.media_item_id
+                 JOIN library_folders lf ON lf.id = mi.library_folder_id
+                 WHERE fi.missing = 1",
+            )
+            .map_err(|e| e.to_string())?;
+        let iter = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(|e| e.to_string())?;
+        iter.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+    };
+    let mut statuses: HashMap<String, bool> = HashMap::new();
+    let mut files = 0i64;
+    for (file_id, folder) in rows {
+        let online = *statuses
+            .entry(folder.clone())
+            .or_insert_with(|| classify_folder(&folder) == FOLDER_AVAILABLE);
+        if online {
+            files += conn
+                .execute("DELETE FROM file_identities WHERE id = ?1", params![file_id])
+                .map_err(|e| e.to_string())? as i64;
+        }
+    }
+    let items = if files > 0 {
+        conn.execute(
             "DELETE FROM media_items
              WHERE NOT EXISTS (SELECT 1 FROM file_identities fi WHERE fi.media_item_id = media_items.id)",
             [],
         )
-        .map_err(|e| e.to_string())? as i64;
+        .map_err(|e| e.to_string())? as i64
+    } else {
+        0
+    };
     Ok((files, items))
 }
 
@@ -2564,5 +4177,273 @@ mod tests {
         assert!(personality.contains(&("Favourite decade", "2020s")));
         assert!(personality.contains(&("Most-watched director", "Ben Stiller")));
         assert!(personality.contains(&("Preferred length", "Under 30 minutes")));
+    }
+
+    // -----------------------------------------------------------------------
+    // Library monitoring: folder health, incremental scans, new and missing content
+    // -----------------------------------------------------------------------
+
+    fn folder_of(conn: &Connection, path: &Path) -> (i64, String) {
+        let clean = clean_path(&path.canonicalize().unwrap());
+        let id: i64 = conn
+            .query_row(
+                "SELECT id FROM library_folders WHERE path = ?1",
+                params![clean],
+                |r| r.get(0),
+            )
+            .unwrap();
+        (id, clean)
+    }
+
+    #[test]
+    fn folder_health_separates_missing_folder_from_disconnected_drive() {
+        let dir = TempDir::new("health");
+        let path = dir.path().canonicalize().unwrap();
+        let clean = clean_path(&path);
+        assert_eq!(classify_folder(&clean), FOLDER_AVAILABLE);
+
+        fs::remove_dir_all(dir.path()).unwrap();
+        assert_eq!(classify_folder(&clean), FOLDER_MISSING);
+
+        // A drive that is not mounted reports "Drive Disconnected", not a
+        // missing folder, whatever letters exist on the test machine.
+        let missing_drive = ('Q'..='Z')
+            .map(|c| format!("{c}:\\"))
+            .find(|root| !Path::new(root).exists())
+            .unwrap_or_else(|| "Q:\\".to_string());
+        if !Path::new(&missing_drive).exists() {
+            let probe = format!("{missing_drive}Movies");
+            assert_eq!(classify_folder(&probe), FOLDER_DRIVE_DISCONNECTED);
+            let message = status_message(FOLDER_DRIVE_DISCONNECTED, &probe);
+            assert!(message.starts_with("Drive Disconnected"));
+        }
+        assert_eq!(folder_root(r"D:\Movies\Shows"), Some(r"D:\".to_string()));
+        assert_eq!(
+            folder_root(r"\\nas\media\Movies"),
+            Some(r"\\nas\media\".to_string())
+        );
+        assert_eq!(folder_root("content://com.android.externalstorage.documents/tree/primary%3AMovies"), None);
+    }
+
+    #[test]
+    fn change_scan_stages_new_content_until_reviewed() {
+        let dir = TempDir::new("review");
+        touch(dir.path(), "The.Matrix.1999.1080p.BluRay.x264-GROUP.mkv");
+        let mut conn = db();
+        scan(&mut conn, dir.path()).unwrap();
+        let (folder_id, folder_path) = folder_of(&conn, dir.path());
+
+        touch(dir.path(), "Arrival.2016.1080p.BluRay.x264-GROUP.mkv");
+        let result = reconcile_folder(&mut conn, folder_id, &folder_path, ScanMode::Review, None).unwrap();
+        assert_eq!(result.status, FOLDER_AVAILABLE);
+        assert_eq!(result.discovered, 1);
+        assert_eq!(result.added, 0);
+        // Nothing joins the library until the user adds it.
+        assert_eq!(overview(&conn).unwrap().files, 1);
+
+        let pending = maintenance(&conn).unwrap().pending;
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].title, "Arrival");
+        assert_eq!(pending[0].folder_id, folder_id);
+
+        let accepted = accept_pending(&mut conn, &[pending[0].id], None).unwrap();
+        assert_eq!(accepted.added, 1);
+        assert_eq!(accepted.pending, 0);
+        assert_eq!(overview(&conn).unwrap().files, 2);
+        assert!(maintenance(&conn).unwrap().pending.is_empty());
+    }
+
+    #[test]
+    fn dismissed_new_content_is_not_offered_again() {
+        let dir = TempDir::new("dismiss");
+        let mut conn = db();
+        scan(&mut conn, dir.path()).unwrap();
+        let (folder_id, folder_path) = folder_of(&conn, dir.path());
+
+        touch(dir.path(), "Dune.2021.1080p.mkv");
+        let first = reconcile_folder(&mut conn, folder_id, &folder_path, ScanMode::Review, None).unwrap();
+        assert_eq!(first.discovered, 1);
+        let pending = maintenance(&conn).unwrap().pending;
+        assert_eq!(dismiss_pending(&conn, &[pending[0].id]).unwrap(), 1);
+        assert!(maintenance(&conn).unwrap().pending.is_empty());
+
+        let again = reconcile_folder(&mut conn, folder_id, &folder_path, ScanMode::Review, None).unwrap();
+        assert_eq!(again.discovered, 0);
+        assert!(maintenance(&conn).unwrap().pending.is_empty());
+        assert_eq!(overview(&conn).unwrap().files, 0);
+
+        // Accepting everything later never brings a dismissed file back.
+        let empty = accept_pending(&mut conn, &[], None).unwrap();
+        assert_eq!(empty.added, 0);
+        assert_eq!(overview(&conn).unwrap().files, 0);
+    }
+
+    #[test]
+    fn moved_or_renamed_files_keep_progress_and_metadata() {
+        let dir = TempDir::new("move");
+        let old_file = touch(dir.path(), "Breaking.Bad.S02E05.720p.mkv");
+        let mut conn = db();
+        scan(&mut conn, dir.path()).unwrap();
+        let (folder_id, folder_path) = folder_of(&conn, dir.path());
+        let entry = overview(&conn).unwrap().entries[0].clone();
+        assert!(save_progress(&conn, &entry.path, 60_000, 300_000).unwrap());
+        assert!(save_metadata(&conn, &entry.path, &sample_metadata()).unwrap());
+        let before_id = entry.id;
+
+        // Rename in place.
+        let renamed = dir.path().join("Breaking.Bad.S02E05.REPACK.720p.mkv");
+        fs::rename(&old_file, &renamed).unwrap();
+        let result = reconcile_folder(&mut conn, folder_id, &folder_path, ScanMode::Review, None).unwrap();
+        assert_eq!(result.moved, 1);
+        assert_eq!(result.discovered, 0);
+        assert_eq!(result.missing, 0);
+
+        let view = overview(&conn).unwrap();
+        assert_eq!(view.files, 1);
+        assert_eq!(view.entries[0].id, before_id);
+        assert_eq!(view.entries[0].position_ms, 60_000);
+        assert_eq!(view.entries[0].meta_title.as_deref(), Some("Frieren: Beyond Journey's End"));
+        assert!(view.entries[0].path.ends_with("REPACK.720p.mkv"));
+
+        // Move into a subfolder.
+        let moved = dir.path().join("Season 2/Breaking.Bad.S02E05.REPACK.720p.mkv");
+        fs::create_dir_all(moved.parent().unwrap()).unwrap();
+        fs::rename(&renamed, &moved).unwrap();
+        let result = reconcile_folder(&mut conn, folder_id, &folder_path, ScanMode::Review, None).unwrap();
+        assert_eq!(result.moved, 1);
+        assert_eq!(overview(&conn).unwrap().entries[0].id, before_id);
+        assert_eq!(overview(&conn).unwrap().entries[0].position_ms, 60_000);
+        assert_eq!(overview(&conn).unwrap().files, 1);
+    }
+
+    #[test]
+    fn missing_files_are_reported_ignored_or_relinked() {
+        let dir = TempDir::new("missing_ops");
+        let file = touch(dir.path(), "Interstellar.2014.1080p.mkv");
+        let mut conn = db();
+        scan(&mut conn, dir.path()).unwrap();
+        let (folder_id, folder_path) = folder_of(&conn, dir.path());
+        let path = overview(&conn).unwrap().entries[0].path.clone();
+        save_progress(&conn, &path, 12_000, 600_000).unwrap();
+
+        fs::remove_file(&file).unwrap();
+        let result = reconcile_folder(&mut conn, folder_id, &folder_path, ScanMode::Review, None).unwrap();
+        assert_eq!(result.missing, 1);
+        assert_eq!(overview(&conn).unwrap().files, 0);
+
+        let info = maintenance(&conn).unwrap();
+        assert_eq!(info.missing.len(), 1);
+        let missing = info.missing[0].clone();
+        assert_eq!(missing.title, "Interstellar");
+        assert_eq!(missing.folder_status, FOLDER_AVAILABLE);
+        let entry_id: i64 = conn
+            .query_row("SELECT id FROM media_items LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(missing.media_item_id, entry_id);
+
+        // Ignore keeps the file registered and hides the warning.
+        assert!(set_item_ignored(&conn, entry_id, true).unwrap());
+        assert!(maintenance(&conn).unwrap().missing.is_empty());
+        assert_eq!(overview(&conn).unwrap().folders[0].missing, 0);
+
+        // Check again while the file is still gone does not un-ignore it.
+        let check = check_item(&conn, entry_id).unwrap();
+        assert!(check.message.starts_with("File Missing"));
+        assert!(maintenance(&conn).unwrap().missing.is_empty());
+
+        // Put the file somewhere else and locate it.
+        let elsewhere = TempDir::new("missing_elsewhere");
+        let new_file = elsewhere.path().join("Interstellar.2014.1080p.mkv");
+        fs::write(&new_file, b"not a real video").unwrap();
+        let located = locate_item(&conn, entry_id, &new_file.display().to_string()).unwrap();
+        assert!(located.message.starts_with("File linked"));
+        let view = overview(&conn).unwrap();
+        assert_eq!(view.files, 1);
+        assert_eq!(view.entries[0].position_ms, 12_000);
+        assert_eq!(view.entries[0].path, clean_string(&new_file.canonicalize().unwrap().display().to_string()));
+        assert!(maintenance(&conn).unwrap().missing.is_empty());
+
+        // Check again now finds the file.
+        let ok = check_item(&conn, entry_id).unwrap();
+        assert!(ok.message.starts_with("File is available"));
+    }
+
+    #[test]
+    fn offline_folder_keeps_its_files_and_skips_file_level_missing() {
+        let dir = TempDir::new("offline");
+        touch(dir.path(), "Heat.1995.1080p.mkv");
+        let mut conn = db();
+        scan(&mut conn, dir.path()).unwrap();
+        let (folder_id, folder_path) = folder_of(&conn, dir.path());
+        let entry = overview(&conn).unwrap().entries[0].clone();
+        let moved_root = PathBuf::from(format!("{}-gone", folder_path));
+        fs::rename(dir.path(), &moved_root).unwrap();
+
+        // A check while the folder is gone reports the folder, never files missing.
+        let result = reconcile_folder(&mut conn, folder_id, &folder_path, ScanMode::Review, None).unwrap();
+        assert_eq!(result.status, FOLDER_MISSING);
+        assert_eq!(result.missing, 0);
+        let view = overview(&conn).unwrap();
+        assert_eq!(view.folders[0].status, FOLDER_MISSING);
+        assert!(!view.folders[0].online);
+        assert_eq!(view.files, 1);
+        assert_eq!(conn.query_row("SELECT missing FROM file_identities", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        assert!(maintenance(&conn).unwrap().missing.is_empty());
+
+        // Cleanup never removes files from an offline folder.
+        conn.execute("UPDATE file_identities SET missing = 1", []).unwrap();
+        let (files, items) = cleanup_missing(&conn).unwrap();
+        assert_eq!((files, items), (0, 0));
+        conn.execute("UPDATE file_identities SET missing = 0", []).unwrap();
+
+        // The folder comes back at a new location: relocate it.
+        let restored = TempDir::new("offline_restored");
+        let restored_file = restored.path().join("Heat.1995.1080p.mkv");
+        fs::write(&restored_file, b"not a real video").unwrap();
+        let relocated = relocate_folder(&mut conn, folder_id, &restored.path().display().to_string(), None).unwrap();
+        assert_eq!(relocated.status, FOLDER_AVAILABLE);
+        assert_eq!(relocated.files_seen, 1);
+        let view = overview(&conn).unwrap();
+        assert_eq!(view.folders[0].status, FOLDER_AVAILABLE);
+        assert_eq!(view.folders[0].path, clean_path(&restored.path().canonicalize().unwrap()));
+        assert_eq!(view.files, 1);
+        assert_eq!(view.entries[0].id, entry.id);
+        assert!(view.entries[0].path.ends_with("Heat.1995.1080p.mkv"));
+
+        // After the move the old folder can simply be scanned if it comes back;
+        // restoring the original location leaves nothing duplicated.
+        fs::rename(&moved_root, dir.path()).ok();
+    }
+
+    #[test]
+    fn removing_an_item_only_touches_the_database() {
+        let dir = TempDir::new("item_remove");
+        let file = touch(dir.path(), "Heat.1995.1080p.mkv");
+        let mut conn = db();
+        scan(&mut conn, dir.path()).unwrap();
+        let entry = overview(&conn).unwrap().entries[0].clone();
+
+        assert!(remove_item(&conn, entry.id).unwrap());
+        assert!(overview(&conn).unwrap().entries.is_empty());
+        assert!(file.exists(), "the file on disk must be untouched");
+        let files: i64 = conn
+            .query_row("SELECT COUNT(*) FROM file_identities", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(files, 0);
+    }
+
+    #[test]
+    fn status_only_check_never_walks_the_folder() {
+        let dir = TempDir::new("status_only");
+        touch(dir.path(), "Heat.1995.1080p.mkv");
+        let mut conn = db();
+        scan(&mut conn, dir.path()).unwrap();
+        let (folder_id, folder_path) = folder_of(&conn, dir.path());
+        touch(dir.path(), "New.Movie.2024.mkv");
+        let result = reconcile_folder(&mut conn, folder_id, &folder_path, ScanMode::StatusOnly, None).unwrap();
+        assert_eq!(result.status, FOLDER_AVAILABLE);
+        assert_eq!(result.files_seen, 0);
+        assert!(maintenance(&conn).unwrap().pending.is_empty());
+        assert_eq!(overview(&conn).unwrap().files, 1);
     }
 }

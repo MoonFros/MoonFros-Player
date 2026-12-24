@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- MoonFros icon background: the same deep navy that the frog art sits on. -->
+    <color name="ic_launcher_background">#0B1020</color>
+    <color name="mf_background">#FF090A0F</color>
+</resources>

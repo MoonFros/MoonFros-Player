@@ -1,21 +1,12 @@
-# MoonFros Player 1.2.2
-
-- Details page text is readable over bright artwork: a stronger dark wash behind the text, brighter overview, cast and crew lines, brighter genre pills and a light text shadow
-
-# MoonFros Player 1.2.1
-
-- Opening screen: tap anywhere to skip; the Skip button is gone
-- The app always opens on Home, never on Library
-- Player: a quiet "Fix video" button in the controls, plus a hint when frames drop or the picture freezes
-- Player: if the picture freezes, the app tries another video output by itself once
-- Fix video now keeps your place in the video, plus volume, speed and pause state
-- Backend fixes for playback edge cases
-
-# MoonFros Player 1.2.0
-
-- Larger, crisp artwork: TMDB covers in 780px, backdrops in full size, AniList covers in extra large
-- New movie and series page with a full-bleed backdrop and a poster card
-- Updates now come from GitHub releases; the update popup lists what changed
-- Portable zip release: unzip and run MoonFros Player.exe
-- Fixed the dark overlay that stayed on screen after closing the video player
-- Tentuitive Studios is back, with a skippable opening screen
+- Android app (arm64): scan phone folders with the system picker, play in landscape with Media3/ExoPlayer, and keep your library, progress, profiles and artwork on the phone
+- Android controls: tap, double-tap and swipe for seek, volume and brightness; share the playing video; Open With and Share from other apps
+- Android folder grants: revoked access is explained with "Pick folder again", SAF and MediaStore results are de-duplicated, and files are never deleted
+- Library monitor: background checks, Scan for Changes, Rescan, Available / Drive Disconnected / Folder Missing statuses, and New Content Discovered before anything is added
+- Library tools: per-folder and per-file Check Again, Locate, confirmed Remove from library (database only) and Ignore; offline folders never count as deleted
+- Player: auto-hiding controls, remembered Fit / Fill / Original / Stretch aspect, one-tap speed presets (0.5×, 0.75×, 1×, 1.25×, 1.5×, 2×) plus 0.25× fine-tuning, desktop Picture-in-Picture, and mobile seek, volume and brightness gestures
+- Recovery: black-screen and frozen-picture detection retries Fix video automatically, with a manual Fix video button and on-device diagnostics
+- Details: one TMDB/AniList request for basics, rating, cast, crew and TV episodes; skeleton, partial and error states, offline cache, Refresh, and no blank overwrites
+- Updates: startup and periodic GitHub checks, pre-releases skipped, real notes, Update Now, remembered Later and View Changes; Android APK updates open through the browser
+- Windows updater: HTTPS download, SHA-256 verification against SHA256SUMS.txt, staging, helper swap after exit and relaunch, keeping %APPDATA%\MoonFros intact
+- Navigation: real back history with restored scroll and search, desktop and Android Back support, no duplicate entries, plus a faster boot and cleaner splash
+- Downloads: Windows installer and portable zip (64-bit), Android arm64 APK, and SHA256SUMS.txt for every asset

@@ -5,12 +5,24 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (defaults to v<version in src-tauri/Cargo.toml>)"
+        required: false
+        type: string
 
 permissions:
   contents: write
 
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  RELEASE_TAG_INPUT: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
+
 jobs:
-  windows-zip:
+  windows:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -18,8 +30,13 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 20
+          cache: npm
 
       - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
 
       - name: Install frontend packages
         run: npm ci
@@ -48,38 +65,225 @@ jobs:
           & 7z x "$env:TEMP\mpv.7z" "-osrc-tauri\lib" "libmpv-2.dll" -y
           if (-not (Test-Path "src-tauri\lib\libmpv-2.dll")) { throw "libmpv-2.dll missing after extract" }
 
-      - name: Build the app
-        run: npm run tauri build
-
-      - name: Make the zip
+      - name: Resolve version and tag
         shell: pwsh
         run: |
-          $version = (Get-Content src-tauri/Cargo.toml | Select-String '^version = ' | Select-Object -First 1).Line.Split('"')[1]
-          $tag = "${{ github.ref_name }}"
-          if (-not $tag -or $tag -eq "workflow_dispatch" -or $tag -eq "") { $tag = "v$version" }
-          $zip = "MoonFros-Player-$tag-win64.zip"
-          $stage = "dist-zip"
-          New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item "target\release\moonfros.exe" "$stage\MoonFros Player.exe"
-          Copy-Item "src-tauri\lib\libmpv-2.dll" "$stage\libmpv-2.dll"
-          if (Test-Path "RELEASE_NOTES.md") { Copy-Item "RELEASE_NOTES.md" "$stage\RELEASE_NOTES.txt" }
-          Compress-Archive -Path "$stage\*" -DestinationPath $zip -Force
-          "ZIP_NAME=$zip" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          $version = (Select-String -Path src-tauri/Cargo.toml -Pattern '^version = "([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          $tag = "$env:RELEASE_TAG_INPUT".Trim()
+          if (-not $tag) { $tag = "v$version" }
+          if ($tag -notmatch '^v\d') { $tag = "v$tag" }
+          if ($tag -ne "v$version") { throw "Tag $tag does not match the version $version in src-tauri/Cargo.toml" }
           "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "RELEASE_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
-      - name: Publish release
-        if: startsWith(github.ref, 'refs/tags/')
+      - name: Build installer and app
+        run: npm run tauri build
+
+      - name: Stage setup.exe and portable zip
         shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = "$env:RELEASE_TAG"
+          $stage = "release"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          $exe = "target\release\moonfros.exe"
+          $dll = "src-tauri\lib\libmpv-2.dll"
+          if (-not (Test-Path $exe)) { throw "moonfros.exe was not built" }
+          if (-not (Test-Path $dll)) { throw "libmpv-2.dll is missing" }
+          $installer = Get-ChildItem "target\release\bundle\nsis" -Filter "*_$($env:RELEASE_VERSION)_x64-setup.exe" | Select-Object -First 1
+          if (-not $installer) { throw "No NSIS setup.exe was produced for version $env:RELEASE_VERSION" }
+          Copy-Item $installer.FullName "$stage\MoonFros-Player-$tag-setup.exe"
+
+          $zipStage = "target\zip-stage"
+          if (Test-Path $zipStage) { Remove-Item -Recurse -Force $zipStage }
+          New-Item -ItemType Directory -Force -Path $zipStage | Out-Null
+          Copy-Item $exe "$zipStage\MoonFros Player.exe"
+          Copy-Item $dll "$zipStage\libmpv-2.dll"
+          if (Test-Path "RELEASE_NOTES.md") { Copy-Item "RELEASE_NOTES.md" "$zipStage\RELEASE_NOTES.txt" }
+          Compress-Archive -Path "$zipStage\*" -DestinationPath "$stage\MoonFros-Player-$tag-win64.zip" -Force
+          Get-ChildItem $stage | Select-Object Name, Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-assets
+          path: release/*
+          if-no-files-found: error
+
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK packages
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager --install "platforms;android-37.0" "build-tools;36.0.0" "ndk;27.2.12479018"
+
+      - name: Point Tauri at the NDK
+        run: |
+          sdk="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          ndk="$sdk/ndk/27.2.12479018"
+          echo "NDK_HOME=$ndk" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$ndk" >> "$GITHUB_ENV"
+          echo "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin" >> "$GITHUB_PATH"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+
+      - name: Install frontend packages
+        run: npm ci
+
+      - name: Configure APK signing
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEY_ALIAS" ] && [ -n "$ANDROID_KEY_PASSWORD" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/keystore.jks"
+            {
+              echo "keyAlias=$ANDROID_KEY_ALIAS"
+              echo "password=$ANDROID_KEY_PASSWORD"
+              echo "storeFile=$RUNNER_TEMP/keystore.jks"
+            } > src-tauri/gen/android/keystore.properties
+            echo "APK_SIGNING=release keystore" >> "$GITHUB_ENV"
+          else
+            echo "APK_SIGNING=debug key" >> "$GITHUB_ENV"
+            echo "::warning::ANDROID_KEYSTORE_* secrets are not configured; the APK will be signed with the debug key."
+          fi
+
+      - name: Resolve version and tag
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' src-tauri/Cargo.toml | head -n 1)"
+          tag="$RELEASE_TAG_INPUT"
+          if [ -z "$tag" ]; then tag="v$version"; fi
+          case "$tag" in v[0-9]*) ;; *) tag="v$tag" ;; esac
+          if [ "$tag" != "v$version" ]; then
+            echo "::error::Tag $tag does not match the version $version in src-tauri/Cargo.toml"
+            exit 1
+          fi
+          echo "RELEASE_TAG=$tag" >> "$GITHUB_ENV"
+          echo "RELEASE_VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: Build the Android APK (arm64)
+        run: npx tauri android build --apk --target aarch64 --ci
+
+      - name: Stage and verify the APK
+        run: |
+          set -euo pipefail
+          sdk="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          apk="$(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*.apk' -path '*release*' -print -quit)"
+          if [ -z "$apk" ]; then echo "::error::No release APK was produced"; exit 1; fi
+          mkdir -p release
+          out="release/MoonFros-Player-$RELEASE_TAG-android-arm64.apk"
+          cp "$apk" "$out"
+          ls -l release
+          "$sdk/build-tools/36.0.0/apksigner" verify --print-certs "$out" | head -n 5
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-assets
+          path: release/*
+          if-no-files-found: error
+
+  publish:
+    needs: [windows, android]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version and tag
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' src-tauri/Cargo.toml | head -n 1)"
+          tag="$RELEASE_TAG_INPUT"
+          if [ -z "$tag" ]; then tag="v$version"; fi
+          case "$tag" in v[0-9]*) ;; *) tag="v$tag" ;; esac
+          if [ "$tag" != "v$version" ]; then
+            echo "::error::Tag $tag does not match the version $version in src-tauri/Cargo.toml"
+            exit 1
+          fi
+          echo "RELEASE_TAG=$tag" >> "$GITHUB_ENV"
+          echo "RELEASE_VERSION=$version" >> "$GITHUB_ENV"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-assets
+          path: release
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: android-assets
+          path: release
+
+      - name: Write SHA256SUMS.txt and release notes
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          cd release
+          files=(
+            "MoonFros-Player-$RELEASE_TAG-setup.exe"
+            "MoonFros-Player-$RELEASE_TAG-win64.zip"
+            "MoonFros-Player-$RELEASE_TAG-android-arm64.apk"
+          )
+          for f in "${files[@]}"; do
+            if [ ! -f "$f" ]; then echo "::error::Missing release asset $f"; exit 1; fi
+          done
+          sha256sum "${files[@]}" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          cd ..
+          {
+            cat RELEASE_NOTES.md
+            echo ""
+            echo "## Downloads"
+            echo ""
+            echo "- \`MoonFros-Player-$RELEASE_TAG-setup.exe\` — Windows installer (64-bit)"
+            echo "- \`MoonFros-Player-$RELEASE_TAG-win64.zip\` — Windows portable zip (64-bit)"
+            echo "- \`MoonFros-Player-$RELEASE_TAG-android-arm64.apk\` — Android app (arm64, Android 7.0+)"
+            echo "- \`SHA256SUMS.txt\` — SHA-256 checksums for the files above"
+            echo ""
+            if [ -z "$ANDROID_KEYSTORE_BASE64" ] || [ -z "$ANDROID_KEY_ALIAS" ] || [ -z "$ANDROID_KEY_PASSWORD" ]; then
+              echo "_The Android APK in this release is signed with the debug key because the Android signing secrets are not configured yet._"
+              echo ""
+            fi
+            echo "## SHA-256"
+            echo ""
+            echo '```'
+            cat release/SHA256SUMS.txt
+            echo '```'
+          } > notes.md
+          cat notes.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          $notes = ""
-          if (Test-Path "RELEASE_NOTES.md") { $notes = Get-Content "RELEASE_NOTES.md" -Raw }
-          if (-not $notes) { $notes = "MoonFros Player $env:RELEASE_TAG" }
-          $notes | Out-File -Encoding utf8 "$env:TEMP\notes.md"
-          gh release view "$env:RELEASE_TAG" --repo "${{ github.repository }}"
-          if ($LASTEXITCODE -eq 0) {
-            gh release upload "$env:RELEASE_TAG" "$env:ZIP_NAME" --clobber --repo "${{ github.repository }}"
-          } else {
-            gh release create "$env:RELEASE_TAG" "$env:ZIP_NAME" --title "MoonFros Player $env:RELEASE_TAG" --notes-file "$env:TEMP\notes.md" --repo "${{ github.repository }}"
-          }
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" release/* --clobber --repo "$GITHUB_REPOSITORY"
+            gh release edit "$RELEASE_TAG" --title "MoonFros Player $RELEASE_TAG" --notes-file notes.md --repo "$GITHUB_REPOSITORY"
+          elif git ls-remote --exit-code --tags origin "refs/tags/$RELEASE_TAG" > /dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" release/* --verify-tag --title "MoonFros Player $RELEASE_TAG" --notes-file notes.md --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$RELEASE_TAG" release/* --title "MoonFros Player $RELEASE_TAG" --notes-file notes.md --target "$GITHUB_SHA" --repo "$GITHUB_REPOSITORY"
+          fi
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json tagName,url,assets --jq '{tag: .tagName, url: .url, assets: [.assets[] | {name: .name, size: .size, digest: .digest}]}'

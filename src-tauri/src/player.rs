@@ -20,6 +20,42 @@ struct Session {
     /// Logical rectangle of the video surface, kept so a plan change can
     /// reopen the file without the UI having to measure it again.
     rect: (f64, f64, f64, f64),
+    /// Aspect mode chosen in the player: fit, fill, original or stretch.
+    aspect: String,
+}
+
+fn apply_aspect(api: &MpvApi, mpv: mpv::MpvHandle, mode: &str) -> Result<(), String> {
+    match mode {
+        // Fill: zoom until the video covers the window, cropping the overflow.
+        "fill" => {
+            api.set_option(mpv, "keepaspect", "yes")?;
+            api.set_option(mpv, "video-unscaled", "no")?;
+            api.set_option(mpv, "panscan", "1.0")?;
+        }
+        // Stretch: ignore the source aspect ratio and use the whole window.
+        "stretch" => {
+            api.set_option(mpv, "keepaspect", "no")?;
+            api.set_option(mpv, "video-unscaled", "no")?;
+            api.set_option(mpv, "panscan", "0")?;
+        }
+        // Original: native pixel size (1:1), never enlarged.
+        "original" => {
+            api.set_option(mpv, "keepaspect", "yes")?;
+            api.set_option(mpv, "panscan", "0")?;
+            api.set_option(mpv, "video-unscaled", "yes")?;
+        }
+        // Fit (default): keep the aspect ratio inside the window.
+        _ => {
+            api.set_option(mpv, "video-unscaled", "no")?;
+            api.set_option(mpv, "panscan", "0")?;
+            api.set_option(mpv, "keepaspect", "yes")?;
+        }
+    }
+    Ok(())
+}
+
+fn valid_aspect(mode: &str) -> bool {
+    matches!(mode, "fit" | "fill" | "original" | "stretch")
 }
 
 /// Video-output plans, tried in order on every file. mpv's Windows docs warn
@@ -210,6 +246,39 @@ pub struct PlayerStatus {
     pub credits: Option<TimeRange>,
     pub audio: Vec<Track>,
     pub subtitle: Vec<Track>,
+    /// True when a video output is configured and decoding real frames. The
+    /// black-screen watchdog watches this while the clock keeps moving.
+    pub video_live: bool,
+    /// True when an audio track is being decoded (sound with no picture).
+    pub audio_live: bool,
+    /// Current aspect mode: fit, fill, original or stretch.
+    pub aspect: String,
+}
+
+/// A fuller snapshot for the player's "Details" panel when the picture looks
+/// wrong. Shown only on this device; nothing is sent anywhere.
+#[derive(Debug, Clone, Serialize)]
+pub struct Diagnosis {
+    pub engine: String,
+    pub version: String,
+    pub output: String,
+    pub vo: String,
+    pub gpu_api: String,
+    pub gpu_context: String,
+    pub plan: usize,
+    pub hwdec: String,
+    pub video_format: String,
+    pub width: i64,
+    pub height: i64,
+    pub video_live: bool,
+    pub audio_live: bool,
+    pub audio_codec: String,
+    pub dropped: i64,
+    pub position: f64,
+    pub duration: f64,
+    pub paused: bool,
+    pub aspect: String,
+    pub software_video: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -266,6 +335,9 @@ impl Default for PlayerStatus {
             credits: None,
             audio: Vec::new(),
             subtitle: Vec::new(),
+            video_live: false,
+            audio_live: false,
+            aspect: "fit".to_string(),
         }
     }
 }
@@ -457,6 +529,9 @@ fn status_for(session: &Session) -> PlayerStatus {
         credits: None,
         audio: Vec::new(),
         subtitle: Vec::new(),
+        video_live: video_output_active(api, mpv),
+        audio_live: !api.get_string(mpv, "audio-codec").unwrap_or_default().is_empty(),
+        aspect: session.aspect.clone(),
     };
     let tags = tags_for(&session.path);
     let audio = tracks_of(api, mpv, "audio");
@@ -505,6 +580,10 @@ fn start_plan(
         api.set_option(mpv, "osd-level", "0")?;
         api.set_option(mpv, "input-default-bindings", "no")?;
         api.set_option(mpv, "input-vo-keyboard", "no")?;
+        // Let mpv hide the mouse pointer over the video window after a couple
+        // of idle seconds, including outside full screen.
+        let _ = api.set_option(mpv, "cursor-autohide", "2800");
+        let _ = api.set_option(mpv, "cursor-autohide-fs-only", "no");
         api.set_option(mpv, "keep-open", "yes")?;
         api.set_option(mpv, "sub-auto", "fuzzy")?;
         api.set_option(mpv, "sid", "auto")?;
@@ -620,6 +699,7 @@ pub(crate) fn open(
             path: path.to_string(),
             plan,
             rect: (x, y, w, h),
+            aspect: "fit".to_string(),
         });
     }
     Ok(player_status())
@@ -856,9 +936,10 @@ pub fn player_fix_video(app: tauri::AppHandle) -> Result<PlayerStatus, String> {
             volume,
             speed,
             paused,
+            session.aspect.clone(),
         )
     };
-    let (child, path, plan, rect, time_pos, volume, speed, paused) = current;
+    let (child, path, plan, rect, time_pos, volume, speed, paused, aspect) = current;
     let mut last_error = String::new();
     let mut next = None;
     for step in 1..=PLANS.len() {
@@ -883,6 +964,7 @@ pub fn player_fix_video(app: tauri::AppHandle) -> Result<PlayerStatus, String> {
     if paused {
         let _ = api.set_property(mpv, "pause", "yes");
     }
+    let _ = apply_aspect(&api, mpv, &aspect);
     // The old instance is only dropped once the replacement is live.
     if let Some(old) = take_session() {
         old.api.terminate(old.mpv);
@@ -900,8 +982,68 @@ pub fn player_fix_video(app: tauri::AppHandle) -> Result<PlayerStatus, String> {
         path,
         plan,
         rect,
+        aspect,
     });
     Ok(status_for(guard.as_ref().unwrap()))
+}
+
+/// Changes how the video fills the player: fit (default), fill (crop to
+/// cover), original (native pixel size) or stretch (ignore aspect ratio).
+#[tauri::command]
+pub fn player_set_aspect(mode: String) -> Result<PlayerStatus, String> {
+    let mode = mode.trim().to_ascii_lowercase();
+    if !valid_aspect(&mode) {
+        return Err(format!("unknown aspect mode: {mode}"));
+    }
+    let mut guard = SESSION
+        .lock()
+        .map_err(|_| "player lock was poisoned".to_string())?;
+    let Some(session) = guard.as_mut() else {
+        return Ok(PlayerStatus::default());
+    };
+    apply_aspect(&session.api, session.mpv, &mode)?;
+    session.aspect = mode;
+    Ok(status_for(session))
+}
+
+/// Collects the playback pipeline state for the player's "Details" panel.
+/// Everything stays on this device; no private data is sent anywhere.
+#[tauri::command]
+pub fn player_diagnose() -> Result<Diagnosis, String> {
+    let guard = SESSION
+        .lock()
+        .map_err(|_| "player lock was poisoned".to_string())?;
+    let Some(session) = guard.as_ref() else {
+        return Err("No video is open.".to_string());
+    };
+    let api = &session.api;
+    let mpv = session.mpv;
+    let get = |name: &str| api.get_string(mpv, name).unwrap_or_default();
+    let plan = PLANS[session.plan.min(PLANS.len() - 1)];
+    let video_live = video_output_active(api, mpv);
+    let audio_codec = get("audio-codec");
+    Ok(Diagnosis {
+        engine: "libmpv".to_string(),
+        version: get("mpv-version"),
+        output: plan.label.to_string(),
+        vo: get("current-vo"),
+        gpu_api: get("gpu-api"),
+        gpu_context: get("gpu-context"),
+        plan: session.plan,
+        hwdec: get("hwdec-current"),
+        video_format: get("video-format"),
+        width: api.get_i64(mpv, "width").unwrap_or(0),
+        height: api.get_i64(mpv, "height").unwrap_or(0),
+        video_live,
+        audio_live: !audio_codec.is_empty(),
+        audio_codec,
+        dropped: api.get_i64(mpv, "frame-drop-count").unwrap_or(0),
+        position: api.get_f64(mpv, "time-pos").unwrap_or(0.0),
+        duration: api.get_f64(mpv, "duration").unwrap_or(0.0),
+        paused: api.get_string(mpv, "pause").map(|v| v == "yes").unwrap_or(false),
+        aspect: session.aspect.clone(),
+        software_video: session.plan > 0,
+    })
 }
 
 /// Adds a relative change to one of mpv's numeric properties. `kind` is one

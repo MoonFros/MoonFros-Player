@@ -9,7 +9,7 @@
 use std::time::Duration;
 
 use moonfros_core::details::{parse_anilist, parse_tmdb, TitleDetails};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 
 #[derive(Debug, Clone, Serialize)]
@@ -28,7 +28,7 @@ pub struct EnrichStatus {
     pub pending: i64,
 }
 
-fn tmdb_key(conn: &Connection) -> Result<String, String> {
+pub(crate) fn tmdb_key(conn: &Connection) -> Result<String, String> {
     crate::providers::get_setting(conn, "tmdb_api_key")?
         .filter(|k| !k.trim().is_empty())
         .ok_or_else(|| "TMDB API key is not set. Add it in Settings.".to_string())
@@ -64,11 +64,41 @@ fn fetch_tmdb_details(key: &str, provider_id: &str, media_type: &str) -> Result<
         return Err("TMDB id is not a number".to_string());
     }
     let path = if media_type == "tv" { "tv" } else { "movie" };
+    // One request brings the basics, rating, cast and crew, keywords, content
+    // rating and (for series) the full season list.
     let url = format!(
         "https://api.themoviedb.org/3/{path}/{id}?append_to_response=credits,keywords,content_ratings&language=en-US"
     );
     let json = tmdb_get(key, &url)?;
-    Ok(parse_tmdb(media_type, &json))
+    Ok(parse_tmdb(path, &json))
+}
+
+/// The single coordinated fetch used by match, apply and refresh. One request
+/// per title returns basic fields, rating, cast and crew and - for series -
+/// the season-by-season episode data. `media_type` is "tv" for series and
+/// "movie" for films; TMDB film and series ids overlap, so if the requested
+/// kind does not exist the other kind is tried once before giving up.
+pub(crate) fn fetch_details(
+    provider: &str,
+    provider_id: &str,
+    media_type: &str,
+    tmdb_key: Option<&str>,
+) -> Result<TitleDetails, String> {
+    if provider.eq_ignore_ascii_case("anilist") {
+        return fetch_anilist_details(provider_id);
+    }
+    let key = tmdb_key
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .ok_or_else(|| "TMDB API key is not set. Add it in Settings.".to_string())?;
+    let want_tv = media_type.eq_ignore_ascii_case("tv");
+    match fetch_tmdb_details(key, provider_id, if want_tv { "tv" } else { "movie" }) {
+        Ok(details) => Ok(details),
+        Err(e) if e.contains("status 404") => {
+            fetch_tmdb_details(key, provider_id, if want_tv { "movie" } else { "tv" })
+        }
+        Err(e) => Err(e),
+    }
 }
 
 fn fetch_anilist_details(provider_id: &str) -> Result<TitleDetails, String> {
@@ -116,10 +146,90 @@ pub(crate) fn status_counts(conn: &Connection) -> Result<EnrichStatus, String> {
     })
 }
 
-/// Stores parsed details for one show. Keeps every other column untouched.
+fn pick_text(fresh: &Option<String>, old: &Option<String>) -> Option<String> {
+    match fresh {
+        Some(s) if !s.trim().is_empty() => Some(s.clone()),
+        _ => old.clone(),
+    }
+}
+
+fn pick_vec<T: Clone>(fresh: &[T], old: &[T]) -> Vec<T> {
+    if fresh.is_empty() {
+        old.to_vec()
+    } else {
+        fresh.to_vec()
+    }
+}
+
+fn pick_num<T: Copy>(fresh: Option<T>, old: Option<T>) -> Option<T> {
+    fresh.or(old)
+}
+
+/// Combines newly fetched details with what is already stored. A good stored
+/// value is never replaced by an empty list, an empty string or a missing
+/// number, so a partial or empty provider answer cannot wipe saved metadata.
+pub(crate) fn merge_details(old: &TitleDetails, fresh: &TitleDetails) -> TitleDetails {
+    TitleDetails {
+        genres: pick_vec(&fresh.genres, &old.genres),
+        keywords: pick_vec(&fresh.keywords, &old.keywords),
+        cast: pick_vec(&fresh.cast, &old.cast),
+        cast_details: pick_vec(&fresh.cast_details, &old.cast_details),
+        tagline: pick_text(&fresh.tagline, &old.tagline),
+        original_title: pick_text(&fresh.original_title, &old.original_title),
+        directors: pick_vec(&fresh.directors, &old.directors),
+        writers: pick_vec(&fresh.writers, &old.writers),
+        studios: pick_vec(&fresh.studios, &old.studios),
+        language: pick_text(&fresh.language, &old.language),
+        country: pick_text(&fresh.country, &old.country),
+        content_rating: pick_text(&fresh.content_rating, &old.content_rating),
+        status: pick_text(&fresh.status, &old.status),
+        network: pick_text(&fresh.network, &old.network),
+        runtime: pick_num(fresh.runtime, old.runtime),
+        rating: pick_num(fresh.rating, old.rating),
+        seasons: pick_num(fresh.seasons, old.seasons),
+        episodes: pick_num(fresh.episodes, old.episodes),
+        anime_format: pick_text(&fresh.anime_format, &old.anime_format),
+        first_air_date: pick_text(&fresh.first_air_date, &old.first_air_date),
+        season_list: pick_vec(&fresh.season_list, &old.season_list),
+    }
+}
+
+/// The id of the show row that owns a provider match, when it exists.
+pub(crate) fn show_id_for(conn: &Connection, provider: &str, provider_id: &str) -> Result<Option<i64>, String> {
+    conn.query_row(
+        "SELECT id FROM shows WHERE provider = ?1 AND provider_id = ?2",
+        params![provider, provider_id],
+        |r| r.get(0),
+    )
+    .optional()
+    .map_err(|e| e.to_string())
+}
+
+/// Stored details for a show row, parsed leniently (older rows have no season list).
+pub(crate) fn show_details(conn: &Connection, show_id: i64) -> Result<TitleDetails, String> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT details_json FROM shows WHERE id = ?1",
+            params![show_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?
+        .flatten();
+    Ok(raw
+        .as_deref()
+        .filter(|r| !r.trim().is_empty())
+        .and_then(|r| serde_json::from_str::<TitleDetails>(r).ok())
+        .unwrap_or_default())
+}
+
+/// Stores parsed details for one show, merged over what was already saved.
+/// Keeps every other column untouched.
 pub(crate) fn store_details(conn: &Connection, show_id: i64, details: &TitleDetails) -> Result<(), String> {
-    let json = serde_json::to_string(details).map_err(|e| e.to_string())?;
-    let genres = serde_json::to_string(&details.genres).map_err(|e| e.to_string())?;
+    let existing = show_details(conn, show_id)?;
+    let merged = merge_details(&existing, details);
+    let json = serde_json::to_string(&merged).map_err(|e| e.to_string())?;
+    let genres = serde_json::to_string(&merged.genres).map_err(|e| e.to_string())?;
     conn.execute(
         "UPDATE shows
          SET details_json = ?1, genres = ?2, enriched_at = datetime('now'),
@@ -191,15 +301,23 @@ pub(crate) fn enrich_batch(conn: &Connection, limit: usize) -> Result<EnrichRepo
                 anilist_calls += 1;
                 fetch_anilist_details(&provider_id)
             }
-            _ => match tmdb.as_deref() {
-                Some(key) => {
-                    let media_type = if is_tv != 0 { "tv" } else { "movie" };
-                    fetch_tmdb_details(key, &provider_id, media_type)
-                }
-                None => Err("TMDB API key is not set".to_string()),
-            },
+            _ => fetch_details(
+                "tmdb",
+                &provider_id,
+                if is_tv != 0 { "tv" } else { "movie" },
+                tmdb.as_deref(),
+            ),
         };
         match fetched {
+            // An answer with nothing in it must not count as success and must
+            // never replace stored details; the merged store keeps them anyway.
+            Ok(details) if details.is_empty() => {
+                processed += 1;
+                note_failure(conn, show_id);
+                if failed.len() < 10 {
+                    failed.push(format!("{title}: the provider returned no details"));
+                }
+            }
             Ok(details) => {
                 store_details(conn, show_id, &details)?;
                 processed += 1;
@@ -351,6 +469,63 @@ mod tests {
         let status = status_counts(&conn).unwrap();
         assert_eq!(status.pending, 0);
         assert_eq!(status.enriched, 0);
+    }
+
+    #[test]
+    fn empty_fresh_details_never_clear_stored_values() {
+        let old = TitleDetails {
+            genres: vec!["Drama".into()],
+            cast: vec!["Someone".into()],
+            rating: Some(8.5),
+            runtime: Some(100),
+            season_list: vec![moonfros_core::details::SeasonInfo {
+                season_number: 1,
+                name: "Season 1".into(),
+                episode_count: 8,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let merged = merge_details(&old, &TitleDetails::default());
+        assert_eq!(merged.genres, vec!["Drama"]);
+        assert_eq!(merged.rating, Some(8.5));
+        assert_eq!(merged.season_list.len(), 1);
+        // Partial fresh data fills gaps without erasing the rest.
+        let fresh = TitleDetails {
+            rating: Some(9.0),
+            keywords: vec!["magic".into()],
+            ..Default::default()
+        };
+        let merged = merge_details(&old, &fresh);
+        assert_eq!(merged.rating, Some(9.0));
+        assert_eq!(merged.keywords, vec!["magic"]);
+        assert_eq!(merged.cast, vec!["Someone"]);
+        assert_eq!(merged.season_list.len(), 1);
+    }
+
+    #[test]
+    fn storing_empty_details_keeps_the_good_row() {
+        let conn = db();
+        seed_show(&conn, "tmdb", "77");
+        let id: i64 = conn
+            .query_row("SELECT id FROM shows WHERE provider_id = '77'", [], |r| r.get(0))
+            .unwrap();
+        store_details(
+            &conn,
+            id,
+            &TitleDetails {
+                genres: vec!["Comedy".into()],
+                rating: Some(7.1),
+                cast: vec!["A".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        store_details(&conn, id, &TitleDetails::default()).unwrap();
+        let stored = show_details(&conn, id).unwrap();
+        assert_eq!(stored.genres, vec!["Comedy"]);
+        assert_eq!(stored.rating, Some(7.1));
+        assert_eq!(stored.cast, vec!["A"]);
     }
 
     #[test]
