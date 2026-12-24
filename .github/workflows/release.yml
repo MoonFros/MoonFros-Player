@@ -124,10 +124,11 @@ jobs:
           distribution: temurin
           java-version: 21
 
-      - uses: android-actions/setup-android@v3
-
       - name: Install Android SDK packages
         run: |
+          # GitHub's ubuntu-latest image already ships the Android SDK and
+          # sdkmanager (the setup-android action fails trying to install the
+          # retired "tools" package). Only add the packages this build needs.
           yes | sdkmanager --licenses > /dev/null || true
           sdkmanager --install "platforms;android-37.0" "build-tools;36.0.0" "ndk;27.2.12479018"
 
