@@ -126,11 +126,16 @@ jobs:
 
       - name: Install Android SDK packages
         run: |
-          # GitHub's ubuntu-latest image already ships the Android SDK and
-          # sdkmanager (the setup-android action fails trying to install the
-          # retired "tools" package). Only add the packages this build needs.
-          yes | sdkmanager --licenses > /dev/null || true
-          sdkmanager --install "platforms;android-37.0" "build-tools;36.0.0" "ndk;27.2.12479018"
+          # GitHub's ubuntu-latest image already ships the Android SDK (under
+          # /usr/local/lib/android/sdk), but sdkmanager is not on PATH.
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$sdk" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$sdk" >> "$GITHUB_ENV"
+          sdkmanager="$(find "$sdk/cmdline-tools" -type f -name sdkmanager | sort | tail -n 1)"
+          if [ -z "$sdkmanager" ]; then echo "::error::sdkmanager not found under $sdk/cmdline-tools"; exit 1; fi
+          echo "Using $sdkmanager"
+          yes | "$sdkmanager" --licenses > /dev/null || true
+          "$sdkmanager" --install "platforms;android-37.0" "build-tools;36.0.0" "ndk;27.2.12479018"
 
       - name: Point Tauri at the NDK
         run: |
