@@ -1,12 +1,16 @@
-- Android app (arm64): scan phone folders with the system picker, play in landscape with Media3/ExoPlayer, and keep your library, progress, profiles and artwork on the phone
-- Android controls: tap, double-tap and swipe for seek, volume and brightness; share the playing video; Open With and Share from other apps
-- Android folder grants: revoked access is explained with "Pick folder again", SAF and MediaStore results are de-duplicated, and files are never deleted
-- Library monitor: background checks, Scan for Changes, Rescan, Available / Drive Disconnected / Folder Missing statuses, and New Content Discovered before anything is added
-- Library tools: per-folder and per-file Check Again, Locate, confirmed Remove from library (database only) and Ignore; offline folders never count as deleted
-- Player: auto-hiding controls, remembered Fit / Fill / Original / Stretch aspect, one-tap speed presets (0.5×, 0.75×, 1×, 1.25×, 1.5×, 2×) plus 0.25× fine-tuning, desktop Picture-in-Picture, and mobile seek, volume and brightness gestures
-- Recovery: black-screen and frozen-picture detection retries Fix video automatically, with a manual Fix video button and on-device diagnostics
-- Details: one TMDB/AniList request for basics, rating, cast, crew and TV episodes; skeleton, partial and error states, offline cache, Refresh, and no blank overwrites
-- Updates: startup and periodic GitHub checks, pre-releases skipped, real notes, Update Now, remembered Later and View Changes; Android APK updates open through the browser
-- Windows updater: HTTPS download, SHA-256 verification against SHA256SUMS.txt, staging, helper swap after exit and relaunch, keeping %APPDATA%\MoonFros intact
-- Navigation: real back history with restored scroll and search, desktop and Android Back support, no duplicate entries, plus a faster boot and cleaner splash
-- Downloads: Windows installer and portable zip (64-bit), Android arm64 APK, and SHA256SUMS.txt for every asset
+- Player overhaul (PC and Android): the video now fills its own full-window layer behind the controls, so showing or hiding controls, opening menus, changing aspect or subtitles never clips, moves or resizes the picture
+- Fullscreen is now separate from controls: on PC, moving the mouse only shows the controls, clicks and seeks never leave fullscreen, and the cursor hides with the controls after a pause
+- Aspect modes Fit / Fill / Stretch / Original / Auto / Zoom, with subtitles kept inside the picture
+- Picture-in-picture: the small window takes the video's shape and the picture fills it edge to edge, like the phone player; controls only overlay it and never move the picture
+- Android player: plays full screen at once (no fullscreen button, no size jump), supports portrait, landscape and auto rotation, a rotation toggle and a remembered choice
+- Android gestures: single tap for controls, double tap left/right to seek with an on-screen counter, swipe to seek, swipe for volume and brightness, long press for 2x speed, and a screen lock with a clear unlock button
+- Android player panels: touch-friendly sheets for audio, subtitles (size, colour, outline, position, external file), speed presets, aspect, video fixes, bookmarks, playback info and player settings
+- Mobile library is now your device folders: open a folder and walk into sub-folders to pick a video, like a file manager; Home still arranges the found videos and series in rows
+- MediaStore fallback now works: the app asks for the video library permission on Android 10+ (video permission on Android 13+, storage permission on older versions); saying no still scans the picked folder
+- Share to and Open With: send a video from another app to MoonFros Player, or share the video that is playing
+- Auto-find metadata: searches matches for movies and series that have no metadata yet (AniList for anime, TMDB key for the rest), runs quietly in the background and has an Auto-find button in Settings
+- Remove movie and Remove series: a confirmed button on each movie and series page removes the title from the library; files on disk are never deleted and a later scan can add them again
+- Library status cleanup: missing files, missing folders and disconnected drives are announced once, resolved items leave the active list, and handled new-file notices stay gone after a restart
+- PC scans ignore files that are not videos, and old non-video rows are removed from the library without touching files
+- Updates: a new-release popup shows the version, the change list from the release notes and the download button; "Later" is remembered and Android opens the APK link in the browser
+- Version 1.4.0 for Windows and Android (Android version code 1004000)

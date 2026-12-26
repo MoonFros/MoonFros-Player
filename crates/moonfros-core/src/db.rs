@@ -84,10 +84,15 @@ pub const MIGRATIONS: &[(u32, &str, &str)] = &[
         "library folder health, pending content and missing-file dismissal",
         include_str!("../migrations/0010_library_monitor.sql"),
     ),
+    (
+        11,
+        "persisted library alerts and metadata auto-find state",
+        include_str!("../migrations/0011_library_health.sql"),
+    ),
 ];
 
 /// The schema version this build ships with.
-pub const SCHEMA_VERSION: u32 = 10;
+pub const SCHEMA_VERSION: u32 = 11;
 
 /// Opens (creating if needed) the database at `path` and applies the settings we
 /// rely on everywhere: foreign keys enforced, WAL for concurrent reads while the
@@ -175,7 +180,7 @@ mod tests {
     fn migrations_apply_once_and_set_the_version() {
         let mut conn = memory_db();
         let applied = migrate(&mut conn).unwrap();
-        assert_eq!(applied, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        assert_eq!(applied, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
         assert_eq!(schema_version(&conn).unwrap(), SCHEMA_VERSION);
 
         // Running again is a no-op.
@@ -245,7 +250,7 @@ mod tests {
         .unwrap();
 
         let applied = migrate(&mut conn).unwrap();
-        assert_eq!(applied, vec![2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        assert_eq!(applied, vec![2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
         let row: (i64, i64, i64) = conn
             .query_row(
                 "SELECT profile_id, position_ms, duration_ms FROM playback_progress",

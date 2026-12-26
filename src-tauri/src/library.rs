@@ -17,6 +17,9 @@ use walkdir::WalkDir;
 pub const FOLDER_AVAILABLE: &str = "available";
 pub const FOLDER_DRIVE_DISCONNECTED: &str = "drive_disconnected";
 pub const FOLDER_MISSING: &str = "folder_missing";
+/// The folder exists but cannot be read (permission denied, revoked Android
+/// grant, or an access error from the scanner).
+pub const FOLDER_INACCESSIBLE: &str = "inaccessible";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ScanReport {
@@ -284,7 +287,7 @@ fn season_folder(name: &str) -> bool {
     collapsed.starts_with("special") || collapsed == "extras" || collapsed == "featurettes"
 }
 
-fn series_identity(folder: &str, relative: &str, parsed_title: &str) -> (String, String) {
+pub(crate) fn series_identity(folder: &str, relative: &str, parsed_title: &str) -> (String, String) {
     let normalized = relative.replace('\\', "/");
     let parts: Vec<&str> = normalized
         .split('/')
@@ -361,6 +364,9 @@ pub fn status_message(status: &str, path: &str) -> String {
         ),
         FOLDER_MISSING => format!(
             "Folder Missing: {path} cannot be found. Its files stay in your library."
+        ),
+        FOLDER_INACCESSIBLE => format!(
+            "Folder Inaccessible: access to {path} was denied. Pick the folder again to restore access. Its files stay in your library."
         ),
         _ => String::new(),
     }
@@ -492,6 +498,243 @@ fn touch_media(tx: &Connection, media_id: i64, relative: &str) -> Result<(), Str
     Ok(())
 }
 
+/// True when a path, relative display path or content URI names a video file.
+pub(crate) fn is_video_file(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    // Prefer the relative/display path when a content URI hides the file name.
+    if moonfros_core::parser::is_video_path(Path::new(trimmed)) {
+        return true;
+    }
+    if let Some((_, relative)) = trimmed.split_once("/document/") {
+        let decoded = relative.replace("%3A", ":").replace("%2F", "/");
+        return moonfros_core::parser::is_video_path(Path::new(&decoded));
+    }
+    false
+}
+
+/// Removes non-video rows that older builds let into the library through
+/// pending acceptance, relocation or scans. Media files are never touched.
+pub(crate) fn purge_non_video(conn: &Connection) -> Result<u64, String> {
+    let mut removed = 0u64;
+    let pending: Vec<(i64, String, String)> = {
+        let mut stmt = conn
+            .prepare("SELECT id, absolute_path, relative_path FROM pending_files")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+    };
+    for (id, absolute, relative) in pending {
+        if !is_video_file(&relative) && !is_video_file(&absolute) {
+            removed += conn
+                .execute("DELETE FROM pending_files WHERE id = ?1", params![id])
+                .map_err(|e| e.to_string())? as u64;
+        }
+    }
+    let items: Vec<(i64, String, String)> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT mi.id, fi.absolute_path, fi.relative_path
+                 FROM media_items mi
+                 JOIN file_identities fi ON fi.media_item_id = mi.id",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+    };
+    for (id, absolute, relative) in items {
+        if !is_video_file(&relative) && !is_video_file(&absolute) {
+            removed += conn
+                .execute("DELETE FROM media_items WHERE id = ?1", params![id])
+                .map_err(|e| e.to_string())? as u64;
+        }
+    }
+    if removed > 0 {
+        let _ = conn.execute(
+            "DELETE FROM shows WHERE id NOT IN (SELECT show_id FROM media_items WHERE show_id IS NOT NULL)",
+            [],
+        );
+    }
+    Ok(removed)
+}
+
+/// Refreshes persisted status for filesystem folders (never content URIs,
+/// whose access is only known by actually scanning them). Returns the number
+/// of folders whose status changed.
+pub(crate) fn refresh_folder_statuses(conn: &Connection) -> Result<u64, String> {
+    let folders: Vec<(i64, String, String)> = {
+        let mut stmt = conn
+            .prepare("SELECT id, path, last_status FROM library_folders")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+    };
+    let mut changed = 0u64;
+    for (id, path, previous) in folders {
+        if path.starts_with("content://") {
+            continue;
+        }
+        let current = classify_folder(&path);
+        if current != previous {
+            conn.execute(
+                "UPDATE library_folders
+                 SET last_status = ?1, last_checked_at = datetime('now')
+                 WHERE id = ?2",
+                params![current, id],
+            )
+            .map_err(|e| e.to_string())?;
+            changed += 1;
+        }
+    }
+    Ok(changed)
+}
+
+/// Clears the persisted alert baseline for a freshly scanned or relocated
+/// folder so the next real transition is announced instead of the scan itself.
+fn mark_folder_checked(conn: &Connection, folder_id: i64, status: &str) -> Result<(), String> {
+    conn.execute(
+        "UPDATE library_folders
+         SET last_status = ?1, notified_status = ?1, last_checked_at = datetime('now')
+         WHERE id = ?2",
+        params![status, folder_id],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// A one-time library announcement for a real folder state transition.
+#[derive(Debug, Clone, Serialize)]
+pub struct LibraryNotice {
+    pub folder_id: i64,
+    pub path: String,
+    pub previous: Option<String>,
+    pub status: String,
+    /// `offline`, `online` or `missing`.
+    pub kind: String,
+    pub message: String,
+}
+
+/// Persists the observed status of a folder and returns a notice exactly once
+/// per real transition. The first observation only sets the baseline, and
+/// `notified_status` survives restarts so the same issue is never announced
+/// again.
+pub(crate) fn set_folder_status(
+    conn: &Connection,
+    folder_id: i64,
+    status: &str,
+) -> Result<Option<LibraryNotice>, String> {
+    let row: Option<(String, String, Option<String>)> = conn
+        .query_row(
+            "SELECT path, last_status, notified_status FROM library_folders WHERE id = ?1",
+            params![folder_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let Some((path, _last, notified)) = row else {
+        return Ok(None);
+    };
+    conn.execute(
+        "UPDATE library_folders
+         SET last_status = ?1, last_checked_at = datetime('now')
+         WHERE id = ?2",
+        params![status, folder_id],
+    )
+    .map_err(|e| e.to_string())?;
+    match notified {
+        None => {
+            conn.execute(
+                "UPDATE library_folders SET notified_status = ?1 WHERE id = ?2",
+                params![status, folder_id],
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(None)
+        }
+        Some(previous) if previous == status => Ok(None),
+        Some(previous) => {
+            conn.execute(
+                "UPDATE library_folders SET notified_status = ?1 WHERE id = ?2",
+                params![status, folder_id],
+            )
+            .map_err(|e| e.to_string())?;
+            let online = status == FOLDER_AVAILABLE;
+            let kind = if online { "online" } else { "offline" };
+            let message = if online {
+                format!("Folder is available again: {path}")
+            } else {
+                status_message(status, &path)
+            };
+            Ok(Some(LibraryNotice {
+                folder_id,
+                path,
+                previous: Some(previous),
+                status: status.to_string(),
+                kind: kind.to_string(),
+                message,
+            }))
+        }
+    }
+}
+
+/// Announces newly missing files once per transition and resets once every
+/// file is back.
+fn refresh_missing_notice(
+    conn: &Connection,
+    folder_id: i64,
+    path: &str,
+) -> Result<Option<LibraryNotice>, String> {
+    let missing = missing_count(conn, folder_id)?;
+    let previous: i64 = conn
+        .query_row(
+            "SELECT notified_missing FROM library_folders WHERE id = ?1",
+            params![folder_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?
+        .unwrap_or(0);
+    if missing > 0 && previous == 0 {
+        conn.execute(
+            "UPDATE library_folders SET notified_missing = 1 WHERE id = ?1",
+            params![folder_id],
+        )
+        .map_err(|e| e.to_string())?;
+        return Ok(Some(LibraryNotice {
+            folder_id,
+            path: path.to_string(),
+            previous: Some(FOLDER_AVAILABLE.to_string()),
+            status: FOLDER_MISSING.to_string(),
+            kind: "missing".to_string(),
+            message: format!(
+                "Files Missing: {missing} registered file(s) in {path} could not be found. Use Library maintenance to review them."
+            ),
+        }));
+    }
+    if missing == 0 && previous != 0 {
+        conn.execute(
+            "UPDATE library_folders SET notified_missing = 0 WHERE id = ?1",
+            params![folder_id],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(None)
+}
+
+pub(crate) fn emit_library_notice(app: Option<&tauri::AppHandle>, notice: Option<LibraryNotice>) {
+    if let (Some(app), Some(notice)) = (app, notice) {
+        use tauri::Emitter;
+        let _ = app.emit("library-notice", &notice);
+    }
+}
+
 /// Older rows stored the Windows verbatim prefix (`\\?\C:\...`). Clean them so
 /// a moved or renamed file still matches its old row. Collisions are left alone.
 fn clean_file_paths(tx: &Transaction) -> Result<(), String> {
@@ -531,6 +774,10 @@ fn reconcile_seen(
     let mut counts = ScanCounts::default();
     let mut seen_map: HashMap<&str, &SeenFile> = HashMap::new();
     for file in seen {
+        // Never let a non-video file into the library through any path.
+        if !is_video_file(&file.relative) && !is_video_file(&file.absolute) {
+            continue;
+        }
         seen_map.entry(file.absolute.as_str()).or_insert(file);
     }
     counts.files_seen = seen_map.len() as u64;
@@ -717,18 +964,22 @@ fn reconcile_seen(
     }
 
     // 4. Pending rows that vanished, or already joined the library, are dropped.
-    let pending: Vec<(i64, String)> = {
+    let pending: Vec<(i64, String, String)> = {
         let mut stmt = tx
-            .prepare("SELECT id, absolute_path FROM pending_files WHERE folder_id = ?1")
+            .prepare("SELECT id, absolute_path, relative_path FROM pending_files WHERE folder_id = ?1")
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map(params![folder_id], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
             })
             .map_err(|e| e.to_string())?;
         rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
     };
-    for (id, absolute) in pending {
+    for (id, absolute, relative) in pending {
         let still_new = seen_map.contains_key(absolute.as_str());
         let in_library: Option<i64> = tx
             .query_row(
@@ -738,7 +989,8 @@ fn reconcile_seen(
             )
             .optional()
             .map_err(|e| e.to_string())?;
-        if !still_new || in_library.is_some() {
+        let video = is_video_file(&relative) || is_video_file(&absolute);
+        if !still_new || in_library.is_some() || !video {
             tx.execute("DELETE FROM pending_files WHERE id = ?1", params![id])
                 .map_err(|e| e.to_string())?;
         }
@@ -817,15 +1069,14 @@ pub(crate) fn scan(conn: &mut Connection, root: &Path) -> Result<ScanReport, Str
     .map_err(|e| e.to_string())?;
     touch_volume(&tx, folder_id, &folder_path)?;
     tx.execute(
-        "UPDATE library_folders
-         SET last_status = 'available', last_checked_at = datetime('now'), last_scan_at = datetime('now')
-         WHERE id = ?1",
+        "UPDATE library_folders SET last_scan_at = datetime('now') WHERE id = ?1",
         params![folder_id],
     )
     .map_err(|e| e.to_string())?;
 
     let counts = reconcile_seen(&tx, folder_id, &seen, ScanMode::Full)?;
     tx.commit().map_err(|e| e.to_string())?;
+    mark_folder_checked(conn, folder_id, FOLDER_AVAILABLE)?;
 
     Ok(ScanReport {
         folder: folder_path,
@@ -905,11 +1156,19 @@ pub(crate) fn reconcile_folder(
     let started = Instant::now();
     let status = classify_folder(path);
     if mode == ScanMode::StatusOnly || status != FOLDER_AVAILABLE {
-        conn.execute(
-            "UPDATE library_folders SET last_status = ?1, last_checked_at = datetime('now') WHERE id = ?2",
-            params![status, folder_id],
-        )
-        .map_err(|e| e.to_string())?;
+        if status == FOLDER_AVAILABLE {
+            // StatusOnly on an available folder refreshes the timestamp without
+            // announcing anything (baseline stays as it was).
+            conn.execute(
+                "UPDATE library_folders
+                 SET last_status = ?1, last_checked_at = datetime('now')
+                 WHERE id = ?2",
+                params![status, folder_id],
+            )
+            .map_err(|e| e.to_string())?;
+        } else {
+            emit_library_notice(app, set_folder_status(conn, folder_id, status)?);
+        }
         return Ok(FolderScanResult {
             folder_id,
             path: path.to_string(),
@@ -950,15 +1209,14 @@ pub(crate) fn reconcile_folder(
                     notice = warning;
                 }
                 Err(e) => {
-                    conn.execute(
-                        "UPDATE library_folders SET last_status = 'folder_missing', last_checked_at = datetime('now') WHERE id = ?1",
-                        params![folder_id],
-                    )
-                    .map_err(|e| e.to_string())?;
+                    emit_library_notice(
+                        app,
+                        set_folder_status(conn, folder_id, FOLDER_INACCESSIBLE)?,
+                    );
                     return Ok(FolderScanResult {
                         folder_id,
                         path: path.to_string(),
-                        status: FOLDER_MISSING.to_string(),
+                        status: FOLDER_INACCESSIBLE.to_string(),
                         files_seen: 0,
                         added: 0,
                         updated: 0,
@@ -985,15 +1243,18 @@ pub(crate) fn reconcile_folder(
             Ok(files) => seen = files,
             Err(e) => {
                 // Keep the files registered: an unreadable folder is not a deletion.
-                conn.execute(
-                    "UPDATE library_folders SET last_status = 'folder_missing', last_checked_at = datetime('now') WHERE id = ?1",
-                    params![folder_id],
-                )
-                .map_err(|err| err.to_string())?;
+                // The folder itself exists, so this is an access problem rather
+                // than a missing folder; either way the files stay untouched.
+                let unreadable_status = if Path::new(path).exists() {
+                    FOLDER_INACCESSIBLE
+                } else {
+                    FOLDER_MISSING
+                };
+                emit_library_notice(app, set_folder_status(conn, folder_id, unreadable_status)?);
                 return Ok(FolderScanResult {
                     folder_id,
                     path: path.to_string(),
-                    status: FOLDER_MISSING.to_string(),
+                    status: unreadable_status.to_string(),
                     files_seen: 0,
                     added: 0,
                     updated: 0,
@@ -1012,8 +1273,7 @@ pub(crate) fn reconcile_folder(
     touch_volume(&tx, folder_id, path)?;
     tx.execute(
         "UPDATE library_folders
-         SET last_status = 'available', last_checked_at = datetime('now'),
-             last_scan_at = CASE WHEN ?1 = 'full' THEN datetime('now') ELSE last_scan_at END
+         SET last_scan_at = CASE WHEN ?1 = 'full' THEN datetime('now') ELSE last_scan_at END
          WHERE id = ?2",
         params![
             if mode == ScanMode::Full { "full" } else { "review" },
@@ -1023,6 +1283,8 @@ pub(crate) fn reconcile_folder(
     .map_err(|e| e.to_string())?;
     let counts = reconcile_seen(&tx, folder_id, &seen, mode)?;
     tx.commit().map_err(|e| e.to_string())?;
+    emit_library_notice(app, set_folder_status(conn, folder_id, FOLDER_AVAILABLE)?);
+    emit_library_notice(app, refresh_missing_notice(conn, folder_id, path)?);
 
     Ok(FolderScanResult {
         folder_id,
@@ -1054,6 +1316,7 @@ fn android_seen(
     Ok((
         scan.files
             .into_iter()
+            .filter(|f| is_video_file(&f.relative) || is_video_file(&f.uri))
             .map(|f| SeenFile {
                 absolute: f.uri,
                 relative: f.relative.replace('\\', "/"),
@@ -1143,7 +1406,6 @@ pub(crate) fn start_monitor(app: tauri::AppHandle) {
         .spawn(move || {
             std::thread::sleep(Duration::from_secs(6));
             let mut last_deep: Option<Instant> = None;
-            let mut known_status: HashMap<i64, String> = HashMap::new();
             loop {
                 let db_path = crate::app_paths::database_path();
                 let outcome = (|| -> Result<(), String> {
@@ -1163,32 +1425,29 @@ pub(crate) fn start_monitor(app: tauri::AppHandle) {
                     // 1. Cheap status check: did a drive/folder go away or come back?
                     //    Android folders are content URIs whose access can only be
                     //    judged by the scanner, so leave their status to step 2.
+                    //    Transitions are persisted (notified_status) so each real
+                    //    change is announced once, even across restarts.
                     let mut status_changed = false;
+                    let mut came_online = false;
                     for (id, path) in &targets {
                         if path.starts_with("content://") {
-                            known_status.entry(*id).or_insert_with(|| FOLDER_AVAILABLE.to_string());
                             continue;
                         }
-                        let status = classify_folder(path).to_string();
-                        let previous = known_status.insert(*id, status.clone());
-                        if previous.as_deref() != Some(status.as_str()) {
-                            if previous.is_some() {
-                                status_changed = true;
+                        let status = classify_folder(path);
+                        if let Some(notice) = set_folder_status(&conn, *id, status)? {
+                            let _ = app.emit("library-notice", &notice);
+                            status_changed = true;
+                            if status == FOLDER_AVAILABLE {
+                                came_online = true;
                             }
-                            let _ = conn.execute(
-                                "UPDATE library_folders
-                                 SET last_status = ?1, last_checked_at = datetime('now')
-                                 WHERE id = ?2",
-                                params![status, id],
-                            );
                         }
                     }
                     // 2. Incremental pass: startup, every 10 minutes, or right
-                    //    after a folder changed state (for example a drive returning).
+                    //    after a folder came back online (so its files refresh).
                     let due = last_deep
                         .map(|t| t.elapsed() >= Duration::from_secs(600))
                         .unwrap_or(true)
-                        || status_changed;
+                        || came_online;
                     if due {
                         last_deep = Some(Instant::now());
                         let report =
@@ -1257,15 +1516,14 @@ fn scan_android(
     )
     .map_err(|e| e.to_string())?;
     tx.execute(
-        "UPDATE library_folders
-         SET last_status = 'available', last_checked_at = datetime('now'), last_scan_at = datetime('now')
-         WHERE id = ?1",
+        "UPDATE library_folders SET last_scan_at = datetime('now') WHERE id = ?1",
         params![folder_id],
     )
     .map_err(|e| e.to_string())?;
 
     let seen: Vec<SeenFile> = files
         .iter()
+        .filter(|f| is_video_file(&f.relative) || is_video_file(&f.uri))
         .map(|f| SeenFile {
             absolute: f.uri.clone(),
             relative: f.relative.replace('\\', "/"),
@@ -1275,6 +1533,8 @@ fn scan_android(
         .collect();
     let counts = reconcile_seen(&tx, folder_id, &seen, ScanMode::Full)?;
     tx.commit().map_err(|e| e.to_string())?;
+    let _ = set_folder_status(conn, folder_id, FOLDER_AVAILABLE);
+    let _ = refresh_missing_notice(conn, folder_id, &folder_path);
     Ok(ScanReport {
         folder: folder_path,
         files_seen: counts.files_seen,
@@ -1310,6 +1570,9 @@ fn upsert_file(
     size: i64,
     mtime: i64,
 ) -> Result<bool, String> {
+    if !is_video_file(relative) && !is_video_file(absolute) {
+        return Err(format!("Not a video file: {relative}"));
+    }
     let path: std::path::PathBuf = relative
         .split(['/', '\\'])
         .filter(|part| !part.is_empty())
@@ -1428,6 +1691,8 @@ pub(crate) fn reparse_all(conn: &mut Connection) -> Result<u64, String> {
 
 /// Reads the whole library for the browse screen.
 pub(crate) fn overview(conn: &Connection) -> Result<LibraryOverview, String> {
+    let _ = purge_non_video(conn);
+    let _ = refresh_folder_statuses(conn);
     let active_profile = crate::profiles::active_id(conn)?;
     let mut folders = Vec::new();
     {
@@ -1436,7 +1701,7 @@ pub(crate) fn overview(conn: &Connection) -> Result<LibraryOverview, String> {
                 "SELECT lf.id, lf.path,
                         COUNT(CASE WHEN fi.missing = 0 THEN 1 END),
                         COUNT(CASE WHEN fi.missing = 1 AND fi.missing_ignored = 0 THEN 1 END),
-                        lf.last_checked_at
+                        lf.last_checked_at, lf.last_status
                  FROM library_folders lf
                  JOIN profile_folders pf ON pf.folder_id = lf.id AND pf.profile_id = ?1
                  LEFT JOIN media_items mi ON mi.library_folder_id = lf.id
@@ -1448,11 +1713,11 @@ pub(crate) fn overview(conn: &Connection) -> Result<LibraryOverview, String> {
         let rows = stmt
             .query_map(params![active_profile], |r| {
                 let path: String = r.get(1)?;
-                let status = classify_folder(&path);
+                let status: String = r.get(5)?;
                 Ok(FolderInfo {
                     id: r.get(0)?,
                     online: status == FOLDER_AVAILABLE,
-                    status: status.to_string(),
+                    status,
                     path,
                     files: r.get(2)?,
                     missing: r.get(3)?,
@@ -1597,6 +1862,7 @@ fn pending_title(relative: &str) -> String {
 /// while their folder is available. Offline folders are reported at folder
 /// level only, so a disconnected drive never produces thousands of warnings.
 pub(crate) fn maintenance(conn: &Connection) -> Result<MaintenanceInfo, String> {
+    let _ = purge_non_video(conn);
     let active_profile = crate::profiles::active_id(conn)?;
     let mut pending = Vec::new();
     {
@@ -1638,7 +1904,8 @@ pub(crate) fn maintenance(conn: &Connection) -> Result<MaintenanceInfo, String> 
             .prepare(
                 "SELECT fi.id, fi.media_item_id, lf.id, lf.path, fi.absolute_path,
                         fi.relative_path, fi.size_bytes, fi.last_seen_at, fi.missing_ignored,
-                        COALESCE(im.title, sh.title, mi.title, mi.parsed_title, fi.relative_path)
+                        COALESCE(im.title, sh.title, mi.title, mi.parsed_title, fi.relative_path),
+                        lf.last_status
                  FROM file_identities fi
                  JOIN media_items mi ON mi.id = fi.media_item_id
                  JOIN library_folders lf ON lf.id = mi.library_folder_id
@@ -1646,37 +1913,30 @@ pub(crate) fn maintenance(conn: &Connection) -> Result<MaintenanceInfo, String> 
                  LEFT JOIN item_metadata im ON im.media_item_id = mi.id
                  LEFT JOIN shows sh ON sh.id = mi.show_id
                  WHERE fi.missing = 1 AND fi.missing_ignored = 0
+                   AND lf.last_status = 'available'
                  ORDER BY lf.path COLLATE NOCASE, fi.relative_path COLLATE NOCASE
                  LIMIT 2000",
             )
             .map_err(|e| e.to_string())?;
-        let mut statuses: HashMap<String, String> = HashMap::new();
         let rows = stmt
             .query_map(params![active_profile], |r| {
-                let folder: String = r.get(3)?;
                 Ok(MissingFile {
                     file_id: r.get(0)?,
                     media_item_id: r.get(1)?,
                     folder_id: r.get(2)?,
+                    folder: r.get(3)?,
                     path: r.get(4)?,
                     relative_path: r.get(5)?,
                     size_bytes: r.get(6)?,
                     last_seen_at: r.get(7)?,
                     ignored: r.get::<_, i64>(8)? != 0,
                     title: r.get(9)?,
-                    folder,
-                    folder_status: String::new(),
+                    folder_status: r.get(10)?,
                 })
             })
             .map_err(|e| e.to_string())?;
         for row in rows {
-            let mut item = row.map_err(|e| e.to_string())?;
-            let status = statuses
-                .entry(item.folder.clone())
-                .or_insert_with(|| classify_folder(&item.folder).to_string())
-                .clone();
-            item.folder_status = status;
-            missing.push(item);
+            missing.push(row.map_err(|e| e.to_string())?);
         }
     }
 
@@ -1724,6 +1984,11 @@ fn accept_pending(
                 continue;
             }
         }
+        if !is_video_file(&relative) && !is_video_file(&absolute) {
+            tx.execute("DELETE FROM pending_files WHERE id = ?1", params![id])
+                .map_err(|e| e.to_string())?;
+            continue;
+        }
         upsert_file(&tx, fid, &absolute, &relative, size, mtime)?;
         tx.execute("DELETE FROM pending_files WHERE id = ?1", params![id])
             .map_err(|e| e.to_string())?;
@@ -1766,6 +2031,158 @@ fn remove_item(conn: &Connection, media_item_id: i64) -> Result<bool, String> {
     Ok(changed > 0)
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct TitleRemoveReport {
+    /// `movie` or `series`.
+    pub kind: String,
+    pub title: String,
+    pub removed_items: u64,
+}
+
+fn title_identity(conn: &Connection, media_item_id: i64) -> Result<(String, String, String, String), String> {
+    conn.query_row(
+        "SELECT mi.kind, lf.path, fi.relative_path,
+                COALESCE(im.title, sh.title, mi.title, mi.parsed_title, fi.relative_path)
+         FROM media_items mi
+         JOIN file_identities fi ON fi.media_item_id = mi.id
+         JOIN library_folders lf ON lf.id = mi.library_folder_id
+         LEFT JOIN item_metadata im ON im.media_item_id = mi.id
+         LEFT JOIN shows sh ON sh.id = mi.show_id
+         WHERE mi.id = ?1
+         LIMIT 1",
+        params![media_item_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )
+    .optional()
+    .map_err(|e| e.to_string())?
+    .ok_or_else(|| "This title is no longer in the library.".to_string())
+}
+
+/// Every media item that shares the series identity of `media_item_id`.
+/// Overrides (`item_metadata`) do not exclude an item: removing a series
+/// removes every registered episode of that series.
+fn series_member_ids(
+    conn: &Connection,
+    media_item_id: i64,
+) -> Result<(Vec<i64>, String, String), String> {
+    let (kind, folder, relative, display) = title_identity(conn, media_item_id)?;
+    let parsed_title: String = conn
+        .query_row(
+            "SELECT COALESCE(mi.parsed_title, '') FROM media_items mi WHERE mi.id = ?1",
+            params![media_item_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?
+        .unwrap_or_default();
+    let (target_key, series_title) = series_identity(&folder, &relative, &parsed_title);
+    let rows: Vec<(i64, String, String, String)> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT mi.id, lf.path, fi.relative_path, COALESCE(mi.parsed_title, '')
+                 FROM media_items mi
+                 JOIN file_identities fi ON fi.media_item_id = mi.id
+                 JOIN library_folders lf ON lf.id = mi.library_folder_id",
+            )
+            .map_err(|e| e.to_string())?;
+        let mapped = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .map_err(|e| e.to_string())?;
+        mapped.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+    };
+    let mut ids = Vec::new();
+    for (id, row_folder, row_relative, row_title) in rows {
+        let (key, _) = series_identity(&row_folder, &row_relative, &row_title);
+        if key == target_key {
+            ids.push(id);
+        }
+    }
+    let title = if series_title.is_empty() || series_title == "Unknown" {
+        display
+    } else {
+        series_title
+    };
+    Ok((ids, title, kind))
+}
+
+fn delete_media_items_orphan_shows(conn: &Connection, ids: &[i64]) -> Result<u64, String> {
+    let mut removed = 0u64;
+    for id in ids {
+        removed += conn
+            .execute("DELETE FROM media_items WHERE id = ?1", params![id])
+            .map_err(|e| e.to_string())? as u64;
+    }
+    conn.execute(
+        "DELETE FROM shows WHERE id NOT IN (SELECT show_id FROM media_items WHERE show_id IS NOT NULL)",
+        [],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(removed)
+}
+
+/// Removes one movie or every episode of one series from the library database.
+/// Files on disk are never touched. This is deliberately separate from the
+/// single-item Remove from Library action so a whole show can be dropped in one
+/// confirmed step.
+pub(crate) fn remove_title(
+    conn: &mut Connection,
+    media_item_id: i64,
+) -> Result<TitleRemoveReport, String> {
+    let (kind, folder, relative, display) = title_identity(conn, media_item_id)?;
+    if kind == "movie" {
+        let changed = remove_item(conn, media_item_id)?;
+        if !changed {
+            return Err("This title is no longer in the library.".to_string());
+        }
+        let _ = conn.execute(
+            "DELETE FROM shows WHERE id NOT IN (SELECT show_id FROM media_items WHERE show_id IS NOT NULL)",
+            [],
+        );
+        return Ok(TitleRemoveReport {
+            kind: "movie".to_string(),
+            title: display,
+            removed_items: 1,
+        });
+    }
+    let (ids, title, _) = series_member_ids(conn, media_item_id)?;
+    if ids.is_empty() {
+        return Err("This title is no longer in the library.".to_string());
+    }
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let removed = delete_media_items_orphan_shows(&tx, &ids)?;
+    let (key, _) = series_identity(&folder, &relative, "");
+    let _ = tx.execute(
+        "DELETE FROM autofind_state WHERE series_key = ?1",
+        params![key],
+    );
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(TitleRemoveReport {
+        kind: "series".to_string(),
+        title,
+        removed_items: removed,
+    })
+}
+
+/// Removes every library item sharing the series identity of the given item,
+/// even when the item itself is a movie. Files on disk are untouched.
+pub(crate) fn remove_series(
+    conn: &mut Connection,
+    media_item_id: i64,
+) -> Result<TitleRemoveReport, String> {
+    let (ids, title, _) = series_member_ids(conn, media_item_id)?;
+    if ids.is_empty() {
+        return Err("This title is no longer in the library.".to_string());
+    }
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let removed = delete_media_items_orphan_shows(&tx, &ids)?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(TitleRemoveReport {
+        kind: "series".to_string(),
+        title,
+        removed_items: removed,
+    })
+}
+
 fn set_item_ignored(conn: &Connection, media_item_id: i64, ignored: bool) -> Result<bool, String> {
     let changed = conn
         .execute(
@@ -1796,8 +2213,19 @@ fn check_item(conn: &Connection, media_item_id: i64) -> Result<CheckResult, Stri
     let Some((folder, absolute)) = item_folder_and_path(conn, media_item_id)? else {
         return Err("This title is no longer in the library.".to_string());
     };
+    let folder_id: Option<i64> = conn
+        .query_row(
+            "SELECT library_folder_id FROM media_items WHERE id = ?1",
+            params![media_item_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
     let folder_status = classify_folder(&folder);
     if folder_status != FOLDER_AVAILABLE {
+        if let Some(fid) = folder_id {
+            let _ = set_folder_status(conn, fid, folder_status);
+        }
         return Ok(CheckResult {
             status: folder_status.to_string(),
             message: status_message(folder_status, &folder),
@@ -1805,6 +2233,9 @@ fn check_item(conn: &Connection, media_item_id: i64) -> Result<CheckResult, Stri
     }
     let exists = absolute.starts_with("content://") || Path::new(&absolute).is_file();
     if exists {
+        if let Some(fid) = folder_id {
+            let _ = set_folder_status(conn, fid, FOLDER_AVAILABLE);
+        }
         conn.execute(
             "UPDATE file_identities
              SET missing = 0, missing_ignored = 0, last_seen_at = datetime('now')
@@ -1857,6 +2288,9 @@ fn locate_item(conn: &Connection, media_item_id: i64, new_path: &str) -> Result<
         return Err(format!("Not a file: {raw}"));
     }
     let clean = clean_string(&canonical.display().to_string());
+    if !is_video_file(&clean) {
+        return Err(format!("Not a video file: {raw}"));
+    }
     let meta = std::fs::metadata(&canonical).map_err(|e| e.to_string())?;
     let size = meta.len() as i64;
     let mtime = meta
@@ -1967,9 +2401,7 @@ fn relocate_folder(
     }
     let tx = conn.transaction().map_err(|e| e.to_string())?;
     tx.execute(
-        "UPDATE library_folders
-         SET path = ?1, last_status = 'available', last_checked_at = datetime('now')
-         WHERE id = ?2",
+        "UPDATE library_folders SET path = ?1 WHERE id = ?2",
         params![new_clean, folder_id],
     )
     .map_err(|e| e.to_string())?;
@@ -2090,6 +2522,30 @@ pub fn library_item_remove(
         .lock()
         .map_err(|_| "database lock was poisoned".to_string())?;
     remove_item(&conn, media_item_id)
+}
+
+#[tauri::command]
+pub fn library_title_remove(
+    state: tauri::State<'_, crate::storage::Database>,
+    media_item_id: i64,
+) -> Result<TitleRemoveReport, String> {
+    let mut conn = state
+        .conn
+        .lock()
+        .map_err(|_| "database lock was poisoned".to_string())?;
+    remove_title(&mut conn, media_item_id)
+}
+
+#[tauri::command]
+pub fn library_series_remove(
+    state: tauri::State<'_, crate::storage::Database>,
+    media_item_id: i64,
+) -> Result<TitleRemoveReport, String> {
+    let mut conn = state
+        .conn
+        .lock()
+        .map_err(|_| "database lock was poisoned".to_string())?;
+    remove_series(&mut conn, media_item_id)
 }
 
 #[tauri::command]

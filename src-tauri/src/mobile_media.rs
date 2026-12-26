@@ -97,3 +97,23 @@ pub async fn media_share_file(app: AppHandle, path: String) -> Result<(), String
     call(app, "share", json!({ "path": path })).await?;
     Ok(())
 }
+
+/// VLC-style device folder browser: lists the immediate sub-folders and video
+/// files inside a granted SAF folder (`uri` is the tree URI, `doc_id` selects
+/// a sub-folder; empty means the root of the tree).
+#[tauri::command]
+pub async fn media_browse_folder(
+    app: AppHandle,
+    uri: String,
+    doc_id: Option<String>,
+) -> Result<Value, String> {
+    if uri.trim().is_empty() {
+        return Err("No folder was given.".to_string());
+    }
+    call(
+        app,
+        "browseFolder",
+        json!({ "uri": uri, "docId": doc_id.unwrap_or_default() }),
+    )
+    .await
+}

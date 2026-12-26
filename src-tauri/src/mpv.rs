@@ -15,7 +15,7 @@ use windows_sys::Win32::Foundation::{HWND, RECT};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, EnumChildWindows, GetClassNameW, GetParent,
     ShowWindow,
-    GetClientRect, LoadCursorW, MoveWindow, RegisterClassW, SetWindowPos, CS_OWNDC, HWND_TOP,
+    GetClientRect, LoadCursorW, MoveWindow, RegisterClassW, SetWindowPos, CS_OWNDC, HWND_BOTTOM,
     IDC_ARROW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, WS_CHILD, WS_CLIPSIBLINGS,
     SW_HIDE, WS_VISIBLE, WNDCLASSW,
 };
@@ -409,22 +409,25 @@ pub(crate) unsafe fn create_video_child_rect(
         ));
     }
 
-    // WebView2 is another child of the same window. Keep the video surface at
-    // the top of the z-order so clicking the HTML controls cannot bury it and
-    // leave a black rectangle with sound still playing.
+    // WebView2 is another child of the same window and hosts the React
+    // controls. Park the video surface at the bottom of the z-order so the
+    // transparent webview draws the controls above the picture.
     raise_video_child(child as isize);
 
     Ok(child as isize)
 }
 
-/// Puts the video surface above the webview without activating it.
+/// Puts the video surface at the bottom of the window's z-order without
+/// activating it. The Tauri window is transparent (`tauri.conf.json`), so the
+/// WebView2 child above it stays see-through wherever the page paints nothing
+/// and the native picture remains visible.
 pub(crate) unsafe fn raise_video_child(child: isize) {
     if child == 0 {
         return;
     }
     SetWindowPos(
         child as HWND,
-        HWND_TOP,
+        HWND_BOTTOM,
         0,
         0,
         0,

@@ -151,8 +151,7 @@ No telemetry. The TMDB key stays on the phone.
 - [x] Mobile player gestures: tap shows or hides the controls, double-tap
   seeks, vertical swipes change brightness and volume, horizontal swipes seek,
   with an on-screen HUD inside the player bar.
-- [x] Phone playback is landscape only. The player asks for landscape and the
-  system rotation lock is restored when leaving the player.
+- [x] Phone playback starts full screen at once (no fullscreen button). Orientation is portrait, landscape or auto, with a rotate button and a remembered choice; it never restarts playback. The screen lock blocks accidental touches.
 - [x] Auto-hiding controls while playing or full screen; controls come back
   on tap or pointer move.
 - [x] Black-screen and frozen-picture detection runs on the phone too: the
@@ -162,11 +161,7 @@ No telemetry. The TMDB key stays on the phone.
 - [ ] Try it on a phone: play, pause, seek, resume, tracks, subtitles, full
   screen, back button, next episode, progress saved, gestures, rotation,
   auto-hide and Fix video.
-- Note: no runtime storage permission is asked. Folder access comes from the
-  system picker grant. The MediaStore merge needs the video library permission
-  on Android 10+, which is not requested yet, so it may return nothing; the
-  picked-folder walk does not need it and is always tried first. Share and
-  Open With pass `content://` URIs and need no storage permission.
+- Note: on Android 10+ the scan asks for the video library permission (`READ_MEDIA_VIDEO` on 13+, `READ_EXTERNAL_STORAGE` below 13) before the MediaStore fallback. If the user says no, the picked-folder walk still runs and needs no permission. Share and Open With pass `content://` URIs and need no storage permission.
 
 ### M3 — Metadata and artwork (built, not yet tried on a phone)
 
@@ -181,6 +176,7 @@ No telemetry. The TMDB key stays on the phone.
 
 ### M4 — Mobile user interface (built, not yet tried on a phone)
 
+- [x] Mobile Library is a device folder browser (`MobileLibrary` in `src/App.tsx`, `media_browse_folder`): open a granted folder and walk into sub-folders, tap a video to play it, like a file manager. Add folder, Rescan, Remove (confirmed) and Pick folder again stay under the folder rows. The Home page still arranges the found videos and series.
 - [x] Phone shell in `src/mobile.tsx`: compact header with back, search and
   profile, and a five-item bottom bar (Home, Movies, TV shows, Library,
   Settings). The desktop rail, window buttons and drag areas do not render.
@@ -207,6 +203,6 @@ No telemetry. The TMDB key stays on the phone.
   `keystore.properties` is present (no `ANDROID_KEYSTORE_*` secrets yet). A
   debug-signed APK installs normally, but moving to a real release keystore
   later needs one reinstall because Android treats it as a different signer.
-- MediaStore is only a second source for folder scans. Without the runtime
-  video permission (not requested) it can return nothing; the SAF tree walk
+- MediaStore is only a second source for folder scans. The scan asks for the
+  video library permission on Android 10+; if it is refused, the SAF tree walk
   still runs and does not need that permission.

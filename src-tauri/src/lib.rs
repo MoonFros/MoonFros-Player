@@ -235,9 +235,21 @@ pub fn run() {
             #[cfg(mobile)]
             player::player_fullscreen,
             #[cfg(mobile)]
+            player::player_pick_subtitle,
+            #[cfg(mobile)]
             player::player_set_brightness,
             #[cfg(mobile)]
+            player::player_set_orientation,
+            #[cfg(mobile)]
+            player::player_orientation,
+            #[cfg(mobile)]
+            player::player_keep_awake,
+            #[cfg(mobile)]
+            player::player_set_screen_lock,
+            #[cfg(mobile)]
             mobile_media::media_pick_folder,
+            #[cfg(mobile)]
+            mobile_media::media_browse_folder,
             #[cfg(mobile)]
             mobile_media::media_take_external,
             #[cfg(mobile)]
@@ -271,6 +283,8 @@ pub fn run() {
             library::library_pending_accept,
             library::library_pending_dismiss,
             library::library_item_remove,
+            library::library_title_remove,
+            library::library_series_remove,
             library::library_item_ignore,
             library::library_item_check,
             library::library_item_locate,
@@ -294,6 +308,7 @@ pub fn run() {
             providers::metadata_apply,
             providers::metadata_apply_item,
             providers::metadata_clear_item,
+            providers::metadata_autofind,
             providers::offline_cache_all,
             details::metadata_enrich_batch,
             details::metadata_enrich_reset,

@@ -674,3 +674,41 @@ back door.
   video output once by itself, and then shows the Fix video hint. `player_fix_video`
   keeps the viewer's time, volume, speed and pause state, and the old output
   stays alive until the new one works.
+
+## D32 - 1.4.0: player overlay rebuild, phone folder library, auto-find, remove and status cleanup
+
+- **Version 1.4.0** in `package.json`, `package-lock.json`, `src-tauri/Cargo.toml`,
+  `Cargo.lock` and `tauri.conf.json`. Android takes `versionName` and
+  `versionCode` (1004000) from the same config.
+- **One player component for both platforms (`src/player/`).** The native video
+  plane (libmpv child window on Windows, Media3 `PlayerView` on Android) sits
+  behind a transparent WebView. All controls are an overlay, so showing chrome,
+  menus, subtitles or gestures cannot resize or move the picture. Fullscreen is
+  a state of its own; pointer movement only reveals controls.
+- **PiP** takes the video's aspect ratio and fills the small window edge to edge.
+  Chrome is overlay only. Desktop window controls, PiP and shortcuts stay hidden
+  on Android.
+- **Android player** starts full screen with no fullscreen button. Orientation
+  (auto / portrait / landscape / locked) is a player setting and survives
+  rotation. Touch gestures are recognised in the page: single tap, double tap
+  seek, horizontal seek, vertical volume/brightness, long-press speed and a
+  screen lock.
+- **Android scan permission.** `@TauriPlugin` declares `READ_MEDIA_VIDEO`
+  (alias `videoLibrary`, 13+) and `READ_EXTERNAL_STORAGE` (alias
+  `externalStorage`, 10-12). `scanFolderWithPermission` asks once, then runs the
+  scan; a refusal still runs the SAF tree walk.
+- **Mobile Library is a folder browser.** `media_browse_folder` lists one SAF
+  folder level and `MobileLibrary` renders it with an Up button; Home keeps the
+  arranged rows. Desktop Library is unchanged.
+- **Auto-find metadata.** `metadata_autofind` groups unmatched titles, skips
+  titles that failed within 6 hours unless `force` is set, fills only empty
+  metadata, and emits `autofind-progress`. The shell runs one quiet pass at
+  start; Settings has the on-demand button.
+- **Remove movie / series** on the details pages uses
+  `library_title_remove` / `library_series_remove` with a second-click
+  confirmation. They delete database rows only; files stay on disk.
+- **Status lifecycle.** Folder status and missing-file notices are persisted
+  (`0011_library_health.sql`) so a real change is announced once across
+  restarts; resolved warnings disappear from the active list.
+- **Non-video files** are filtered in every scan path and `purge_non_video`
+  cleans older rows on overview and scan without touching files.

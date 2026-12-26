@@ -1217,6 +1217,224 @@ pub(crate) fn cache_offline(db_path: &std::path::Path) -> Result<OfflineReport, 
     Ok(report)
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct AutoFindItem {
+    pub title: String,
+    pub series_key: String,
+    pub ok: bool,
+    pub provider: Option<String>,
+    pub matched_title: Option<String>,
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AutoFindReport {
+    /// Titles with no metadata still left in the library after this run.
+    pub remaining: i64,
+    pub attempted: i64,
+    pub matched: i64,
+    pub failed: i64,
+    pub skipped: i64,
+    pub message: Option<String>,
+    pub results: Vec<AutoFindItem>,
+}
+
+/// Every distinct series/movie identity that still has no metadata.
+fn unmatched_groups(conn: &Connection) -> Result<Vec<(String, String, String)>, String> {
+    let rows: Vec<(String, String, String, String)> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT fi.absolute_path, lf.path, fi.relative_path,
+                        COALESCE(mi.title, mi.parsed_title, fi.relative_path)
+                 FROM media_items mi
+                 JOIN file_identities fi ON fi.media_item_id = mi.id AND fi.missing = 0
+                 JOIN library_folders lf ON lf.id = mi.library_folder_id
+                 LEFT JOIN item_metadata im ON im.media_item_id = mi.id
+                 WHERE mi.show_id IS NULL AND im.media_item_id IS NULL
+                 ORDER BY lf.path COLLATE NOCASE, fi.relative_path COLLATE NOCASE",
+            )
+            .map_err(|e| e.to_string())?;
+        let mapped = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .map_err(|e| e.to_string())?;
+        mapped.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+    };
+    let mut seen = HashSet::new();
+    let mut groups = Vec::new();
+    for (path, folder, relative, title) in rows {
+        let (key, series_title) = crate::library::series_identity(&folder, &relative, &title);
+        if seen.insert(key.clone()) {
+            groups.push((key, series_title, path));
+        }
+    }
+    Ok(groups)
+}
+
+/// A failed automatic match is retried after six hours (or immediately when
+/// the user runs Auto-find on demand).
+const AUTOFIND_RETRY_SQL: &str = "-6 hours";
+
+fn autofind_recently_failed(conn: &Connection, series_key: &str) -> bool {
+    conn.query_row(
+        "SELECT 1 FROM autofind_state
+         WHERE series_key = ?1 AND status = 'failed'
+           AND last_attempt_at > datetime('now', ?2)
+         LIMIT 1",
+        params![series_key, AUTOFIND_RETRY_SQL],
+        |_| Ok(()),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .is_some()
+}
+
+fn record_autofind(conn: &Connection, series_key: &str, status: &str, message: Option<&str>) {
+    let _ = conn.execute(
+        "INSERT INTO autofind_state (series_key, last_attempt_at, status, message)
+         VALUES (?1, datetime('now'), ?2, ?3)
+         ON CONFLICT(series_key) DO UPDATE SET
+             last_attempt_at = datetime('now'),
+             status = excluded.status,
+             message = excluded.message",
+        params![series_key, status, message],
+    );
+}
+
+/// Automatic matching for every movie/series without metadata. Groups are
+/// attempted once each, failures are remembered so background runs do not
+/// hammer the providers, and `force` retries failures immediately (the
+/// on-demand Auto-find action). Existing anime matching needs no key; other
+/// titles use the saved TMDB key. Files and already saved metadata are never
+/// modified on failure.
+pub(crate) fn autofind_metadata(
+    conn: &mut Connection,
+    limit: usize,
+    force: bool,
+    on_progress: &mut dyn FnMut(&AutoFindItem, usize, usize),
+) -> Result<AutoFindReport, String> {
+    let tmdb_key_set = get_setting(conn, SETTING_TMDB_KEY)?
+        .map(|k| !k.trim().is_empty())
+        .unwrap_or(false);
+    let groups = unmatched_groups(conn)?;
+    let total_unmatched = groups.len();
+    let mut candidates: Vec<(String, String, String, bool)> = Vec::new();
+    let mut skipped = 0i64;
+    let mut needs_key = false;
+    for (key, series_title, path) in groups {
+        let parsed = moonfros_core::parse_path(&path);
+        let is_anime = parsed.is_anime || parsed.is_ova;
+        if !is_anime && !tmdb_key_set {
+            skipped += 1;
+            needs_key = true;
+            continue;
+        }
+        if !force && autofind_recently_failed(conn, &key) {
+            skipped += 1;
+            continue;
+        }
+        candidates.push((key, series_title, path, is_anime));
+    }
+    let planned = candidates.len().min(limit);
+    let mut report = AutoFindReport {
+        remaining: 0,
+        attempted: 0,
+        matched: 0,
+        failed: 0,
+        skipped,
+        message: None,
+        results: Vec::new(),
+    };
+    for (index, (key, series_title, path, _is_anime)) in candidates.into_iter().take(limit).enumerate() {
+        let outcome = fetch(conn, &path);
+        let item = match outcome {
+            Ok(result) => {
+                report.matched += 1;
+                record_autofind(conn, &key, "matched", None);
+                AutoFindItem {
+                    title: series_title,
+                    series_key: key,
+                    ok: true,
+                    provider: Some(result.provider.clone()),
+                    matched_title: Some(result.title.clone()),
+                    message: None,
+                }
+            }
+            Err(e) => {
+                report.failed += 1;
+                record_autofind(conn, &key, "failed", Some(&e));
+                AutoFindItem {
+                    title: series_title,
+                    series_key: key,
+                    ok: false,
+                    provider: None,
+                    matched_title: None,
+                    message: Some(e),
+                }
+            }
+        };
+        report.attempted += 1;
+        on_progress(&item, index + 1, planned);
+        report.results.push(item);
+    }
+    report.remaining = unmatched_groups(conn)?.len() as i64;
+    if report.attempted == 0 {
+        report.message = Some(if total_unmatched == 0 && !needs_key {
+            "Every title already has metadata.".to_string()
+        } else if needs_key {
+            "Add a TMDB API key in Settings to match movies and live-action series automatically. Anime still matches with AniList.".to_string()
+        } else {
+            "No titles are ready to match right now. Use Auto-find on demand to retry recent failures.".to_string()
+        });
+    } else if needs_key {
+        report.message = Some(
+            "Some titles were skipped: add a TMDB API key in Settings for movies and live-action series."
+                .to_string(),
+        );
+    }
+    Ok(report)
+}
+
+/// Matches movies and series that have no metadata yet. The app calls this in
+/// small background batches, and the Auto-find button calls it with `force`.
+#[tauri::command]
+pub async fn metadata_autofind(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, crate::storage::Database>,
+    limit: Option<u32>,
+    force: Option<bool>,
+) -> Result<AutoFindReport, String> {
+    let db_path = state.path.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        use tauri::Emitter;
+        let mut conn = moonfros_core::db::open(&db_path).map_err(|e| e.to_string())?;
+        let mut on_progress = |item: &AutoFindItem, done: usize, total: usize| {
+            let _ = app.emit(
+                "autofind-progress",
+                serde_json::json!({
+                    "title": item.title,
+                    "done": done,
+                    "total": total,
+                    "ok": item.ok,
+                    "message": item.message,
+                }),
+            );
+        };
+        let report = autofind_metadata(
+            &mut conn,
+            limit.unwrap_or(12).clamp(1, 100) as usize,
+            force.unwrap_or(false),
+            &mut on_progress,
+        )?;
+        if report.matched > 0 {
+            let _ = app.emit("library-changed", ());
+        }
+        Ok(report)
+    })
+    .await
+    .map_err(|e| format!("auto-find task failed: {e}"))?
+}
+
 #[tauri::command]
 pub async fn offline_cache_all(
     state: tauri::State<'_, crate::storage::Database>,

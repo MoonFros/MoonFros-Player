@@ -1,30 +1,41 @@
 package studio.tentuitive.moonfros
 
+import android.Manifest
 import android.app.Activity
 import android.content.ClipData
 import android.content.ContentUris
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
+import android.content.pm.PackageManager
+import android.content.res.Configuration
+import android.graphics.Color
+import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.util.AttributeSet
 import android.view.LayoutInflater
 import android.view.MotionEvent
+import android.view.TextureView
+import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.webkit.MimeTypeMap
 import android.widget.FrameLayout
 import androidx.activity.result.ActivityResult
 import androidx.annotation.OptIn
 import androidx.annotation.RequiresApi
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.ActivityCompat
 import androidx.core.content.FileProvider
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import java.io.File
+import java.io.FileOutputStream
 import java.util.Locale
 import androidx.media3.common.C
 import androidx.media3.common.Format
@@ -35,11 +46,16 @@ import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.DecoderReuseEvaluation
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.ui.AspectRatioFrameLayout
+import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
 import app.tauri.annotation.ActivityCallback
 import app.tauri.annotation.Command
+import app.tauri.annotation.Permission
+import app.tauri.annotation.PermissionCallback
 import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSArray
@@ -64,7 +80,12 @@ class PassThroughPlayerView @JvmOverloads constructor(
 }
 
 @OptIn(UnstableApi::class)
-@TauriPlugin
+@TauriPlugin(
+  permissions = [
+    Permission(strings = [Manifest.permission.READ_MEDIA_VIDEO], alias = "videoLibrary"),
+    Permission(strings = [Manifest.permission.READ_EXTERNAL_STORAGE], alias = "externalStorage")
+  ]
+)
 class MediaPlugin(private val host: Activity) : Plugin(host) {
 
   private var player: ExoPlayer? = null
@@ -75,6 +96,10 @@ class MediaPlugin(private val host: Activity) : Plugin(host) {
   private var muted: Boolean = false
   private var subSize: Double = 55.0
   private var subPos: Double = 90.0
+  private var subColor: Int = Color.WHITE
+  private var subOutline: Int = Color.BLACK
+  private var subBackground: Int = Color.TRANSPARENT
+  private var subBold: Boolean = false
   private var fullscreen: Boolean = false
   private var aspectMode: String = "fit"
   private var screenBrightness: Double = 100.0
@@ -85,6 +110,22 @@ class MediaPlugin(private val host: Activity) : Plugin(host) {
   private var rectY: Double = 0.0
   private var rectW: Double = 0.0
   private var rectH: Double = 0.0
+  // Live playback telemetry for the info panel (Media3 analytics).
+  private var currentUri: Uri? = null
+  private var externalSubs: MutableList<MediaItem.SubtitleConfiguration> = mutableListOf()
+  private var orientationMode: String = "auto"
+  private var keepAwake: Boolean = true
+  private var screenLocked: Boolean = false
+  private var videoDecoder: String = ""
+  private var audioDecoder: String = ""
+  private var droppedFrames: Int = 0
+  private var bufferedSec: Double = 0.0
+  private var fpsValue: Double = 0.0
+  private var videoBitrate: Long = 0L
+  private var audioBitrate: Long = 0L
+  private var channelsValue: Int = 0
+  private var aspectZoom: Double = 1.0
+  private var previousOrientation: Int = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
 
   init {
     current = this
@@ -99,7 +140,7 @@ class MediaPlugin(private val host: Activity) : Plugin(host) {
       val action = args.getString("action")
       when (action) {
         "pickFolder" -> pickFolder(invoke)
-        "scanFolder" -> scanFolder(invoke, args)
+        "scanFolder" -> scanFolderWithPermission(invoke, args)
         "open" -> ui(invoke) {
           openInternal(
             args.getString("path"),
@@ -164,10 +205,18 @@ class MediaPlugin(private val host: Activity) : Plugin(host) {
         }
         "setAspect" -> ui(invoke) {
           val mode = args.getString("mode").lowercase()
-          if (mode == "fit" || mode == "fill" || mode == "original" || mode == "stretch") {
+          if (mode == "fit" || mode == "fill" || mode == "original" || mode == "stretch" ||
+            mode == "auto" || mode == "zoom"
+          ) {
             aspectMode = mode
             layoutForAspect()
           }
+          statusObject()
+        }
+        "setAspectZoom" -> ui(invoke) {
+          val zoom = args.optDouble("zoom", 1.0).coerceIn(1.0, 4.0)
+          aspectZoom = zoom
+          layoutForAspect()
           statusObject()
         }
         // Vertical swipe on the left side of the video adjusts screen brightness.
@@ -182,11 +231,17 @@ class MediaPlugin(private val host: Activity) : Plugin(host) {
           if (p != null) {
             val at = p.currentPosition
             val path = currentPath
-            releasePlayer(false)
-            openInternal(path, rectX, rectY, rectW, rectH)
+            val wasPlaying = p.playWhenReady
+            val width = rectW
+            val height = rectH
+            val left = rectX
+            val top = rectY
+            // openInternal releases the old pipeline itself and keeps the
+            // external subtitle list because the file is the same.
+            openInternal(path, left, top, width, height)
             player?.let { fresh ->
               if (at > 0) fresh.seekTo(at)
-              fresh.playWhenReady = true
+              fresh.playWhenReady = wasPlaying
             }
           }
           statusObject()
@@ -206,8 +261,41 @@ class MediaPlugin(private val host: Activity) : Plugin(host) {
         "subtitleStyle" -> ui(invoke) {
           if (!args.isNull("size")) subSize = args.optDouble("size", subSize).coerceIn(20.0, 120.0)
           if (!args.isNull("position")) subPos = args.optDouble("position", subPos).coerceIn(0.0, 100.0)
+          if (!args.isNull("color")) parseColor(args.getString("color"))?.let { subColor = it }
+          if (!args.isNull("outline")) parseColor(args.getString("outline"))?.let { subOutline = it }
+          if (!args.isNull("background")) parseColor(args.getString("background"))?.let { subBackground = it }
+          if (!args.isNull("bold")) subBold = args.getBoolean("bold")
           applySubtitleStyle()
           statusObject()
+        }
+        "addSubtitle" -> ui(invoke) {
+          val subPath = args.getString("path")
+          if (subPath.isNotEmpty()) addExternalSubtitle(subPath)
+          statusObject()
+        }
+        "pickSubtitle" -> pickSubtitle(invoke)
+        "screenshot" -> host.runOnUiThread {
+          try {
+            val out = JSObject()
+            out.put("path", takeScreenshot())
+            invoke.resolve(out)
+          } catch (e: Throwable) {
+            invoke.reject(e.message ?: "Could not save a screenshot.")
+          }
+        }
+        "orientation" -> ui(invoke) {
+          val mode = args.getString("mode")
+          if (mode.isNotEmpty()) setOrientation(mode)
+          orientationObject()
+        }
+        "keepAwake" -> ui(invoke) {
+          keepAwake = args.getBoolean("on")
+          applyKeepAwake()
+          JSObject()
+        }
+        "screenLock" -> ui(invoke) {
+          screenLocked = args.getBoolean("on")
+          JSObject()
         }
         "reload" -> ui(invoke) {
           player?.let { p ->
@@ -224,6 +312,7 @@ class MediaPlugin(private val host: Activity) : Plugin(host) {
           applyFullscreen(fullscreen)
           statusObject()
         }
+        "browseFolder" -> browseFolder(invoke, args)
         "mediaInfo" -> uiText(invoke) { mediaInfoText() }
         // Open an https link (release page / APK download) in the browser.
         "openUrl" -> {
@@ -330,9 +419,213 @@ class MediaPlugin(private val host: Activity) : Plugin(host) {
   // Folder scan
   // -------------------------------------------------------------------------
 
+  private fun parseColor(raw: String): Int? {
+    val text = raw.trim()
+    if (text.isEmpty()) return null
+    return try {
+      if (text.startsWith("#")) Color.parseColor(text) else Color.parseColor("#$text")
+    } catch (_: Throwable) {
+      null
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // External subtitles (Storage Access Framework picker)
+  // -------------------------------------------------------------------------
+
+  private fun pickSubtitle(invoke: Invoke) {
+    host.runOnUiThread {
+      try {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+          addCategory(Intent.CATEGORY_OPENABLE)
+          type = "*/*"
+          putExtra(
+            Intent.EXTRA_MIME_TYPES,
+            arrayOf(
+              "application/x-subrip", "text/plain", "text/vtt", "application/ttml+xml",
+              "application/octet-stream", "application/x-subtitle", "text/*", "application/*"
+            )
+          )
+          addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+        }
+        startActivityForResult(invoke, intent, "pickSubtitleResult")
+      } catch (e: Throwable) {
+        invoke.reject(e.message ?: "Could not open the subtitle picker.")
+      }
+    }
+  }
+
+  @ActivityCallback
+  fun pickSubtitleResult(invoke: Invoke, result: ActivityResult) {
+    try {
+      if (result.resultCode != Activity.RESULT_OK) {
+        invoke.resolve(JSObject())
+        return
+      }
+      val uri = result.data?.data
+      if (uri == null) {
+        invoke.reject("The subtitle picker returned no file.")
+        return
+      }
+      try {
+        host.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+      } catch (_: Throwable) {
+      }
+      val out = JSObject()
+      out.put("uri", uri.toString())
+      invoke.resolve(out)
+    } catch (e: Throwable) {
+      invoke.reject(e.message ?: "Could not use the picked subtitle.")
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // VLC-style device folder browser inside a granted folder (SAF tree)
+  // -------------------------------------------------------------------------
+
+  private fun browseFolder(invoke: Invoke, args: JSObject) {
+    val tree = args.getString("uri")
+    val docId = args.getString("docId")
+    if (tree.isEmpty()) {
+      invoke.reject("No folder was given.")
+      return
+    }
+    Thread {
+      try {
+        val treeUri = Uri.parse(tree)
+        val resolver = host.contentResolver
+        val rootId = DocumentsContract.getTreeDocumentId(treeUri)
+        val currentId = docId.ifEmpty { rootId }
+        val isRoot = currentId == rootId
+        var folderName = ""
+        // Query the folder itself for its display name (best effort).
+        try {
+          val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, currentId)
+          resolver.query(
+            docUri,
+            arrayOf(
+              DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+              DocumentsContract.Document.COLUMN_MIME_TYPE
+            ),
+            null, null, null
+          )?.use { c ->
+            if (c.moveToFirst()) {
+              folderName = c.getString(0) ?: ""
+              val mime = c.getString(1) ?: ""
+              if (mime.isNotEmpty() && mime != DocumentsContract.Document.MIME_TYPE_DIR) {
+                throw IllegalArgumentException("This item is not a folder.")
+              }
+            }
+          }
+        } catch (e: SecurityException) {
+          throw e
+        } catch (_: Throwable) {
+        }
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, currentId)
+        val projection = arrayOf(
+          DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+          DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+          DocumentsContract.Document.COLUMN_MIME_TYPE,
+          DocumentsContract.Document.COLUMN_SIZE,
+          DocumentsContract.Document.COLUMN_LAST_MODIFIED
+        )
+        val folders = ArrayList<Pair<String, JSObject>>()
+        val videos = ArrayList<Pair<String, JSObject>>()
+        val c = resolver.query(childrenUri, projection, null, null, null)
+          ?: throw IllegalStateException("The folder provider returned no listing.")
+        c.use { cursor ->
+          while (cursor.moveToNext()) {
+            val id = cursor.getString(0) ?: continue
+            val name = cursor.getString(1) ?: continue
+            val mime = cursor.getString(2) ?: ""
+            if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+              val f = JSObject()
+              f.put("docId", id)
+              f.put("name", name)
+              folders.add(name.lowercase(Locale.ROOT) to f)
+            } else if (mime.startsWith("video/") || isVideoName(name)) {
+              val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, id)
+              val v = JSObject()
+              v.put("uri", docUri.toString())
+              v.put("name", name)
+              v.put("docId", id)
+              v.put("size", if (cursor.isNull(3)) 0L else cursor.getLong(3))
+              v.put("mtime", if (cursor.isNull(4)) 0L else cursor.getLong(4) / 1000L)
+              videos.add(name.lowercase(Locale.ROOT) to v)
+            }
+          }
+        }
+        folders.sortBy { it.first }
+        videos.sortBy { it.first }
+        val out = JSObject()
+        out.put("uri", tree)
+        out.put("docId", currentId)
+        out.put("rootId", rootId)
+        out.put("isRoot", isRoot)
+        if (folderName.isNotEmpty()) out.put("name", folderName)
+        val folderArr = JSArray()
+        for ((_, f) in folders) folderArr.put(f)
+        val videoArr = JSArray()
+        for ((_, v) in videos) videoArr.put(v)
+        out.put("folders", folderArr)
+        out.put("videos", videoArr)
+        invoke.resolve(out)
+      } catch (e: SecurityException) {
+        invoke.reject(
+          "Folder access was revoked or is restricted. Pick the folder again to restore access."
+        )
+      } catch (e: Throwable) {
+        invoke.reject(e.message ?: "Could not open this folder.")
+      }
+    }.start()
+  }
+
   private data class TreeScan(val files: List<JSObject>, val denied: Boolean, val error: String?)
 
-  private fun scanFolder(invoke: Invoke, args: JSObject) {
+  /** True when the app may read the shared video library, or the OS is old
+   *  enough that MediaStore needs no runtime permission. */
+  private fun hasVideoLibraryPermission(): Boolean {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return true
+    val permission =
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) Manifest.permission.READ_MEDIA_VIDEO
+      else Manifest.permission.READ_EXTERNAL_STORAGE
+    return ActivityCompat.checkSelfPermission(host, permission) == PackageManager.PERMISSION_GRANTED
+  }
+
+  private var pendingScanArgs: JSObject? = null
+
+  /** Asks for the video library permission once on Android 10+, then scans.
+   *  A refused prompt is not an error: the picked-folder walk still runs. */
+  private fun scanFolderWithPermission(invoke: Invoke, args: JSObject) {
+    if (hasVideoLibraryPermission()) {
+      scanFolder(invoke, args, true)
+      return
+    }
+    host.runOnUiThread {
+      try {
+        if (pendingScanArgs != null) {
+          invoke.reject("A folder scan is already waiting for the video permission.")
+          return@runOnUiThread
+        }
+        pendingScanArgs = args
+        val alias =
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) "videoLibrary" else "externalStorage"
+        requestPermissionForAlias(alias, invoke, "videoPermissionResult")
+      } catch (e: Throwable) {
+        pendingScanArgs = null
+        scanFolder(invoke, args, false)
+      }
+    }
+  }
+
+  @PermissionCallback
+  private fun videoPermissionResult(invoke: Invoke) {
+    val args = pendingScanArgs ?: JSObject()
+    pendingScanArgs = null
+    scanFolder(invoke, args, hasVideoLibraryPermission())
+  }
+
+  private fun scanFolder(invoke: Invoke, args: JSObject, mediaStoreAllowed: Boolean) {
     val tree = args.getString("uri")
     if (tree.isEmpty()) {
       invoke.reject("No folder was given.")
@@ -360,7 +653,7 @@ class MediaPlugin(private val host: Activity) : Plugin(host) {
         // Shared storage is a second source: on Android 10+ MediaStore can
         // still list videos inside a folder whose SAF grant is restricted or
         // was revoked. Errors here never hide a successful SAF scan.
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && mediaStoreAllowed) {
           try {
             for (f in scanMediaStore(treeUri)) {
               val key = dedupeKey(f)
@@ -653,23 +946,40 @@ class MediaPlugin(private val host: Activity) : Plugin(host) {
   private fun secondsToMs(seconds: Double): Long = (seconds * 1000.0).toLong()
 
   private fun openInternal(path: String, x: Double, y: Double, w: Double, h: Double) {
+    val sameFile = path.isNotEmpty() && path == currentPath
+    // Remember how the app was oriented before playback so closing the player
+    // restores the previous policy instead of a hard-coded one.
+    if (player == null) {
+      previousOrientation = try {
+        host.requestedOrientation
+      } catch (_: Throwable) {
+        ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+      }
+    }
     releasePlayer(false)
     if (path.isEmpty()) return
     val uri = Uri.parse(path)
+    currentUri = uri
     currentPath = path
     currentName = displayNameFor(uri)
+    if (!sameFile) externalSubs = mutableListOf()
     rectX = x
     rectY = y
     rectW = w
     rectH = h
     videoWidth = 0
     videoHeight = 0
-    // Videos play in landscape; the rest of the app goes back to the device
-    // default when the player closes.
-    try {
-      host.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-    } catch (_: Throwable) {
-    }
+    droppedFrames = 0
+    videoDecoder = ""
+    audioDecoder = ""
+    bufferedSec = 0.0
+    fpsValue = 0.0
+    videoBitrate = 0L
+    audioBitrate = 0L
+    channelsValue = 0
+    // Orientation is chosen by the in-app preference through `orientation`;
+    // the activity handles configuration changes itself, so rotating never
+    // restarts playback or resets the position.
 
     val exo = ExoPlayer.Builder(host).build()
     try {
@@ -678,11 +988,16 @@ class MediaPlugin(private val host: Activity) : Plugin(host) {
     }
     // mf_player_view.xml: no built-in controller, TextureView surface.
     val view = LayoutInflater.from(host).inflate(R.layout.mf_player_view, null) as PlayerView
-    view.keepScreenOn = true
+    view.keepScreenOn = keepAwake
     view.setFocusable(false)
     view.player = exo
     exo.volume = if (muted) 0f else (savedVolume / 100.0).toFloat()
-    exo.setMediaItem(MediaItem.fromUri(uri))
+    exo.setMediaItem(
+      MediaItem.Builder()
+        .setUri(uri)
+        .setSubtitleConfigurations(externalSubs)
+        .build()
+    )
     exo.playWhenReady = true
     exo.addListener(object : Player.Listener {
       override fun onVideoSizeChanged(videoSize: VideoSize) {
@@ -691,16 +1006,231 @@ class MediaPlugin(private val host: Activity) : Plugin(host) {
         layoutForAspect()
       }
     })
+    exo.addAnalyticsListener(object : AnalyticsListener {
+      override fun onDroppedVideoFrames(
+        eventTime: AnalyticsListener.EventTime,
+        droppedFramesCount: Int,
+        elapsedMs: Long
+      ) {
+        droppedFrames = droppedFramesCount
+      }
+
+      override fun onVideoDecoderInitialized(
+        eventTime: AnalyticsListener.EventTime,
+        decoderName: String,
+        initializedTimestampMs: Long,
+        initializationDurationMs: Long
+      ) {
+        videoDecoder = decoderName
+      }
+
+      override fun onAudioDecoderInitialized(
+        eventTime: AnalyticsListener.EventTime,
+        decoderName: String,
+        initializedTimestampMs: Long,
+        initializationDurationMs: Long
+      ) {
+        audioDecoder = decoderName
+      }
+
+      override fun onVideoInputFormatChanged(
+        eventTime: AnalyticsListener.EventTime,
+        format: Format,
+        decoderReuseEvaluation: DecoderReuseEvaluation?
+      ) {
+        fpsValue = if (format.frameRate > 0f) format.frameRate.toDouble() else fpsValue
+        if (format.bitrate > 0) videoBitrate = format.bitrate.toLong()
+        if (format.channelCount > 0) channelsValue = format.channelCount
+      }
+
+      override fun onAudioInputFormatChanged(
+        eventTime: AnalyticsListener.EventTime,
+        format: Format,
+        decoderReuseEvaluation: DecoderReuseEvaluation?
+      ) {
+        if (format.channelCount > 0) channelsValue = format.channelCount
+        if (format.bitrate > 0) audioBitrate = format.bitrate.toLong()
+      }
+    })
     exo.prepare()
 
     val content = host.findViewById<ViewGroup>(android.R.id.content)
     val lp = FrameLayout.LayoutParams(1, 1)
-    content.addView(view, lp)
+    // Index 0 puts the native video surface BEHIND the WebView. While the
+    // player is open MainActivity makes the WebView transparent and the page
+    // paints no background, so the React player draws its controls on top of
+    // the video (and touches always reach the page).
+    content.addView(view, 0, lp)
 
     player = exo
     playerView = view
-    layoutForAspect()
+    (host as? MainActivity)?.setPlayerUnderlay(true)
+    fullscreen = true
+    applyFullscreen(true)
+    applyKeepAwake()
     applySubtitleStyle()
+    layoutForAspect()
+  }
+
+  /** Saves the current video frame as a PNG in the app's Pictures folder. */
+  private fun takeScreenshot(): String {
+    val view = playerView ?: throw IllegalStateException("No video is open.")
+    val surface = view.videoSurfaceView as? TextureView
+      ?: throw IllegalStateException("The video surface is not ready for a screenshot yet.")
+    val bitmap = surface.bitmap
+      ?: throw IllegalStateException("The video frame is not ready yet. Try again in a moment.")
+    val dir = host.getExternalFilesDir(Environment.DIRECTORY_PICTURES)
+      ?: File(host.cacheDir, "screenshots").apply { mkdirs() }
+    val safeName = currentName
+      .substringBeforeLast('.')
+      .replace(Regex("[^A-Za-z0-9._ -]"), "_")
+      .ifEmpty { "video" }
+    val file = File(dir, "${safeName}_${System.currentTimeMillis()}.png")
+    try {
+      FileOutputStream(file).use { out ->
+        bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, out)
+      }
+    } finally {
+      bitmap.recycle()
+    }
+    return file.absolutePath
+  }
+
+  /** Applies an orientation policy: auto, portrait, landscape or locked. */
+  private fun setOrientation(rawMode: String) {
+    val mode = rawMode.lowercase(Locale.ROOT)
+    val requested = when (mode) {
+      "portrait" -> {
+        orientationMode = "portrait"
+        ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+      }
+      "landscape" -> {
+        orientationMode = "landscape"
+        ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+      }
+      "locked", "lock" -> {
+        orientationMode = "locked"
+        ActivityInfo.SCREEN_ORIENTATION_LOCKED
+      }
+      "auto", "sensor" -> {
+        orientationMode = "auto"
+        ActivityInfo.SCREEN_ORIENTATION_SENSOR
+      }
+      "unspecified" -> {
+        orientationMode = "auto"
+        ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+      }
+      else -> return
+    }
+    try {
+      if (host.requestedOrientation != requested) host.requestedOrientation = requested
+    } catch (_: Throwable) {
+    }
+  }
+
+  @Suppress("DEPRECATION")
+  private fun orientationObject(): JSObject {
+    val out = JSObject()
+    val landscape = host.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+    var rotation = 0
+    try {
+      rotation = when (host.windowManager.defaultDisplay.rotation) {
+        android.view.Surface.ROTATION_90 -> 90
+        android.view.Surface.ROTATION_180 -> 180
+        android.view.Surface.ROTATION_270 -> 270
+        else -> 0
+      }
+    } catch (_: Throwable) {
+    }
+    out.put("orientation", if (landscape) "landscape" else "portrait")
+    out.put("rotation", rotation)
+    out.put("mode", orientationMode)
+    out.put("locked", screenLocked)
+    out.put("locked_orientation", screenLocked)
+    return out
+  }
+
+  private fun applyKeepAwake() {
+    try {
+      if (keepAwake) {
+        host.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+      } else {
+        host.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+      }
+    } catch (_: Throwable) {
+    }
+    try {
+      playerView?.keepScreenOn = keepAwake
+    } catch (_: Throwable) {
+    }
+  }
+
+  private fun subtitleMime(name: String): String {
+    val ext = name.substringAfterLast('.', "").lowercase(Locale.ROOT)
+    return when (ext) {
+      "vtt" -> "text/vtt"
+      "ass", "ssa" -> "text/x-ssa"
+      "ttml", "xml", "dfxp" -> "application/ttml+xml"
+      else -> "application/x-subrip"
+    }
+  }
+
+  private fun subtitleLanguage(name: String): String {
+    val base = name.substringBeforeLast('.').lowercase(Locale.ROOT)
+    val known = mapOf(
+      "en" to "en", "eng" to "en", "english" to "en",
+      "es" to "es", "spa" to "es", "spanish" to "es",
+      "fr" to "fr", "fre" to "fr", "fra" to "fr", "french" to "fr",
+      "de" to "de", "ger" to "de", "deu" to "de", "german" to "de",
+      "it" to "it", "ita" to "it", "italian" to "it",
+      "pt" to "pt", "por" to "pt", "portuguese" to "pt",
+      "ru" to "ru", "rus" to "ru", "russian" to "ru",
+      "ja" to "ja", "jpn" to "ja", "japanese" to "ja",
+      "ko" to "ko", "kor" to "ko", "korean" to "ko",
+      "zh" to "zh", "chi" to "zh", "zho" to "zh", "chinese" to "zh",
+      "ar" to "ar", "ara" to "ar", "arabic" to "ar",
+      "hi" to "hi", "hin" to "hi", "hindi" to "hi",
+      "nl" to "nl", "dut" to "nl", "nld" to "nl", "dutch" to "nl",
+      "pl" to "pl", "pol" to "pl", "polish" to "pl",
+      "tr" to "tr", "tur" to "tr", "turkish" to "tr",
+      "sv" to "sv", "swe" to "sv", "swedish" to "sv",
+      "id" to "id", "ind" to "id", "indonesian" to "id",
+      "vi" to "vi", "vie" to "vi", "vietnamese" to "vi",
+      "th" to "th", "tha" to "th", "thai" to "th"
+    )
+    val tokens = base.split(Regex("[^a-z]+")).filter { it.isNotEmpty() }
+    for (token in tokens.reversed()) {
+      known[token]?.let { return it }
+    }
+    return ""
+  }
+
+  /**
+   * Loads an outside subtitle (SAF content URI or file path) next to the
+   * current video. The same file keeps playing at the same position; the new
+   * track is selected automatically.
+   */
+  private fun addExternalSubtitle(path: String) {
+    val exo = player ?: throw IllegalStateException("No video is open.")
+    val base = currentUri ?: throw IllegalStateException("No video is open.")
+    val uri = if (path.contains("://")) Uri.parse(path) else Uri.fromFile(File(path))
+    val name = displayNameFor(uri).substringAfterLast('/').substringAfterLast('\\')
+    val label = if (name.isNotEmpty()) name else "External subtitle"
+    val sub = MediaItem.SubtitleConfiguration.Builder(uri)
+      .setMimeType(subtitleMime(label))
+      .setLanguage(subtitleLanguage(label))
+      .setLabel(label)
+      .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
+      .build()
+    externalSubs.add(sub)
+    val at = exo.currentPosition.coerceAtLeast(0L)
+    val wasPlaying = exo.playWhenReady
+    exo.setMediaItem(
+      MediaItem.Builder().setUri(base).setSubtitleConfigurations(externalSubs).build(),
+      at
+    )
+    exo.playWhenReady = wasPlaying
+    exo.prepare()
   }
 
   private fun updateRect(x: Double, y: Double, w: Double, h: Double) {
@@ -727,7 +1257,7 @@ class MediaPlugin(private val host: Activity) : Plugin(host) {
     var left = (rectX * density).toInt()
     var top = (rectY * density).toInt()
     val mode = when (aspectMode) {
-      "fill" -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+      "fill", "zoom" -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
       "stretch" -> AspectRatioFrameLayout.RESIZE_MODE_FILL
       "original" -> AspectRatioFrameLayout.RESIZE_MODE_FIT
       else -> AspectRatioFrameLayout.RESIZE_MODE_FIT
@@ -775,11 +1305,17 @@ class MediaPlugin(private val host: Activity) : Plugin(host) {
     }
     currentPath = ""
     currentName = ""
+    currentUri = null
+    screenLocked = false
+    (host as? MainActivity)?.setPlayerUnderlay(false)
     if (restoreOrientation) {
+      fullscreen = false
+      applyFullscreen(false)
       try {
-        host.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        host.requestedOrientation = previousOrientation
       } catch (_: Throwable) {
       }
+      previousOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
       screenBrightness = 100.0
       try {
         val attrs = host.window.attributes
@@ -812,6 +1348,17 @@ class MediaPlugin(private val host: Activity) : Plugin(host) {
       subtitles.setFractionalTextSize((0.00097f * subSize).toFloat())
       // Position: higher value in the slider means lower on the screen.
       subtitles.setBottomPaddingFraction(((100.0 - subPos) / 100.0 * 0.45).toFloat())
+      subtitles.setStyle(
+        CaptionStyleCompat(
+          subColor,
+          subBackground,
+          Color.TRANSPARENT,
+          CaptionStyleCompat.EDGE_TYPE_OUTLINE,
+          subOutline,
+          if (subBold) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+        )
+      )
+      subtitles.setApplyEmbeddedStyles(subBackground == Color.TRANSPARENT && subColor == Color.WHITE)
     } catch (_: Throwable) {
     }
   }
@@ -965,12 +1512,31 @@ class MediaPlugin(private val host: Activity) : Plugin(host) {
     out.put("height", videoFormat?.height?.takeIf { it > 0 } ?: 0)
     out.put("video_codec", videoFormat?.codecs ?: videoFormat?.sampleMimeType ?: "")
     out.put("audio_codec", audioFormat?.codecs ?: audioFormat?.sampleMimeType ?: "")
+    val decoder = videoDecoder
+    val software = decoder.lowercase(Locale.ROOT).let {
+      it.contains("c2.android") || it.contains("omx.google") || it.contains("ffmpeg") ||
+        it.contains("sw.")
+    }
     out.put("renderer", "exoplayer")
     out.put("output_label", "ExoPlayer")
-    out.put("hwdec", "")
-    out.put("dropped", 0)
-    out.put("software_video", false)
+    out.put("hwdec", decoder.ifEmpty { "hardware (automatic)" })
+    out.put("software_video", software)
+    out.put("dropped", droppedFrames)
+    out.put("fps", fpsValue)
+    out.put("channels", channelsValue)
+    out.put("bitrate", videoBitrate + audioBitrate)
+    val bufferedEnd = if (p.bufferedPosition == C.TIME_UNSET) 0.0 else p.bufferedPosition / 1000.0
+    val position = p.currentPosition.coerceAtLeast(0L) / 1000.0
+    out.put("buffered", bufferedEnd.coerceAtLeast(position))
     out.put("aspect", aspectMode)
+    val orientation =
+      if (host.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE) {
+        "landscape"
+      } else {
+        "portrait"
+      }
+    out.put("orientation", orientation)
+    out.put("screen_locked", screenLocked)
     // A picture is live once the player is ready and reports a video track
     // with real dimensions.
     val live = state == Player.STATE_READY && videoFormat != null &&

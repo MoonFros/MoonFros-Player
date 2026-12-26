@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { Icon } from "./ui";
 
 type EnrichStatus = { total: number; enriched: number; pending: number };
@@ -108,6 +109,106 @@ export function EnrichPanel() {
         <ul className="mt-2 space-y-0.5">
           {failures.map((f, i) => (
             <li key={i} className="font-mono text-[10px] text-amber-400/90">{f}</li>
+          ))}
+        </ul>
+      )}
+    </section>
+  );
+}
+
+type AutoFindItem = {
+  title: string;
+  series_key: string;
+  ok: boolean;
+  provider: string | null;
+  matched_title: string | null;
+  message: string | null;
+};
+type AutoFindReport = {
+  remaining: number;
+  attempted: number;
+  matched: number;
+  failed: number;
+  skipped: number;
+  message: string | null;
+  results: AutoFindItem[];
+};
+type AutoFindProgress = { title: string; done: number; total: number; ok: boolean; message: string | null };
+
+/// Automatic metadata search for titles that have no match yet. Anime uses
+/// AniList (no key). Movies and live-action series use the saved TMDB key.
+/// Existing matches and files are never changed; only missing metadata is filled.
+export function AutoFindPanel() {
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState<string | null>(null);
+  const [progress, setProgress] = useState<AutoFindProgress | null>(null);
+  const [results, setResults] = useState<AutoFindItem[]>([]);
+
+  useEffect(() => {
+    let stop: (() => void) | undefined;
+    void listen<AutoFindProgress>("autofind-progress", (event) => setProgress(event.payload)).then((un) => {
+      stop = un;
+    });
+    return () => stop?.();
+  }, []);
+
+  async function run() {
+    setBusy(true);
+    setMessage(null);
+    setProgress(null);
+    setResults([]);
+    try {
+      const report = await invoke<AutoFindReport>("metadata_autofind", { limit: 12, force: true });
+      setResults(report.results);
+      setMessage(
+        report.message ??
+          `Auto-find finished: ${report.matched} matched, ${report.failed} not found, ${report.remaining} titles still need metadata.`
+      );
+    } catch (e) {
+      setMessage(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <section className="rounded-xl border border-[var(--mf-line)] bg-[var(--mf-panel)] p-4">
+      <h3 className="text-sm font-semibold text-[var(--mf-text)]">Auto-find metadata</h3>
+      <p className="mt-1 text-xs leading-relaxed text-[var(--mf-text-3)]">
+        Searches for matches for every movie and series that still has no poster or title.
+        Anime uses AniList and needs no key. Movies and live-action series use your TMDB key.
+        The app also tries this by itself in the background when a title is added. If a title
+        is not found, search for it by hand from its Info panel.
+      </p>
+      <div className="mt-3 flex flex-wrap items-center gap-2">
+        <button
+          onClick={() => void run()}
+          disabled={busy}
+          title="Search for matches for titles that have no metadata yet"
+          className="rounded-lg bg-[var(--mf-accent)] px-3 py-2 text-xs font-medium text-[var(--mf-accent-ink)] transition hover:bg-[var(--mf-accent-2)] disabled:cursor-not-allowed disabled:opacity-40"
+        >
+          {busy ? "Finding metadata…" : "Auto-find metadata"}
+        </button>
+        {progress && busy && (
+          <span className="font-mono text-[11px] text-[var(--mf-text-3)]">
+            {progress.done} of {progress.total} · {progress.title}
+          </span>
+        )}
+      </div>
+      {message && <p className="mt-2 break-all text-xs text-[var(--mf-text-3)]">{message}</p>}
+      {results.length > 0 && (
+        <ul className="mt-2 max-h-56 space-y-1 overflow-auto">
+          {results.map((r) => (
+            <li
+              key={r.series_key}
+              className="flex items-center gap-2 rounded-lg border border-[var(--mf-line)] bg-[var(--mf-panel-2)] px-3 py-1.5 text-[11px]"
+            >
+              <span className={r.ok ? "text-emerald-400" : "text-amber-300"}>{r.ok ? "✓" : "—"}</span>
+              <span className="min-w-0 flex-1 truncate text-[var(--mf-text-2)]">{r.title}</span>
+              <span className="min-w-0 max-w-[55%] truncate text-right text-[var(--mf-text-4)]" title={r.message ?? r.matched_title ?? ""}>
+                {r.ok ? (r.matched_title ?? "Matched") : (r.message ?? "Not found")}
+              </span>
+            </li>
           ))}
         </ul>
       )}

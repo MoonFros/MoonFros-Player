@@ -26,8 +26,8 @@ struct Session {
 
 fn apply_aspect(api: &MpvApi, mpv: mpv::MpvHandle, mode: &str) -> Result<(), String> {
     match mode {
-        // Fill: zoom until the video covers the window, cropping the overflow.
-        "fill" => {
+        // Fill / Zoom: zoom until the video covers the window, cropping the overflow.
+        "fill" | "zoom" => {
             api.set_option(mpv, "keepaspect", "yes")?;
             api.set_option(mpv, "video-unscaled", "no")?;
             api.set_option(mpv, "panscan", "1.0")?;
@@ -44,7 +44,8 @@ fn apply_aspect(api: &MpvApi, mpv: mpv::MpvHandle, mode: &str) -> Result<(), Str
             api.set_option(mpv, "panscan", "0")?;
             api.set_option(mpv, "video-unscaled", "yes")?;
         }
-        // Fit (default): keep the aspect ratio inside the window.
+        // Fit / Auto (default): keep the aspect ratio inside the window and
+        // choose letterbox or pillarbox automatically for the window shape.
         _ => {
             api.set_option(mpv, "video-unscaled", "no")?;
             api.set_option(mpv, "panscan", "0")?;
@@ -55,7 +56,7 @@ fn apply_aspect(api: &MpvApi, mpv: mpv::MpvHandle, mode: &str) -> Result<(), Str
 }
 
 fn valid_aspect(mode: &str) -> bool {
-    matches!(mode, "fit" | "fill" | "original" | "stretch")
+    matches!(mode, "fit" | "fill" | "original" | "stretch" | "auto" | "zoom")
 }
 
 /// Video-output plans, tried in order on every file. mpv's Windows docs warn
@@ -251,8 +252,15 @@ pub struct PlayerStatus {
     pub video_live: bool,
     /// True when an audio track is being decoded (sound with no picture).
     pub audio_live: bool,
-    /// Current aspect mode: fit, fill, original or stretch.
+    /// Current aspect mode: fit, fill, original, stretch, auto or zoom.
     pub aspect: String,
+    /// Frames per second and audio layout for the playback info panel.
+    pub fps: f64,
+    pub channels: i64,
+    /// Combined video + audio bitrate in bits per second (0 when unknown).
+    pub bitrate: i64,
+    /// End of the buffered range in seconds, for the timeline cache bar.
+    pub buffered: f64,
 }
 
 /// A fuller snapshot for the player's "Details" panel when the picture looks
@@ -338,6 +346,10 @@ impl Default for PlayerStatus {
             video_live: false,
             audio_live: false,
             aspect: "fit".to_string(),
+            fps: 0.0,
+            channels: 0,
+            bitrate: 0,
+            buffered: 0.0,
         }
     }
 }
@@ -532,6 +544,18 @@ fn status_for(session: &Session) -> PlayerStatus {
         video_live: video_output_active(api, mpv),
         audio_live: !api.get_string(mpv, "audio-codec").unwrap_or_default().is_empty(),
         aspect: session.aspect.clone(),
+        fps: api
+            .get_f64(mpv, "estimated-vf-fps")
+            .filter(|f| *f > 0.0)
+            .or_else(|| api.get_f64(mpv, "container-fps"))
+            .unwrap_or(0.0),
+        channels: api.get_i64(mpv, "audio-params/channel-count").unwrap_or(0),
+        bitrate: api.get_i64(mpv, "video-bitrate").unwrap_or(0)
+            + api.get_i64(mpv, "audio-bitrate").unwrap_or(0),
+        buffered: api
+            .get_f64(mpv, "demuxer-cache-time")
+            .unwrap_or(0.0)
+            .max(api.get_f64(mpv, "time-pos").unwrap_or(0.0)),
     };
     let tags = tags_for(&session.path);
     let audio = tracks_of(api, mpv, "audio");
@@ -1077,10 +1101,36 @@ pub fn player_adjust(kind: String, delta: f64) -> Result<PlayerStatus, String> {
 /// Changes how subtitles look while playing: `size` is the font size and
 /// `position` is the distance from the bottom edge (0 top .. 100 bottom).
 /// Both are optional so one slider can change without the other.
+fn mpv_color(value: &str) -> Option<String> {
+    let hex = value.trim().trim_start_matches('#');
+    match hex.len() {
+        6 => {
+            if hex.chars().all(|c| c.is_ascii_hexdigit()) {
+                Some(format!("#FF{}", hex.to_ascii_uppercase()))
+            } else {
+                None
+            }
+        }
+        8 => {
+            if hex.chars().all(|c| c.is_ascii_hexdigit()) {
+                Some(format!("#{}", hex.to_ascii_uppercase()))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub fn player_subtitle_style(
     size: Option<f64>,
     position: Option<f64>,
+    color: Option<String>,
+    outline: Option<String>,
+    background: Option<String>,
+    bold: Option<bool>,
 ) -> Result<PlayerStatus, String> {
     let guard = SESSION
         .lock()
@@ -1099,6 +1149,29 @@ pub fn player_subtitle_style(
         session
             .api
             .set_property(session.mpv, "sub-pos", &format!("{position:.0}"))?;
+    }
+    if let Some(color) = color.as_deref().and_then(mpv_color) {
+        session.api.set_property(session.mpv, "sub-color", &color)?;
+    }
+    if let Some(outline) = outline.as_deref().and_then(mpv_color) {
+        session
+            .api
+            .set_property(session.mpv, "sub-border-color", &outline)?;
+        session
+            .api
+            .set_property(session.mpv, "sub-outline-size", "2.5")?;
+    }
+    if let Some(background) = background.as_deref() {
+        // mpv accepts #AARRGGBB; 6-digit colours are treated as opaque.
+        let argb = mpv_color(background).unwrap_or_else(|| "#00000000".to_string());
+        session
+            .api
+            .set_property(session.mpv, "sub-back-color", &argb)?;
+    }
+    if let Some(bold) = bold {
+        session
+            .api
+            .set_property(session.mpv, "sub-bold", if bold { "yes" } else { "no" })?;
     }
     Ok(status_for(session))
 }
@@ -1234,8 +1307,8 @@ pub fn player_media_info() -> Result<String, String> {
     ))
 }
 
-/// Brings the native video surface back above the webview. Useful after the
-/// webview regains focus (clicking HTML controls can otherwise bury the video).
+/// Re-parks the native video surface at the bottom of the window's z-order
+/// (below the transparent webview) after it was hidden or recreated.
 #[tauri::command]
 pub fn player_raise() -> Result<(), String> {
     let child = SESSION

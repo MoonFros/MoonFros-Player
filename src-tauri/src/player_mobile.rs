@@ -44,6 +44,24 @@ pub struct PlayerStatus {
     pub video_live: bool,
     pub audio_live: bool,
     pub aspect: String,
+    pub fps: f64,
+    pub channels: i64,
+    pub bitrate: i64,
+    pub buffered: f64,
+    /// Display orientation reported by Android: `portrait` or `landscape`.
+    pub orientation: String,
+    pub screen_locked: bool,
+}
+
+/// Screen orientation and rotation snapshot for the mobile player.
+#[derive(Debug, Clone, Serialize)]
+pub struct OrientationStatus {
+    /// `portrait` or `landscape`.
+    pub orientation: String,
+    /// Surface rotation in degrees: 0, 90, 180 or 270.
+    pub rotation: i64,
+    /// Requested policy: auto, portrait, landscape or locked.
+    pub mode: String,
 }
 
 /// Same shape as the desktop diagnosis, so the player's Details panel works
@@ -129,6 +147,12 @@ impl Default for PlayerStatus {
             video_live: false,
             audio_live: false,
             aspect: "fit".to_string(),
+            fps: 0.0,
+            channels: 0,
+            bitrate: 0,
+            buffered: 0.0,
+            orientation: "portrait".to_string(),
+            screen_locked: false,
         }
     }
 }
@@ -204,6 +228,15 @@ fn status_from(value: &Value) -> PlayerStatus {
     s.output_label = text(value, "output_label");
     s.software_video = flag(value, "software_video");
     s.dropped = integer(value, "dropped");
+    s.fps = number(value, "fps", 0.0);
+    s.channels = integer(value, "channels");
+    s.bitrate = integer(value, "bitrate");
+    s.buffered = number(value, "buffered", 0.0);
+    let orientation = text(value, "orientation");
+    if !orientation.is_empty() {
+        s.orientation = orientation;
+    }
+    s.screen_locked = flag(value, "screen_locked");
     s.quality = crate::library::quality_badges(s.width, s.height, &[], 0);
     s.audio = tracks(value.get("audio"));
     s.subtitle = tracks(value.get("subtitle"));
@@ -294,7 +327,18 @@ pub async fn player_open(
 }
 
 #[tauri::command]
-pub async fn player_close(app: tauri::AppHandle, _path: Option<String>) -> Result<(), String> {
+pub async fn player_close(app: tauri::AppHandle, path: Option<String>) -> Result<(), String> {
+    // A late close from the previous file must never stop the one that just
+    // started (the plugin's close action has no path filter of its own).
+    if let Some(expected) = path.as_deref().filter(|p| !p.trim().is_empty()) {
+        if let Ok(value) = call(app.clone(), "status", json!({})).await {
+            let open = value.get("open").and_then(|v| v.as_bool()).unwrap_or(false);
+            let current = value.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            if open && !current.is_empty() && current != expected {
+                return Ok(());
+            }
+        }
+    }
     call(app, "close", json!({})).await?;
     Ok(())
 }
@@ -354,8 +398,13 @@ pub async fn player_cycle_track(
 }
 
 #[tauri::command]
-pub fn player_screenshot() -> Result<String, String> {
-    Err("Screenshots are not available on Android.".to_string())
+pub async fn player_screenshot(app: tauri::AppHandle) -> Result<String, String> {
+    let value = call(app, "screenshot", json!({})).await?;
+    Ok(value
+        .get("path")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string())
 }
 
 /// Rebuilds the ExoPlayer pipeline for the same file at the same position.
@@ -423,13 +472,30 @@ pub fn player_adjust(_kind: String, _delta: f64) -> Result<PlayerStatus, String>
     Err("Picture adjustments are not available on Android.".to_string())
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn player_subtitle_style(
     app: tauri::AppHandle,
     size: Option<f64>,
     position: Option<f64>,
+    color: Option<String>,
+    outline: Option<String>,
+    background: Option<String>,
+    bold: Option<bool>,
 ) -> Result<PlayerStatus, String> {
-    status_call(app, "subtitleStyle", json!({ "size": size, "position": position })).await
+    status_call(
+        app,
+        "subtitleStyle",
+        json!({
+            "size": size,
+            "position": position,
+            "color": color,
+            "outline": outline,
+            "background": background,
+            "bold": bold,
+        }),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -453,8 +519,23 @@ pub async fn player_toggle_subtitles(app: tauri::AppHandle) -> Result<PlayerStat
 }
 
 #[tauri::command]
-pub fn player_add_subtitle(_path: String) -> Result<PlayerStatus, String> {
-    Err("Loading an outside subtitle file is not available on Android.".to_string())
+pub async fn player_add_subtitle(
+    app: tauri::AppHandle,
+    path: String,
+) -> Result<PlayerStatus, String> {
+    status_call(app, "addSubtitle", json!({ "path": path })).await
+}
+
+/// Opens the Android document picker for a subtitle file and returns its
+/// content URI, or `None` when the picker is dismissed without a choice.
+#[tauri::command]
+pub async fn player_pick_subtitle(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    let value = call(app, "pickSubtitle", json!({})).await?;
+    Ok(value
+        .get("uri")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string))
 }
 
 #[tauri::command]
@@ -485,6 +566,62 @@ pub async fn player_set_rect(
 #[tauri::command]
 pub async fn player_fullscreen(app: tauri::AppHandle, on: bool) -> Result<(), String> {
     call(app, "fullscreen", json!({ "on": on })).await?;
+    Ok(())
+}
+
+/// Applies an orientation policy: `auto`, `portrait`, `landscape` or `locked`.
+#[tauri::command]
+pub async fn player_set_orientation(
+    app: tauri::AppHandle,
+    mode: String,
+) -> Result<OrientationStatus, String> {
+    let value = call(app, "orientation", json!({ "mode": mode })).await?;
+    Ok(OrientationStatus {
+        orientation: value
+            .get("orientation")
+            .and_then(|v| v.as_str())
+            .unwrap_or("portrait")
+            .to_string(),
+        rotation: value.get("rotation").and_then(|v| v.as_i64()).unwrap_or(0),
+        mode: value
+            .get("mode")
+            .and_then(|v| v.as_str())
+            .unwrap_or("auto")
+            .to_string(),
+    })
+}
+
+/// Reads the current orientation without changing the policy.
+#[tauri::command]
+pub async fn player_orientation(app: tauri::AppHandle) -> Result<OrientationStatus, String> {
+    let value = call(app, "orientation", json!({})).await?;
+    Ok(OrientationStatus {
+        orientation: value
+            .get("orientation")
+            .and_then(|v| v.as_str())
+            .unwrap_or("portrait")
+            .to_string(),
+        rotation: value.get("rotation").and_then(|v| v.as_i64()).unwrap_or(0),
+        mode: value
+            .get("mode")
+            .and_then(|v| v.as_str())
+            .unwrap_or("auto")
+            .to_string(),
+    })
+}
+
+/// Keeps the screen on while the mobile player is open.
+#[tauri::command]
+pub async fn player_keep_awake(app: tauri::AppHandle, on: bool) -> Result<(), String> {
+    call(app, "keepAwake", json!({ "on": on })).await?;
+    Ok(())
+}
+
+/// Toggles the in-player screen lock (blocks accidental touches only; the
+/// system Back gesture still leaves or unlocks the player).
+#[tauri::command]
+pub async fn player_set_screen_lock(app: tauri::AppHandle, on: bool) -> Result<(), String> {
+    call(app, "screenLock", json!({ "on": on })).await?;
     Ok(())
 }
 

@@ -1,6 +1,8 @@
 package studio.tentuitive.moonfros
 
 import android.content.Intent
+import android.content.res.Configuration
+import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
 import android.view.View
@@ -11,6 +13,7 @@ import java.util.concurrent.atomic.AtomicReference
 
 class MainActivity : TauriActivity() {
   private var appWebView: WebView? = null
+  private var playerUnderlay: Boolean = false
 
   override fun onCreate(savedInstanceState: Bundle?) {
     // Show the native splash at once, then hand over to the themed activity.
@@ -45,6 +48,37 @@ class MainActivity : TauriActivity() {
     }
     webView.overScrollMode = View.OVER_SCROLL_NEVER
     webView.isLongClickable = false
+    if (playerUnderlay) webView.setBackgroundColor(Color.TRANSPARENT)
+  }
+
+  /**
+   * While the native player is open it sits at the bottom of the content view,
+   * behind this WebView. Making the WebView transparent lets the video show
+   * through and lets the React player paint every control directly on top of
+   * the video. Called from the MediaPlugin on the UI thread.
+   */
+  fun setPlayerUnderlay(on: Boolean) {
+    runOnUiThread {
+      playerUnderlay = on
+      val web = appWebView ?: return@runOnUiThread
+      web.setBackgroundColor(if (on) Color.TRANSPARENT else Color.BLACK)
+    }
+  }
+
+  override fun onConfigurationChanged(newConfig: Configuration) {
+    super.onConfigurationChanged(newConfig)
+    val web = appWebView ?: return
+    val orientation =
+      if (newConfig.orientation == Configuration.ORIENTATION_LANDSCAPE) "landscape" else "portrait"
+    web.post {
+      try {
+        web.evaluateJavascript(
+          "window.dispatchEvent(new CustomEvent('mf-orientation',{detail:{orientation:'$orientation'}}))",
+          null
+        )
+      } catch (_: Throwable) {
+      }
+    }
   }
 
   /** Reads a video handed over by another app (Open With / Share). */
