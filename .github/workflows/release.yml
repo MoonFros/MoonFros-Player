@@ -162,18 +162,20 @@ jobs:
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEY_ALIAS" ] && [ -n "$ANDROID_KEY_PASSWORD" ]; then
-            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/keystore.jks"
-            {
-              echo "keyAlias=$ANDROID_KEY_ALIAS"
-              echo "password=$ANDROID_KEY_PASSWORD"
-              echo "storeFile=$RUNNER_TEMP/keystore.jks"
-            } > src-tauri/gen/android/keystore.properties
-            echo "APK_SIGNING=release keystore" >> "$GITHUB_ENV"
-          else
-            echo "APK_SIGNING=debug key" >> "$GITHUB_ENV"
-            echo "::warning::ANDROID_KEYSTORE_* secrets are not configured; the APK will be signed with the debug key."
+          # A release APK must use the release key. A test-signed APK cannot
+          # update an installed copy, and the phone only says "package appears
+          # to be invalid". Stop here instead of shipping such a file.
+          if [ -z "$ANDROID_KEYSTORE_BASE64" ] || [ -z "$ANDROID_KEY_ALIAS" ] || [ -z "$ANDROID_KEY_PASSWORD" ]; then
+            echo "::error::ANDROID_KEYSTORE_BASE64, ANDROID_KEY_ALIAS and ANDROID_KEY_PASSWORD secrets must be set so the APK is signed with the release key."
+            exit 1
           fi
+          echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/keystore.jks"
+          {
+            echo "keyAlias=$ANDROID_KEY_ALIAS"
+            echo "password=$ANDROID_KEY_PASSWORD"
+            echo "storeFile=$RUNNER_TEMP/keystore.jks"
+          } > src-tauri/gen/android/keystore.properties
+          echo "APK_SIGNING=release keystore" >> "$GITHUB_ENV"
 
       - name: Resolve version and tag
         run: |
@@ -202,6 +204,21 @@ jobs:
           cp "$apk" "$out"
           ls -l release
           "$sdk/build-tools/36.0.0/apksigner" verify --print-certs "$out" | head -n 5
+
+          # The certificate must be the release key. Compare the SHA-256 with
+          # the published fingerprint so a test-signed APK can never go out.
+          expected_cert="ca3a5b426462c0631d8222cbfdd697bc726b550dbad3934d2c6dd81f465666d7"
+          cert="$("$sdk/build-tools/36.0.0/apksigner" verify --print-certs "$out" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p')"
+          cert="${cert//:/}"
+          cert="$(echo "$cert" | tr 'A-F' 'a-f')"
+          if [ "$cert" != "$expected_cert" ]; then
+            echo "::error::APK is signed with $cert, not the release key $expected_cert"
+            exit 1
+          fi
+          # Android needs a complete, aligned archive; fail early if not.
+          "$sdk/build-tools/36.0.0/zipalign" -c -P 16 4 "$out"
+          unzip -l "$out" | grep -q 'lib/arm64-v8a/libmoonfros_lib.so' || { echo "::error::arm64 native library missing from the APK"; exit 1; }
+          sha256sum "$out"
 
       - uses: actions/upload-artifact@v4
         with:

@@ -14,3 +14,13 @@
 - PC scans ignore files that are not videos, and old non-video rows are removed from the library without touching files
 - Updates: a new-release popup shows the version, the change list from the release notes and the download button; "Later" is remembered and Android opens the APK link in the browser
 - Version 1.4.0 for Windows and Android (Android version code 1004000)
+
+## Android install help
+
+Android shows "App not installed as package appears to be invalid" for a few different reasons. Use these steps in order:
+
+1. Remove the old app from the phone first. If a test build made on a PC is on the phone, it is signed with a test key, and Android will not put a release build over it. Uninstall MoonFros Player, then install this APK. Do this only once. 1.3.0 and 1.4.0 use the same release key, so later updates install over the new copy.
+2. Download the APK again. A download that stops early gives this error. Compare the file size (about 22 MB) with the size on this page, and compare the SHA-256 with `SHA256SUMS.txt`.
+3. Allow installs from the app or browser that holds the file, when Android asks.
+4. If Play Protect shows a warning, choose "Install anyway" or "More details".
+5. The APK needs a 64-bit ARM phone (almost all phones since 2017) and Android 7.0 or newer.
