@@ -127,7 +127,6 @@ type ReconcileReport = {
 };
 
 type CheckResult = { status: FolderStatus; message: string };
-type AcceptReport = { added: number; pending: number };
 
 type OnboardingStatus = { complete: boolean };
 
@@ -438,11 +437,13 @@ function EntryCard({
   onPlay,
   onInfo,
   onDetails,
+  onRemove,
 }: {
   entry: LibEntry;
   onPlay: (path: string, startSeconds: number) => void;
   onInfo: (path: string) => void;
   onDetails?: (entry: LibEntry) => void;
+  onRemove?: (entry: LibEntry) => void;
 }) {
   const resume = resumeAt(entry);
   const poster = useArtwork(entry.meta_poster);
@@ -502,6 +503,18 @@ function EntryCard({
         >
           Info
         </button>
+        {onRemove && (
+          <button
+            onClick={(e) => {
+              e.stopPropagation();
+              onRemove(entry);
+            }}
+            title="Remove from library"
+            className="rounded-md border border-red-400/60 bg-black/60 px-2 py-1 text-[10px] text-red-400 transition hover:bg-black/80"
+          >
+            <Icon name="trash" size={10} /> Remove
+          </button>
+        )}
       </div>
     </div>
   );
@@ -619,10 +632,12 @@ function SeriesCard({
   group,
   onOpen,
   onInfo,
+  onRemove,
 }: {
   group: SeriesGroup;
   onOpen: (group: SeriesGroup) => void;
   onInfo: (path: string) => void;
+  onRemove?: (group: SeriesGroup) => void;
 }) {
   const percent = seriesProgress(group);
   const poster = useArtwork(group.poster);
@@ -659,6 +674,18 @@ function SeriesCard({
       >
         Info
       </button>
+      {onRemove && (
+        <button
+          onClick={(e) => {
+            e.stopPropagation();
+            onRemove(group);
+          }}
+          title="Remove series from library"
+          className="absolute right-2 top-10 z-10 rounded-md border border-red-400/60 bg-black/60 px-2 py-1 text-[10px] text-red-400 transition hover:bg-black/80"
+        >
+          <Icon name="trash" size={10} /> Remove
+        </button>
+      )}
     </div>
   );
 }
@@ -1650,32 +1677,6 @@ function Library({
     }
   }
 
-  async function acceptPending(ids: number[], label: string) {
-    setError(null);
-    try {
-      const result = await invoke<AcceptReport>("library_pending_accept", { ids, folderId: null });
-      setNotice({
-        kind: "ok",
-        text: `Added ${result.added} new ${result.added === 1 ? "title" : "titles"} to the library${label}.`,
-      });
-      await reload();
-      onLibraryChanged();
-    } catch (e) {
-      setNotice({ kind: "warn", text: String(e) });
-    }
-  }
-
-  async function dismissPending(ids: number[], label: string) {
-    setError(null);
-    try {
-      await invoke<number>("library_pending_dismiss", { ids });
-      setNotice({ kind: "ok", text: `Dismissed ${ids.length} new ${ids.length === 1 ? "file" : "files"}${label}. They will not be offered again.` });
-      await reload();
-    } catch (e) {
-      setNotice({ kind: "warn", text: String(e) });
-    }
-  }
-
   async function checkMissing(item: MissingFile) {
     setError(null);
     try {
@@ -1736,6 +1737,32 @@ function Library({
       await invoke("library_item_remove", { mediaItemId: item.media_item_id });
       setPendingRemoveItem(null);
       setNotice({ kind: "ok", text: `Removed “${item.title}” from the library. The file on disk was not touched.` });
+      await reload();
+      onLibraryChanged();
+    } catch (e) {
+      setNotice({ kind: "warn", text: String(e) });
+    }
+  }
+
+  async function removeEntry(entry: LibEntry) {
+    setError(null);
+    try {
+      await invoke("library_item_remove", { mediaItemId: entry.id });
+      setNotice({ kind: "ok", text: `Removed “${entry.meta_title ?? entry.title}” from the library. The file on disk was not touched.` });
+      await reload();
+      onLibraryChanged();
+    } catch (e) {
+      setNotice({ kind: "warn", text: String(e) });
+    }
+  }
+
+  async function removeSeriesFromCard(group: SeriesGroup) {
+    setError(null);
+    try {
+      const first = group.entries[0];
+      if (!first) return;
+      await invoke<TitleRemoveReport>("library_series_remove", { mediaItemId: first.id });
+      setNotice({ kind: "ok", text: `Removed “${group.title}” and ${group.entries.length} episode(s) from the library. Files on disk were not touched.` });
       await reload();
       onLibraryChanged();
     } catch (e) {
@@ -1837,13 +1864,14 @@ function Library({
           group={g}
           onOpen={(group) => onOpenSeries(group.key, null)}
           onInfo={onInfo}
+          onRemove={removeSeriesFromCard}
         />
       ),
     })),
     ...movies.map((e) => ({
       key: `m:${e.id}`,
       title: e.meta_title ?? e.title,
-      node: <EntryCard entry={e} onPlay={onPlay} onInfo={onInfo} />,
+      node: <EntryCard entry={e} onPlay={onPlay} onInfo={onInfo} onRemove={removeEntry} />,
     })),
   ];
   const azMap = new Map<string, typeof browseCards>();
@@ -1883,11 +1911,6 @@ function Library({
           >
             Rescan all
           </button>
-          {(maint?.pending.length ?? 0) > 0 && (
-            <span className="rounded-full border border-[var(--mf-accent)]/50 px-2.5 py-1 text-[11px] text-[var(--mf-accent)]">
-              {maint!.pending.length} new for review
-            </span>
-          )}
           {(maint?.missing.length ?? 0) > 0 && (
             <span className="rounded-full border border-amber-400/50 px-2.5 py-1 text-[11px] text-amber-300">
               {maint!.missing.length} missing
@@ -1906,74 +1929,6 @@ function Library({
           >
             {notice.text}
           </p>
-        )}
-
-        {maint && maint.pending.length > 0 && (
-          <section
-            aria-label="New Content Discovered"
-            className="rounded-xl border border-[var(--mf-accent)]/40 bg-[var(--mf-panel)] p-4"
-          >
-            <div className="flex flex-wrap items-center gap-2">
-              <h2 className="text-sm font-semibold text-[var(--mf-text)]">
-                New Content Discovered{" "}
-                <span className="ml-1 text-[var(--mf-text-4)]">{maint.pending.length}</span>
-              </h2>
-              <span className="text-[11px] text-[var(--mf-text-3)]">
-                Found by a change scan. Nothing joins your library until you add it.
-              </span>
-              <span className="ml-auto flex flex-wrap gap-2">
-                <button
-                  onClick={() =>
-                    void acceptPending(
-                      maint.pending.map((p) => p.id),
-                      " from this list"
-                    )
-                  }
-                  className="rounded-md border border-[var(--mf-accent)]/60 px-2 py-1 text-[11px] text-[var(--mf-accent)] transition hover:bg-[var(--mf-hover)]"
-                >
-                  Add all
-                </button>
-                <button
-                  onClick={() => {
-                    if (window.confirm(`Dismiss all ${maint.pending.length} new files? They stay out of your library and will not be offered again.`)) {
-                      void dismissPending(maint.pending.map((p) => p.id), " from this list");
-                    }
-                  }}
-                  className="rounded-md border border-[var(--mf-line-2)] px-2 py-1 text-[11px] text-[var(--mf-text-2)] transition hover:bg-[var(--mf-hover)]"
-                >
-                  Dismiss all
-                </button>
-              </span>
-            </div>
-            <ul className="mt-2 space-y-1">
-              {maint.pending.map((p) => (
-                <li
-                  key={p.id}
-                  className="flex flex-wrap items-center gap-3 rounded-lg border border-[var(--mf-line)] bg-[var(--mf-panel-2,var(--mf-panel))] px-3 py-2"
-                >
-                  <span className="min-w-0 flex-1">
-                    <span className="block truncate text-xs font-medium text-[var(--mf-text)]">{p.title}</span>
-                    <span className="block truncate font-mono text-[10px] text-[var(--mf-text-4)]">
-                      {p.relative_path} · {onAndroid() ? folderLabel(p.folder) : p.folder}
-                    </span>
-                  </span>
-                  <span className="text-[11px] text-[var(--mf-text-4)]">{bytes(p.size_bytes)}</span>
-                  <button
-                    onClick={() => void acceptPending([p.id], "")}
-                    className="rounded-md border border-[var(--mf-accent)]/60 px-2 py-1 text-[11px] text-[var(--mf-accent)] transition hover:bg-[var(--mf-hover)]"
-                  >
-                    Add to Library
-                  </button>
-                  <button
-                    onClick={() => void dismissPending([p.id], "")}
-                    className="rounded-md border border-[var(--mf-line-2)] px-2 py-1 text-[11px] text-[var(--mf-text-2)] transition hover:bg-[var(--mf-hover)]"
-                  >
-                    Dismiss
-                  </button>
-                </li>
-              ))}
-            </ul>
-          </section>
         )}
 
         {maint && maint.missing.length > 0 && (

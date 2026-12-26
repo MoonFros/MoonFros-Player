@@ -137,7 +137,9 @@ impl ParsedMedia {
 
 const VIDEO_EXTENSIONS: &[&str] = &[
     "mkv", "mp4", "m4v", "avi", "mov", "wmv", "flv", "webm", "mpg", "mpeg", "ts", "m2ts", "mts",
-    "vob", "ogm", "ogv", "rmvb", "divx", "asf", "3gp", "3g2", "f4v",
+    "vob", "ogm", "ogv", "rmvb", "divx", "asf", "3gp", "3g2", "f4v", "rm", "ram",
+    "nsv", "nuv", "dat", "m2v", "mp2", "mpe", "mpv", "m2p", "ps", "m2t",
+    "dvr-ms", "wtv", "xvid", "h264", "h265", "hevc", "vp8", "vp9", "av1",
 ];
 
 pub fn strip_extension(name: &str) -> String {

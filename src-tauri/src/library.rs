@@ -2463,12 +2463,12 @@ pub async fn library_reconcile(
     };
     tauri::async_runtime::spawn_blocking(move || {
         let mut conn = moonfros_core::db::open(&db_path).map_err(|e| e.to_string())?;
-        Ok(reconcile_folders(
-            &mut conn,
-            &targets,
-            ScanMode::Review,
-            Some(&app),
-        ))
+            Ok(reconcile_folders(
+                &mut conn,
+                &targets,
+                ScanMode::Full,
+                Some(&app),
+            ))
     })
     .await
     .map_err(|e| format!("reconcile task failed: {e}"))?

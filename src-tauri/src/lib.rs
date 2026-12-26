@@ -38,7 +38,10 @@ use tauri::Emitter;
 /// Video files the app knows how to open from the shell or a file manager.
 const VIDEO_EXTENSIONS: &[&str] = &[
     "mkv", "mp4", "m4v", "avi", "mov", "webm", "wmv", "flv", "mpg", "mpeg",
-    "ts", "m2ts", "ogv", "3gp",
+    "ts", "m2ts", "mts", "ogv", "3gp", "3g2", "f4v", "vob", "ogm", "rmvb",
+    "divx", "asf", "rm", "ram", "nsv", "nuv", "dat", "m2v", "mp2", "mpe",
+    "mpv", "m2p", "ps", "ts", "m2t", "m2ts", "mts", "dvr-ms", "wtv", "divx",
+    "xvid", "h264", "h265", "hevc", "vp8", "vp9", "av1",
 ];
 
 /// The video passed on the command line when the app started, until the screen
