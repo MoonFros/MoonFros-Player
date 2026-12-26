@@ -3,7 +3,7 @@
 /// Player.tsx owns all state and native calls. The overlay sits above the
 /// full-bleed video surface and never changes its size or position.
 
-import { Icon, type IconName } from "../ui";
+import { Icon, WindowControls, type IconName } from "../ui";
 import { Scrubber } from "./Scrubber";
 import type { PanelTab, SeriesContext } from "./Panels";
 import type { PlayerSettings } from "./settings";
@@ -268,6 +268,7 @@ export function ControlsOverlay(props: ControlsOverlayProps) {
                     active={fullscreen}
                     onClick={props.onToggleFullscreen}
                   />
+                  {!fullscreen && !pipped && <WindowControls />}
                   {fullscreen && (
                     <IconButton
                       icon="close"

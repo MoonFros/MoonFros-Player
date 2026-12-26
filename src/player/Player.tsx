@@ -546,20 +546,8 @@ export function Player({
         .isFullscreen()
         .then((on) => {
           if (cancelled) return;
-          if (!on && settingsRef.current.desktopFullscreen) {
-            void win
-              .setFullscreen(true)
-              .then(() => {
-                if (cancelled) return;
-                fullscreenRef.current = true;
-                setFullscreen(true);
-                scheduleSync(300);
-              })
-              .catch(() => {});
-          } else {
-            fullscreenRef.current = on;
-            setFullscreen(on);
-          }
+          fullscreenRef.current = on;
+          setFullscreen(on);
         })
         .catch(() => {});
     }

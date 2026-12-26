@@ -1473,6 +1473,7 @@ function Library({
   const [yearFilter, setYearFilter] = useCachedState("lib.year", "all");
   const [pendingRemove, setPendingRemove] = useState<string | null>(null);
   const [pendingRemoveItem, setPendingRemoveItem] = useState<number | null>(null);
+  const [selectedMissing, setSelectedMissing] = useState<Set<number>>(new Set());
   const [busyFolder, setBusyFolder] = useState<number | null>(null);
   const [cleanup, setCleanup] = useState<CleanupReport | null>(null);
 
@@ -1744,6 +1745,24 @@ function Library({
     }
   }
 
+  async function removeSelectedMissing() {
+    setError(null);
+    if (selectedMissing.size === 0) return;
+    try {
+      let count = 0;
+      for (const mediaItemId of selectedMissing) {
+        await invoke("library_item_remove", { mediaItemId });
+        count++;
+      }
+      setSelectedMissing(new Set());
+      setNotice({ kind: "ok", text: `Removed ${count} missing item(s) from the library. Files on disk were not touched.` });
+      await reload();
+      onLibraryChanged();
+    } catch (e) {
+      setNotice({ kind: "warn", text: String(e) });
+    }
+  }
+
   async function removeEntry(entry: LibEntry) {
     setError(null);
     try {
@@ -1944,6 +1963,14 @@ function Library({
               <span className="text-[11px] text-[var(--mf-text-3)]">
                 These titles stay in your library until you decide. Nothing was deleted from disk.
               </span>
+              {selectedMissing.size > 0 && (
+                <button
+                  onClick={() => void removeSelectedMissing()}
+                  className="rounded-md border border-red-400/60 px-2 py-1 text-[11px] text-red-400 transition hover:bg-[var(--mf-hover)]"
+                >
+                  Remove {selectedMissing.size} selected
+                </button>
+              )}
             </div>
             <ul className="mt-2 space-y-1">
               {maint.missing.map((item) => {
@@ -1960,6 +1987,19 @@ function Library({
                     key={item.file_id}
                     className="flex flex-wrap items-center gap-2 rounded-lg border border-[var(--mf-line)] bg-[var(--mf-panel)] px-3 py-2"
                   >
+                    <input
+                      type="checkbox"
+                      checked={selectedMissing.has(item.media_item_id)}
+                      onChange={(e) => {
+                        setSelectedMissing((prev) => {
+                          const next = new Set(prev);
+                          if (e.target.checked) next.add(item.media_item_id);
+                          else next.delete(item.media_item_id);
+                          return next;
+                        });
+                      }}
+                      className="h-4 w-4 shrink-0 accent-red-400"
+                    />
                     <span className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${badge}`}>
                       {folderStatusLabel(status)}
                     </span>
