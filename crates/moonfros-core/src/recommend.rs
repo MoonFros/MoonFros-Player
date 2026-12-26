@@ -1,9 +1,10 @@
 //! Explainable recommendations from locally stored metadata.
 //!
 //! Pure and offline: the caller loads titles and their stored details, this
-//! module scores them and says why. Weights follow the product brief: genres
-//! 25, themes 25, cast 15, director/writer 10, release period 10, studio 5,
-//! language/country 5, rating quality 5.
+//! module scores them and says why. Weights follow the product brief and are
+//! genre-first: genres 35, themes 20, cast 15, director/writer 10, release
+//! period 8, studio 5, language/country 5. A rating never adds score: a
+//! well-rated title is not a recommendation for a different genre.
 
 use crate::details::TitleDetails;
 
@@ -84,13 +85,13 @@ pub fn explain(seed: &RecTitle, cand: &RecTitle) -> Explanation {
     let genres = shared(&s.genres, &c.genres, 3);
     if !genres.is_empty() {
         content_match = true;
-        score += 25.0 * jaccard(&s.genres, &c.genres);
+        score += 35.0 * jaccard(&s.genres, &c.genres);
         reasons.push(format!("Shared genres: {}", genres.join(", ")));
     }
     let themes = shared(&s.keywords, &c.keywords, 3);
     if !themes.is_empty() {
         content_match = true;
-        score += 25.0 * jaccard(&s.keywords, &c.keywords);
+        score += 20.0 * jaccard(&s.keywords, &c.keywords);
         reasons.push(format!("Shared themes: {}", themes.join(", ")));
     }
     let cast = shared(&s.cast, &c.cast, 2);
@@ -123,7 +124,7 @@ pub fn explain(seed: &RecTitle, cand: &RecTitle) -> Explanation {
             0.0
         };
         if era > 0.0 {
-            score += 10.0 * era;
+            score += 8.0 * era;
             reasons.push(format!("Similar release period ({a} and {b})"));
         }
     }
@@ -138,10 +139,6 @@ pub fn explain(seed: &RecTitle, cand: &RecTitle) -> Explanation {
     if same_place {
         score += 5.0;
         reasons.push("Same language or country".to_string());
-    }
-    if s.rating.unwrap_or(0.0) >= 7.0 && c.rating.unwrap_or(0.0) >= 7.0 {
-        score += 5.0;
-        reasons.push("Both are highly rated".to_string());
     }
 
     if !content_match {
@@ -166,28 +163,30 @@ pub fn explain(seed: &RecTitle, cand: &RecTitle) -> Explanation {
     }
 }
 
-/// Best candidates for one seed, highest score first. Ties break by key so the
-/// order is stable between runs.
+/// Best candidates for one seed, highest score first. Ties on score break by
+/// the candidate's own rating (a better-matching well-regarded title comes
+/// first), then by key so the order is stable between runs.
 pub fn rank(
     seed: &RecTitle,
     candidates: &[RecTitle],
     limit: usize,
     exclude_watched: bool,
 ) -> Vec<(String, Explanation)> {
-    let mut out: Vec<(String, Explanation)> = candidates
+    let mut out: Vec<(String, Explanation, f64)> = candidates
         .iter()
         .filter(|c| c.key != seed.key && !(exclude_watched && c.watched))
-        .map(|c| (c.key.clone(), explain(seed, c)))
-        .filter(|(_, e)| e.score > 0.0 && !e.reasons.is_empty())
+        .map(|c| (c.key.clone(), explain(seed, c), c.details.rating.unwrap_or(0.0)))
+        .filter(|(_, e, _)| e.score > 0.0 && !e.reasons.is_empty())
         .collect();
     out.sort_by(|a, b| {
         b.1.score
             .partial_cmp(&a.1.score)
             .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal))
             .then_with(|| a.0.cmp(&b.0))
     });
     out.truncate(limit);
-    out
+    out.into_iter().map(|(k, e, _)| (k, e)).collect()
 }
 
 #[cfg(test)]
@@ -245,14 +244,52 @@ mod tests {
         assert!(e.reasons.iter().any(|r| r.contains("Similar release period")));
     }
 
-    #[test]
-    fn shared_language_alone_is_not_a_recommendation() {
-        let seed = title("A", 2000, &["Comedy"], &["Actor One"]);
-        let other = title("B", 2020, &["Horror"], &["Actor Two"]);
-        let e = explain(&seed, &other);
-        assert_eq!(e.score, 0.0);
-        assert!(e.reasons.is_empty());
-    }
+#[test]
+fn shared_language_alone_is_not_a_recommendation() {
+    let seed = title("A", 2000, &["Comedy"], &["Actor One"]);
+    let other = title("B", 2020, &["Horror"], &["Actor Two"]);
+    let e = explain(&seed, &other);
+    assert_eq!(e.score, 0.0);
+    assert!(e.reasons.is_empty());
+}
+
+#[test]
+fn rating_alone_is_not_a_recommendation() {
+    let mut seed = title("Seed", 2010, &["Drama"], &["Actor A"]);
+    seed.details.rating = Some(9.0);
+    let mut other = title("Other", 2019, &["Horror"], &["Actor Z"]);
+    other.details.rating = Some(9.5);
+    other.details.language = Some("fr".to_string());
+    let e = explain(&seed, &other);
+    assert_eq!(e.score, 0.0);
+    assert!(e.reasons.is_empty());
+}
+
+#[test]
+fn genre_match_ranks_above_theme_and_cast_alone() {
+    let mut seed = title("Seed", 2010, &["Sci-Fi", "Thriller"], &["Lead"]);
+    seed.details.keywords = vec!["space".to_string()];
+    let genre_match = title("Genre", 2011, &["Sci-Fi", "Thriller"], &["Other"]);
+    let mut theme_only = title("Theme", 2010, &["Romance"], &["Other Actor"]);
+    theme_only.details.keywords = vec!["space".to_string()];
+    let cast_only = title("Cast", 2010, &["Romance"], &["Lead"]);
+
+    let ranked = rank(&seed, &[cast_only, theme_only, genre_match.clone()], 10, false);
+    let order: Vec<&str> = ranked.iter().map(|(k, _)| k.as_str()).collect();
+    assert_eq!(order[0], "Genre");
+    let genre = ranked[0].1.score;
+    let theme = ranked
+        .iter()
+        .find(|(k, _)| k == "Theme")
+        .map(|(_, e)| e.score)
+        .unwrap();
+    let cast = ranked
+        .iter()
+        .find(|(k, _)| k == "Cast")
+        .map(|(_, e)| e.score)
+        .unwrap();
+    assert!(genre > theme && genre > cast);
+}
 
     #[test]
     fn watched_titles_can_be_excluded() {
