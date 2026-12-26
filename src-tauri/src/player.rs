@@ -680,9 +680,13 @@ pub(crate) fn open(
         .hwnd()
         .map_err(|e| format!("could not get the native window handle: {e}"))?
         .0 as isize;
-    // Parent to the WebView2 host so the video composites above the page
-    // instead of behind its DirectComposition surface.
-    let parent = unsafe { mpv::webview_host(top_level) };
+    // Parent to the top-level window so the video is a sibling of the WebView2
+    // host, parked at HWND_BOTTOM. The window is transparent, so the webview's
+    // page (which paints the in-window controls) composites above the video
+    // while the native picture shows through everywhere the page paints
+    // nothing. That keeps the video under the close/restore/minimize buttons
+    // and visible instead of hidden behind an opaque surface.
+    let parent = top_level;
     let scale = window.scale_factor().unwrap_or(1.0);
     let px = (x * scale).round() as i32;
     let py = (y * scale).round() as i32;

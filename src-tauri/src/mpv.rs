@@ -298,30 +298,7 @@ fn to_cstring(s: &str) -> CString {
 
 const VIDEO_CLASS: &str = "MoonFrosVideoSurface\0";
 
-/// Finds the WebView2 host window inside the Tauri window. The webview renders
-/// through DirectComposition, which composites above sibling HWNDs; the video
-/// must be a child of this host to appear above the page.
-pub(crate) unsafe fn webview_host(top: isize) -> isize {
-    unsafe extern "system" fn find_webview(hwnd: HWND, lparam: isize) -> i32 {
-        let mut name = [0u16; 64];
-        let len = GetClassNameW(hwnd, name.as_mut_ptr(), name.len() as i32);
-        if len > 0 {
-            let class = String::from_utf16_lossy(&name[..len as usize]);
-            if class.eq_ignore_ascii_case("WRY_WEBVIEW") {
-                *(lparam as *mut isize) = hwnd as isize;
-                return 0;
-            }
-        }
-        1
-    }
-    let mut found: isize = 0;
-    EnumChildWindows(
-        top as HWND,
-        Some(find_webview),
-        &mut found as *mut isize as isize,
-    );
-    if found == 0 { top } else { found }
-}
+
 
 /// Creates a child window inside `parent` that libmpv can render into.
 /// Must run on the UI thread (it is created via `run_on_main_thread`).
