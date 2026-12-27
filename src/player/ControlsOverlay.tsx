@@ -253,32 +253,39 @@ export function ControlsOverlay(props: ControlsOverlayProps) {
                     onClick={props.onRotate}
                   />
                   <IconButton icon="lock" label="Lock screen (block accidental touches)" onClick={props.onToggleLock} />
+                  <span className="mfp-speed-pill" aria-label={`Playback speed ${speedLabel(speed)}`}>{speedLabel(speed)}</span>
                 </>
               ) : (
                 <>
-                  <IconButton
-                    icon="pip"
-                    label={pipped ? "Leave picture-in-picture (Esc)" : "Picture-in-picture"}
-                    active={pipped}
-                    onClick={props.onTogglePip}
-                  />
-                  <IconButton
-                    icon={fullscreen ? "exitfullscreen" : "fullscreen"}
-                    label={fullscreen ? "Exit full screen (F)" : "Full screen (F)"}
-                    active={fullscreen}
-                    onClick={props.onToggleFullscreen}
-                  />
-                  {!fullscreen && !pipped && <WindowControls />}
-                  {fullscreen && (
+                  <div className="mfp-playback-tools" role="group" aria-label="Playback controls">
                     <IconButton
-                      icon="close"
-                      label="Close player (Esc)"
-                      onClick={props.onClose}
+                      icon="pip"
+                      label={pipped ? "Leave picture-in-picture (Esc)" : "Picture-in-picture"}
+                      active={pipped}
+                      onClick={props.onTogglePip}
                     />
+                    <IconButton
+                      icon={fullscreen ? "exitfullscreen" : "fullscreen"}
+                      label={fullscreen ? "Exit full screen (F)" : "Full screen (F)"}
+                      active={fullscreen}
+                      onClick={props.onToggleFullscreen}
+                    />
+                    <span className="mfp-speed-pill" aria-label={`Playback speed ${speedLabel(speed)}`}>{speedLabel(speed)}</span>
+                    {fullscreen && (
+                      <IconButton
+                        icon="close"
+                        label="Close player (Esc)"
+                        onClick={props.onClose}
+                      />
+                    )}
+                  </div>
+                  {!fullscreen && !pipped && (
+                    <div className="mfp-app-controls" role="group" aria-label="Application window controls">
+                      <WindowControls />
+                    </div>
                   )}
                 </>
               )}
-              <span className="mfp-speed-pill" aria-label={`Playback speed ${speedLabel(speed)}`}>{speedLabel(speed)}</span>
             </div>
           </header>
 

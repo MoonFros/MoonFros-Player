@@ -1092,12 +1092,41 @@ pub(crate) fn scan(conn: &mut Connection, root: &Path) -> Result<ScanReport, Str
     })
 }
 
+/// Directory names never walked while scanning for videos: Recycle Bin,
+/// Windows/system folders, application data, caches and temp/work folders.
+fn is_ignored_dir_name(name: &std::ffi::OsStr) -> bool {
+    let lower = name.to_string_lossy().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "$recycle.bin"
+            | "recycler"
+            | "system volume information"
+            | "$windows.~bt"
+            | "$windows.~ws"
+            | "windows"
+            | "windowsapps"
+            | "program files"
+            | "program files (x86)"
+            | "programdata"
+            | "appdata"
+            | "temp"
+            | "tmp"
+            | "node_modules"
+            | ".git"
+    )
+}
+
 /// Lists the video files under `root`. An unreadable root is an error, never an
 /// empty folder, so files are not marked missing when a share is unreachable.
 fn collect_seen(root: &Path, errors: &mut Vec<String>) -> Result<Vec<SeenFile>, String> {
     std::fs::read_dir(root).map_err(|e| format!("could not open {}: {e}", root.display()))?;
     let mut seen = Vec::new();
-    for entry in WalkDir::new(root).follow_links(false) {
+    let walker = WalkDir::new(root).follow_links(false).into_iter().filter_entry(|entry| {
+        entry.depth() == 0
+            || !entry.file_type().is_dir()
+            || !is_ignored_dir_name(entry.file_name())
+    });
+    for entry in walker {
         let entry = match entry {
             Ok(e) => e,
             Err(e) => {
@@ -4013,6 +4042,51 @@ mod tests {
         assert_eq!(view.entries[0].title, "The Matrix");
         assert_eq!(view.entries[0].year, Some(1999));
         assert!(view.entries[0].tags.iter().any(|t| t == "1080p"));
+    }
+
+    #[test]
+    fn scan_uses_strict_video_whitelist_and_skips_system_temp_dirs() {
+        let dir = TempDir::new("whitelist");
+        touch(dir.path(), "Real.Movie.2020.1080p.mkv");
+        touch(dir.path(), "Extras/Upper.Case.MOV");
+        // Audio, subtitles, images, installers, libraries, archives and data.
+        for name in [
+            "song.mp3",
+            "track.flac",
+            "audio.m4a",
+            "audio.mp2",
+            "subtitles.srt",
+            "subs.ass",
+            "poster.jpg",
+            "cover.png",
+            "setup.exe",
+            "lib.dll",
+            "archive.zip",
+            "archive.7z",
+            "readme.txt",
+            "data.dat",
+            "paper.ps",
+        ] {
+            touch(dir.path(), name);
+        }
+        // Folders that must never be walked, matched case-insensitively.
+        touch(dir.path(), "$RECYCLE.BIN/Deleted.Movie.2019.mkv");
+        touch(dir.path(), "System Volume Information/System.Movie.2018.mkv");
+        touch(dir.path(), "Temp/Inside.Temp.2021.mkv");
+        touch(dir.path(), "AppData/Cached.Movie.2017.mkv");
+        touch(dir.path(), "node_modules/pkg/Node.Movie.2016.mkv");
+
+        let mut conn = db();
+        let report = scan(&mut conn, dir.path()).unwrap();
+        assert_eq!(report.files_seen, 2);
+        assert_eq!(report.added, 2);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        let view = overview(&conn).unwrap();
+        assert_eq!(view.files, 2);
+        let titles: Vec<&str> = view.entries.iter().map(|e| e.title.as_str()).collect();
+        assert!(titles.contains(&"Real Movie"), "{titles:?}");
+        assert!(titles.contains(&"Upper Case"), "{titles:?}");
+        assert!(!titles.iter().any(|t| t.contains("Deleted") || t.contains("Temp")));
     }
 
     #[test]

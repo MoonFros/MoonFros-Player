@@ -13,7 +13,8 @@ use crate::mpv::{self, MpvApi};
 struct Session {
     api: MpvApi,
     mpv: mpv::MpvHandle,
-    child: isize,
+    /// Native top-level popup that hosts the picture behind the app window.
+    surface: mpv::VideoSurface,
     path: String,
     /// Which video-output plan is in use. See `PLANS`.
     plan: usize,
@@ -479,8 +480,23 @@ fn take_session() -> Option<Session> {
 
 fn destroy(app: &tauri::AppHandle, session: Session) {
     session.api.terminate(session.mpv);
-    let child = session.child;
-    let _ = mpv::on_main_thread(app, move || unsafe { mpv::destroy_video_child(child) });
+    let surface = session.surface;
+    let _ = mpv::on_main_thread(app, move || surface.destroy());
+}
+
+/// Re-parks the native video popup right behind the app window after the
+/// window is re-activated or regains focus. Called from the UI thread's
+/// window event handler; never blocks on the session lock.
+pub(crate) fn surface_refresh() {
+    let pair = match SESSION.try_lock() {
+        Ok(guard) => guard
+            .as_ref()
+            .map(|session| (session.surface.hwnd(), session.surface.owner())),
+        Err(_) => None,
+    };
+    if let Some((hwnd, owner)) = pair {
+        unsafe { mpv::sync_video_surface(hwnd, owner) };
+    }
 }
 
 fn tags_for(path: &str) -> Vec<String> {
@@ -680,22 +696,21 @@ pub(crate) fn open(
         .hwnd()
         .map_err(|e| format!("could not get the native window handle: {e}"))?
         .0 as isize;
-    // Parent to the top-level window so the video is a sibling of the WebView2
-    // host, parked at HWND_BOTTOM. The window is transparent, so the webview's
-    // page (which paints the in-window controls) composites above the video
-    // while the native picture shows through everywhere the page paints
-    // nothing. That keeps the video under the close/restore/minimize buttons
-    // and visible instead of hidden behind an opaque surface.
-    let parent = top_level;
+    // The picture lives in its own borderless top-level popup parked directly
+    // behind the transparent app window. WebView2's transparent page reveals
+    // whatever sits behind the app window in the desktop z-order, and that is
+    // this popup, so the native video shows through everywhere the page paints
+    // nothing while the page's controls stay on top.
     let scale = window.scale_factor().unwrap_or(1.0);
     let px = (x * scale).round() as i32;
     let py = (y * scale).round() as i32;
     let pw = ((w * scale).round() as i32).max(2);
     let ph = ((h * scale).round() as i32).max(2);
 
-    let child = mpv::on_main_thread(app, move || unsafe {
-        mpv::create_video_child_rect(parent, px, py, pw, ph)
+    let surface = mpv::on_main_thread(app, move || unsafe {
+        mpv::create_video_surface(top_level, px, py, pw, ph)
     })??;
+    let child = surface.hwnd();
 
     let mut last_error = "no video output could be started".to_string();
     let mut opened = None;
@@ -713,7 +728,7 @@ pub(crate) fn open(
     }
 
     let Some((api, mpv, plan)) = opened else {
-        let _ = mpv::on_main_thread(app, move || unsafe { mpv::destroy_video_child(child) });
+        let _ = mpv::on_main_thread(app, move || surface.destroy());
         return Err(last_error);
     };
     {
@@ -723,7 +738,7 @@ pub(crate) fn open(
         *guard = Some(Session {
             api,
             mpv,
-            child,
+            surface,
             path: path.to_string(),
             plan,
             rect: (x, y, w, h),
@@ -956,7 +971,7 @@ pub fn player_fix_video(app: tauri::AppHandle) -> Result<PlayerStatus, String> {
             .map(|v| v == "yes" || v == "true")
             .unwrap_or(false);
         (
-            session.child,
+            session.surface.hwnd(),
             session.path.clone(),
             session.plan,
             session.rect,
@@ -994,11 +1009,15 @@ pub fn player_fix_video(app: tauri::AppHandle) -> Result<PlayerStatus, String> {
     }
     let _ = apply_aspect(&api, mpv, &aspect);
     // The old instance is only dropped once the replacement is live.
-    if let Some(old) = take_session() {
-        old.api.terminate(old.mpv);
-    }
+    let Some(old) = take_session() else {
+        api.terminate(mpv);
+        return Err("no video is open".to_string());
+    };
+    old.api.terminate(old.mpv);
+    let surface = old.surface;
+    let (surface_hwnd, owner) = (surface.hwnd(), surface.owner());
     mpv::on_main_thread(&app, move || unsafe {
-        mpv::raise_video_child(child);
+        mpv::sync_video_surface(surface_hwnd, owner);
     })?;
     let mut guard = SESSION
         .lock()
@@ -1006,7 +1025,7 @@ pub fn player_fix_video(app: tauri::AppHandle) -> Result<PlayerStatus, String> {
     *guard = Some(Session {
         api,
         mpv,
-        child,
+        surface,
         path,
         plan,
         rect,
@@ -1311,17 +1330,21 @@ pub fn player_media_info() -> Result<String, String> {
     ))
 }
 
-/// Re-parks the native video surface at the bottom of the window's z-order
-/// (below the transparent webview) after it was hidden or recreated.
+/// Re-parks the native video popup right behind the app window after it was
+/// hidden, recreated or brought back to the front.
 #[tauri::command]
 pub fn player_raise() -> Result<(), String> {
-    let child = SESSION
-        .lock()
-        .map_err(|_| "player lock was poisoned".to_string())?
-        .as_ref()
-        .map(|s| s.child)
-        .unwrap_or(0);
-    unsafe { mpv::raise_video_child(child) };
+    let pair = {
+        let guard = SESSION
+            .lock()
+            .map_err(|_| "player lock was poisoned".to_string())?;
+        guard
+            .as_ref()
+            .map(|session| (session.surface.hwnd(), session.surface.owner()))
+    };
+    if let Some((hwnd, owner)) = pair {
+        unsafe { mpv::sync_video_surface(hwnd, owner) };
+    }
     Ok(())
 }
 
@@ -1489,22 +1512,24 @@ pub async fn player_set_rect(
     w: f64,
     h: f64,
 ) -> Result<(), String> {
-    let child = {
-        let guard = SESSION
+    let (surface, owner) = {
+        let mut guard = SESSION
             .lock()
             .map_err(|_| "player lock was poisoned".to_string())?;
-        match guard.as_ref() {
-            Some(session) => session.child,
+        match guard.as_mut() {
+            Some(session) => {
+                session.rect = (x, y, w, h);
+                (session.surface.hwnd(), session.surface.owner())
+            }
             None => return Ok(()),
         }
     };
-    let scale = window.scale_factor().unwrap_or(1.0);
-    let px = (x * scale).round() as i32;
-    let py = (y * scale).round() as i32;
-    let pw = ((w * scale).round() as i32).max(2);
-    let ph = ((h * scale).round() as i32).max(2);
+    let _ = (&window, x, y, w, h);
+    // The picture popup always covers the app window's client area (the
+    // player surface is `inset: 0`), so a sync is all a new rectangle needs.
+    // It runs right away instead of waiting for the watcher's next tick.
     mpv::on_main_thread(&app, move || unsafe {
-        mpv::resize_video_child(child, px, py, pw, ph);
+        mpv::sync_video_surface(surface, owner);
     })
 }
 

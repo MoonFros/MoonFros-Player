@@ -1,19 +1,15 @@
-- Player overhaul (PC and Android): the video now fills its own full-window layer behind the controls, so showing or hiding controls, opening menus, changing aspect or subtitles never clips, moves or resizes the picture
-- Fullscreen is now separate from controls: on PC, moving the mouse only shows the controls, clicks and seeks never leave fullscreen, and the cursor hides with the controls after a pause
+- Fixed Windows/PC video playback: the picture now renders inside the player again instead of showing only sound with a transparent video area
+- PC player: playback controls (picture-in-picture, full screen, speed) are separated from the application window buttons (minimize, maximize, close), and the full-screen X closes only the player back to the movie or series page
+- Player overhaul (PC and Android): the video fills its own full-window layer behind the controls, so showing or hiding controls, opening menus, changing aspect or subtitles never clips, moves or resizes the picture
+- Fullscreen is separate from controls: on PC, moving the mouse only shows the controls, clicks and seeks never leave fullscreen, and the cursor hides with the controls after a pause
 - Aspect modes Fit / Fill / Stretch / Original / Auto / Zoom, with subtitles kept inside the picture
-- Picture-in-picture: the small window takes the video's shape and the picture fills it edge to edge, like the phone player; controls only overlay it and never move the picture
-- Android player: plays full screen at once (no fullscreen button, no size jump), supports portrait, landscape and auto rotation, a rotation toggle and a remembered choice
-- Android gestures: single tap for controls, double tap left/right to seek with an on-screen counter, swipe to seek, swipe for volume and brightness, long press for 2x speed, and a screen lock with a clear unlock button
-- Android player panels: touch-friendly sheets for audio, subtitles (size, colour, outline, position, external file), speed presets, aspect, video fixes, bookmarks, playback info and player settings
-- Mobile library is now your device folders: open a folder and walk into sub-folders to pick a video, like a file manager; Home still arranges the found videos and series in rows
-- MediaStore fallback now works: the app asks for the video library permission on Android 10+ (video permission on Android 13+, storage permission on older versions); saying no still scans the picked folder
-- Share to and Open With: send a video from another app to MoonFros Player, or share the video that is playing
-- Auto-find metadata: searches matches for movies and series that have no metadata yet (AniList for anime, TMDB key for the rest), runs quietly in the background and has an Auto-find button in Settings
-- Remove movie and Remove series: a confirmed button on each movie and series page removes the title from the library; files on disk are never deleted and a later scan can add them again
-- Library status cleanup: missing files, missing folders and disconnected drives are announced once, resolved items leave the active list, and handled new-file notices stay gone after a restart
-- PC scans ignore files that are not videos, and old non-video rows are removed from the library without touching files
-- Updates: a new-release popup shows the version, the change list from the release notes and the download button; "Later" is remembered and Android opens the APK link in the browser
-- Version 1.4.0 for Windows and Android (Android version code 1004000)
+- Picture-in-picture: the small window takes the video's shape and the picture fills it edge to edge, with controls only overlaid on top
+- PC missing content: a card grid with checkboxes, Select all and bulk removal behind one confirmation; removing an item from the library never deletes files on disk
+- PC library: right-click a movie or series card to Remove from Library, the A-Z browser has its own independent scroll area, and Scan for Changes reports newly added titles
+- PC scans use a strict, case-insensitive video whitelist and skip Recycle Bin, system, application-data, temp and cache folders, so audio, subtitles, images, executables, libraries and archives are never imported
+- Auto-find metadata: finds matches for movies and series without metadata (AniList for anime, TMDB key for the rest), runs quietly in the background and has an Auto-find button in Settings
+- Remove movie and Remove series: a confirmed button on each movie and series page removes the title from the library without deleting files; the new-release popup lists the release notes and download button
+- Android player and mobile library: full-screen player with portrait, landscape and auto rotation, gestures, screen lock and touch panels; device-folder browser, MediaStore fallback, Share to and Open With; Version 1.4.0 for Windows and Android (Android version code 1004000)
 
 ## Android install help
 

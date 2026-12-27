@@ -135,10 +135,13 @@ impl ParsedMedia {
     }
 }
 
+// Strict scan whitelist: real video containers and elementary video streams
+// only. Audio-only files (mp3, mp2, flac, ...), subtitles, images, archives,
+// installers and executables are intentionally absent.
 const VIDEO_EXTENSIONS: &[&str] = &[
     "mkv", "mp4", "m4v", "avi", "mov", "wmv", "flv", "webm", "mpg", "mpeg", "ts", "m2ts", "mts",
     "vob", "ogm", "ogv", "rmvb", "divx", "asf", "3gp", "3g2", "f4v", "rm", "ram",
-    "nsv", "nuv", "dat", "m2v", "mp2", "mpe", "mpv", "m2p", "ps", "m2t",
+    "nsv", "nuv", "m2v", "mpe", "mpv", "m2p", "m2t",
     "dvr-ms", "wtv", "xvid", "h264", "h265", "hevc", "vp8", "vp9", "av1",
 ];
 

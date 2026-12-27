@@ -7,22 +7,24 @@
 
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use libloading::{Library, Symbol};
 use serde::Serialize;
-use windows_sys::Win32::Foundation::{HWND, RECT};
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, EnumChildWindows, GetClassNameW, GetParent,
-    ShowWindow,
-    GetClientRect, LoadCursorW, MoveWindow, RegisterClassW, SetWindowPos, CS_OWNDC, HWND_BOTTOM,
-    IDC_ARROW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, WS_CHILD, WS_CLIPSIBLINGS,
-    SW_HIDE, WS_VISIBLE, WNDCLASSW,
-};
-use windows_sys::Win32::Graphics::Gdi::{
-    RedrawWindow, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW,
-};
+use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
+use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows, GetClassNameW, GetClientRect,
+    GetWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
+    LoadCursorW, RegisterClassW, SetWindowPos, ShowWindow, CS_OWNDC, GW_HWNDPREV, HWND_BOTTOM,
+    IDC_ARROW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, WS_CHILD,
+    WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
+    WNDCLASSW,
+};
 
 // ---------------------------------------------------------------------------
 // mpv C API subset
@@ -413,26 +415,252 @@ pub(crate) unsafe fn raise_video_child(child: isize) {
     );
 }
 
-pub(crate) unsafe fn resize_video_child(child: isize, x: i32, y: i32, width: i32, height: i32) {
-    MoveWindow(child as HWND, x, y, width.max(1), height.max(1), 1);
-    raise_video_child(child);
+// ---------------------------------------------------------------------------
+// Player video surface (top-level popup parked behind the app window)
+// ---------------------------------------------------------------------------
+
+/// The player's native video surface.
+///
+/// WebView2 only composites against its own top-level window: a transparent
+/// page reveals the bare window behind the webview, never a sibling child
+/// window. So the picture lives in its own borderless top-level popup with
+/// `WS_EX_NOACTIVATE` that is kept directly *behind* the app window in the
+/// top-level z-order. The app window is transparent (`transparent: true` in
+/// tauri.conf.json, DWM blur-behind), so wherever the player page paints
+/// nothing the popup's picture shows through, while the page's opaque
+/// controls are drawn on top of it.
+pub(crate) struct VideoSurface {
+    hwnd: isize,
+    owner: isize,
+    closed: Arc<AtomicBool>,
 }
 
-/// Forces Windows to paint `hwnd` and all of its children again right now, so
-/// no leftover video pixels stay on screen after the surface is removed.
-unsafe fn repaint_tree(hwnd: HWND) {
-    RedrawWindow(
-        hwnd,
-        std::ptr::null(),
+impl VideoSurface {
+    pub(crate) fn hwnd(&self) -> isize {
+        self.hwnd
+    }
+
+    pub(crate) fn owner(&self) -> isize {
+        self.owner
+    }
+
+    /// Stops the watcher and destroys the popup. Must run on the UI thread.
+    pub(crate) fn destroy(self) {
+        self.closed.store(true, Ordering::SeqCst);
+        unsafe { destroy_video_surface(self.hwnd) };
+    }
+}
+
+/// Creates the player's top-level video popup parked directly behind `owner`.
+/// The initial rectangle is at physical client coordinates `(x, y, width,
+/// height)` of the app window. Must run on the UI thread.
+pub(crate) unsafe fn create_video_surface(
+    owner: isize,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+) -> Result<VideoSurface, String> {
+    if owner == 0 {
+        return Err("the app window has no native handle yet".into());
+    }
+
+    let instance = GetModuleHandleW(std::ptr::null());
+    if instance.is_null() {
+        return Err(format!(
+            "GetModuleHandleW failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+
+    let class_name: Vec<u16> = VIDEO_CLASS.encode_utf16().collect();
+    let wc = WNDCLASSW {
+        style: CS_OWNDC,
+        lpfnWndProc: Some(DefWindowProcW),
+        cbClsExtra: 0,
+        cbWndExtra: 0,
+        hInstance: instance,
+        hIcon: std::ptr::null_mut(),
+        // A null background brush means Windows never paints behind libmpv,
+        // so there is no white flash on resize.
+        hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
+        hbrBackground: std::ptr::null_mut(),
+        lpszMenuName: std::ptr::null(),
+        lpszClassName: class_name.as_ptr(),
+    };
+    // A zero return means "failed", except when our class already exists.
+    RegisterClassW(&wc);
+
+    let owner_hwnd = owner as HWND;
+    let mut origin = POINT { x: 0, y: 0 };
+    if ClientToScreen(owner_hwnd, &mut origin) == 0 {
+        return Err(format!(
+            "ClientToScreen failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let sx = origin.x + x;
+    let sy = origin.y + y;
+    let width = width.max(2);
+    let height = height.max(2);
+
+    // WS_EX_TOOLWINDOW keeps the popup out of the taskbar and Alt+Tab;
+    // WS_EX_NOACTIVATE stops it from ever taking focus from the overlay.
+    let surface = CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        class_name.as_ptr(),
+        class_name.as_ptr(),
+        WS_POPUP | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
+        sx,
+        sy,
+        width,
+        height,
         std::ptr::null_mut(),
-        RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW | RDW_ALLCHILDREN,
+        std::ptr::null_mut(),
+        instance,
+        std::ptr::null(),
     );
+    if surface.is_null() {
+        return Err(format!(
+            "CreateWindowExW failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+
+    // Park it directly behind the app window without activating it.
+    SetWindowPos(
+        surface,
+        owner_hwnd,
+        sx,
+        sy,
+        width,
+        height,
+        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+    );
+
+    let closed = Arc::new(AtomicBool::new(false));
+    let stop = closed.clone();
+    let hwnd = surface as isize;
+    // Glues the picture to the app window while it is dragged, resized,
+    // maximized, sent to fullscreen, minimized or brought back to the front.
+    std::thread::spawn(move || {
+        while !stop.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(40));
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            unsafe { sync_video_surface(hwnd, owner) };
+        }
+    });
+
+    Ok(VideoSurface {
+        hwnd,
+        owner,
+        closed,
+    })
 }
 
-/// Counts the native video surfaces under `top`. Used by the on-screen test
-/// to prove that closing the player leaves no window behind.
-pub(crate) unsafe fn count_video_children(top: isize) -> u32 {
+/// Aligns the video popup with the app window's client area and keeps it
+/// directly below the app window in the top-level z-order. Hides it while the
+/// app window is minimized or hidden so the picture never floats alone on the
+/// desktop. Safe to call from any thread.
+pub(crate) unsafe fn sync_video_surface(surface: isize, owner: isize) {
+    if surface == 0 || owner == 0 {
+        return;
+    }
+    let s = surface as HWND;
+    let o = owner as HWND;
+    if IsWindow(s) == 0 || IsWindow(o) == 0 {
+        return;
+    }
+    if IsIconic(o) != 0 || IsWindowVisible(o) == 0 {
+        if IsWindowVisible(s) != 0 {
+            ShowWindow(s, SW_HIDE);
+        }
+        return;
+    }
+
+    let mut client = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    if GetClientRect(o, &mut client) == 0 {
+        return;
+    }
+    let width = (client.right - client.left).max(1);
+    let height = (client.bottom - client.top).max(1);
+    let mut origin = POINT { x: 0, y: 0 };
+    if ClientToScreen(o, &mut origin) == 0 {
+        return;
+    }
+    let mut current = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    let _ = GetWindowRect(s, &mut current);
+    let geometry_ok = current.left == origin.x
+        && current.top == origin.y
+        && current.right - current.left == width
+        && current.bottom - current.top == height;
+    if IsWindowVisible(s) == 0 || !geometry_ok {
+        // Inserting after `owner` puts the popup directly below the app
+        // window and above every other top-level window.
+        SetWindowPos(
+            s,
+            o,
+            origin.x,
+            origin.y,
+            width,
+            height,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+    } else {
+        // Walk upward from the popup to the app window. Hidden helper windows
+        // (for example the IME window Windows inserts above every top-level
+        // window) do not hide the picture; a visible top-level window between
+        // the two does. In that case slide the picture back right underneath
+        // the app window.
+        let mut cursor = GetWindow(s, GW_HWNDPREV);
+        let mut another_window_between = true;
+        while !cursor.is_null() {
+            if cursor == o {
+                another_window_between = false;
+                break;
+            }
+            if IsWindowVisible(cursor) != 0 {
+                break;
+            }
+            cursor = GetWindow(cursor, GW_HWNDPREV);
+        }
+        if another_window_between {
+            SetWindowPos(s, o, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+    }
+}
+
+/// Hides and destroys the video popup. Must run on the UI thread.
+pub(crate) unsafe fn destroy_video_surface(surface: isize) {
+    if surface == 0 {
+        return;
+    }
+    let hwnd = surface as HWND;
+    ShowWindow(hwnd, SW_HIDE);
+    DestroyWindow(hwnd);
+}
+
+/// Counts the native video surfaces still open for this process. Used by the
+/// on-screen test to prove that closing the player leaves no window behind.
+pub(crate) unsafe fn count_video_children(_top: isize) -> u32 {
     unsafe extern "system" fn count(hwnd: HWND, lparam: isize) -> i32 {
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid != GetCurrentProcessId() {
+            return 1;
+        }
         let mut name = [0u16; 64];
         let len = GetClassNameW(hwnd, name.as_mut_ptr(), name.len() as i32);
         if len > 0 {
@@ -444,25 +672,8 @@ pub(crate) unsafe fn count_video_children(top: isize) -> u32 {
         1
     }
     let mut found: u32 = 0;
-    EnumChildWindows(top as HWND, Some(count), &mut found as *mut u32 as isize);
+    EnumWindows(Some(count), &mut found as *mut u32 as isize);
     found
-}
-
-pub(crate) unsafe fn destroy_video_child(child: isize) {
-    if child == 0 {
-        return;
-    }
-    let hwnd = child as HWND;
-    let parent = GetParent(hwnd);
-    ShowWindow(hwnd, SW_HIDE);
-    DestroyWindow(hwnd);
-    if !parent.is_null() {
-        repaint_tree(parent);
-        let top = GetParent(parent);
-        if !top.is_null() {
-            repaint_tree(top);
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------

@@ -438,12 +438,14 @@ function EntryCard({
   onInfo,
   onDetails,
   onRemove,
+  onMenu,
 }: {
   entry: LibEntry;
   onPlay: (path: string, startSeconds: number) => void;
   onInfo: (path: string) => void;
   onDetails?: (entry: LibEntry) => void;
   onRemove?: (entry: LibEntry) => void;
+  onMenu?: (entry: LibEntry, x: number, y: number) => void;
 }) {
   const resume = resumeAt(entry);
   const poster = useArtwork(entry.meta_poster);
@@ -451,7 +453,15 @@ function EntryCard({
     ? Math.min(100, (entry.position_ms / entry.duration_ms) * 100)
     : 0;
   return (
-    <div className="mf-card mf-card-poster" title={entry.path}>
+    <div
+      className="mf-card mf-card-poster"
+      title={entry.path}
+      onContextMenu={(e) => {
+        if (!onMenu) return;
+        e.preventDefault();
+        onMenu(entry, e.clientX, e.clientY);
+      }}
+    >
       <button
         onClick={() => (onDetails ? onDetails(entry) : onPlay(entry.path, resume))}
         title={onDetails ? "Open details" : "Play"}
@@ -525,11 +535,15 @@ function EntrySection({
   entries,
   onPlay,
   onInfo,
+  onRemove,
+  onMenu,
 }: {
   title: string;
   entries: LibEntry[];
   onPlay: (path: string, startSeconds: number) => void;
   onInfo: (path: string) => void;
+  onRemove?: (entry: LibEntry) => void;
+  onMenu?: (entry: LibEntry, x: number, y: number) => void;
 }) {
   if (entries.length === 0) return null;
   return (
@@ -544,6 +558,8 @@ function EntrySection({
             entry={entry}
             onPlay={onPlay}
             onInfo={onInfo}
+            onRemove={onRemove}
+            onMenu={onMenu}
           />
         ))}
       </div>
@@ -633,16 +649,26 @@ function SeriesCard({
   onOpen,
   onInfo,
   onRemove,
+  onMenu,
 }: {
   group: SeriesGroup;
   onOpen: (group: SeriesGroup) => void;
   onInfo: (path: string) => void;
   onRemove?: (group: SeriesGroup) => void;
+  onMenu?: (group: SeriesGroup, x: number, y: number) => void;
 }) {
   const percent = seriesProgress(group);
   const poster = useArtwork(group.poster);
   return (
-    <div className="mf-card mf-card-poster" title={`Folder: ${group.folderTitle}`}>
+    <div
+      className="mf-card mf-card-poster"
+      title={`Folder: ${group.folderTitle}`}
+      onContextMenu={(e) => {
+        if (!onMenu) return;
+        e.preventDefault();
+        onMenu(group, e.clientX, e.clientY);
+      }}
+    >
       <button onClick={() => onOpen(group)} className="block h-full w-full text-left">
         <div className="mf-card-image" style={{ aspectRatio: "2 / 3" }}>
           {poster ? (
@@ -1426,6 +1452,10 @@ function MovieDetail({
   );
 }
 
+type CardMenuState =
+  | { kind: "entry"; x: number; y: number; entry: LibEntry }
+  | { kind: "series"; x: number; y: number; group: SeriesGroup };
+
 function Library({
   db,
   dbError,
@@ -1474,8 +1504,27 @@ function Library({
   const [pendingRemove, setPendingRemove] = useState<string | null>(null);
   const [pendingRemoveItem, setPendingRemoveItem] = useState<number | null>(null);
   const [selectedMissing, setSelectedMissing] = useState<Set<number>>(new Set());
+  const [confirmMissing, setConfirmMissing] = useState<number[] | null>(null);
+  const [cardMenu, setCardMenu] = useState<CardMenuState | null>(null);
   const [busyFolder, setBusyFolder] = useState<number | null>(null);
   const [cleanup, setCleanup] = useState<CleanupReport | null>(null);
+  const azListRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!cardMenu) return;
+    const closeOnKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setCardMenu(null);
+    };
+    const close = () => setCardMenu(null);
+    window.addEventListener("keydown", closeOnKey);
+    window.addEventListener("resize", close);
+    window.addEventListener("blur", close);
+    return () => {
+      window.removeEventListener("keydown", closeOnKey);
+      window.removeEventListener("resize", close);
+      window.removeEventListener("blur", close);
+    };
+  }, [cardMenu]);
 
   const reload = useCallback(async () => {
     try {
@@ -1604,6 +1653,7 @@ function Library({
     try {
       const report = await invoke<ReconcileReport>("library_reconcile", { folderId: null });
       const bits = [`${report.scanned} folder${report.scanned === 1 ? "" : "s"} checked`];
+      if (report.added > 0) bits.push(`${report.added} added`);
       if (report.discovered > 0) bits.push(`${report.discovered} new for review`);
       if (report.moved > 0) bits.push(`${report.moved} moved`);
       if (report.missing > 0) bits.push(`${report.missing} missing`);
@@ -1745,22 +1795,52 @@ function Library({
     }
   }
 
-  async function removeSelectedMissing() {
+  async function removeMissingItems(ids: number[]) {
     setError(null);
-    if (selectedMissing.size === 0) return;
+    if (ids.length === 0) return;
     try {
       let count = 0;
-      for (const mediaItemId of selectedMissing) {
+      for (const mediaItemId of ids) {
         await invoke("library_item_remove", { mediaItemId });
         count++;
       }
-      setSelectedMissing(new Set());
+      setSelectedMissing((prev) => {
+        const next = new Set(prev);
+        for (const id of ids) next.delete(id);
+        return next;
+      });
+      setConfirmMissing(null);
+      setPendingRemoveItem(null);
       setNotice({ kind: "ok", text: `Removed ${count} missing item(s) from the library. Files on disk were not touched.` });
       await reload();
       onLibraryChanged();
     } catch (e) {
       setNotice({ kind: "warn", text: String(e) });
     }
+  }
+
+  async function removeSelectedMissing() {
+    if (selectedMissing.size === 0) return;
+    await removeMissingItems([...selectedMissing]);
+    setSelectedMissing(new Set());
+  }
+
+  function openEntryMenu(entry: LibEntry, x: number, y: number) {
+    setCardMenu({
+      kind: "entry",
+      entry,
+      x: Math.max(8, Math.min(x, window.innerWidth - 236)),
+      y: Math.max(8, Math.min(y, window.innerHeight - 112)),
+    });
+  }
+
+  function openSeriesMenu(group: SeriesGroup, x: number, y: number) {
+    setCardMenu({
+      kind: "series",
+      group,
+      x: Math.max(8, Math.min(x, window.innerWidth - 236)),
+      y: Math.max(8, Math.min(y, window.innerHeight - 112)),
+    });
   }
 
   async function removeEntry(entry: LibEntry) {
@@ -1884,13 +1964,22 @@ function Library({
           onOpen={(group) => onOpenSeries(group.key, null)}
           onInfo={onInfo}
           onRemove={removeSeriesFromCard}
+          onMenu={onAndroid() ? undefined : openSeriesMenu}
         />
       ),
     })),
     ...movies.map((e) => ({
       key: `m:${e.id}`,
       title: e.meta_title ?? e.title,
-      node: <EntryCard entry={e} onPlay={onPlay} onInfo={onInfo} onRemove={removeEntry} />,
+      node: (
+        <EntryCard
+          entry={e}
+          onPlay={onPlay}
+          onInfo={onInfo}
+          onRemove={removeEntry}
+          onMenu={onAndroid() ? undefined : openEntryMenu}
+        />
+      ),
     })),
   ];
   const azMap = new Map<string, typeof browseCards>();
@@ -1905,6 +1994,11 @@ function Library({
     letter,
     items: azMap.get(letter)!.sort((a, b) => a.title.localeCompare(b.title, undefined, { sensitivity: "base" })),
   }));
+  const activeSelectedMissing = (maint?.missing ?? [])
+    .filter((m) => selectedMissing.has(m.media_item_id))
+    .map((m) => m.media_item_id);
+  const allMissingSelected =
+    !!maint && maint.missing.length > 0 && activeSelectedMissing.length === maint.missing.length;
 
   return (
     <div className="mf-page-inner space-y-5">
@@ -1950,7 +2044,186 @@ function Library({
           </p>
         )}
 
-        {maint && maint.missing.length > 0 && (
+        {maint && maint.missing.length > 0 && !onAndroid() && (
+          <section
+            aria-label="Missing content"
+            className="rounded-xl border border-amber-400/40 bg-[var(--mf-panel)] p-4"
+          >
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="text-sm font-semibold text-[var(--mf-text)]">
+                Missing content{" "}
+                <span className="ml-1 text-[var(--mf-text-4)]">{maint.missing.length}</span>
+              </h2>
+              <span className="text-[11px] text-[var(--mf-text-3)]">
+                Select titles to clean up the library. Nothing is deleted from disk.
+              </span>
+              <div className="mf-missing-actions ml-auto flex flex-wrap items-center gap-2">
+                <label className="mf-missing-selectall inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-[var(--mf-line-2)] px-2 py-1 text-[11px] text-[var(--mf-text-2)]">
+                  <input
+                    type="checkbox"
+                    checked={allMissingSelected}
+                    onChange={(e) => {
+                      if (e.target.checked) {
+                        setSelectedMissing(new Set(maint.missing.map((m) => m.media_item_id)));
+                      } else {
+                        setSelectedMissing(new Set());
+                      }
+                    }}
+                    className="h-4 w-4 accent-red-400"
+                  />
+                  Select all
+                </label>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (activeSelectedMissing.length > 0) setConfirmMissing(activeSelectedMissing);
+                  }}
+                  disabled={activeSelectedMissing.length === 0}
+                  className="rounded-md border border-red-400/60 px-2.5 py-1 text-[11px] font-medium text-red-400 transition hover:bg-red-500/10 disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  Remove selected ({activeSelectedMissing.length})
+                </button>
+              </div>
+            </div>
+
+            {confirmMissing && confirmMissing.length > 0 && (
+              <div
+                role="alertdialog"
+                aria-label="Confirm removing missing titles"
+                className="mf-missing-confirm mt-3 flex flex-wrap items-center gap-2 rounded-lg border border-red-400/50 bg-red-500/10 px-3 py-2 text-xs text-[var(--mf-text)]"
+              >
+                <span>
+                  Remove {confirmMissing.length} selected {confirmMissing.length === 1 ? "title" : "titles"} from the library?
+                  Files on disk are not touched, and a later scan can add them again.
+                </span>
+                <div className="ml-auto flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void removeMissingItems(confirmMissing)}
+                    className="rounded-md border border-red-400/70 bg-red-500/20 px-2.5 py-1 text-[11px] font-medium text-red-200 transition hover:bg-red-500/30"
+                  >
+                    Confirm remove
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmMissing(null)}
+                    className="rounded-md border border-[var(--mf-line-2)] px-2.5 py-1 text-[11px] text-[var(--mf-text-2)] transition hover:bg-[var(--mf-hover)]"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            )}
+
+            <div className="mf-missing-grid mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+              {maint.missing.map((item) => {
+                const status = item.folder_status;
+                const badge =
+                  status === "available"
+                    ? "border-red-400/50 text-red-400"
+                    : status === "drive_disconnected"
+                      ? "border-amber-400/60 text-amber-300"
+                      : "border-orange-400/60 text-orange-300";
+                const busyFolderRow = busyFolder === item.folder_id;
+                const checked = selectedMissing.has(item.media_item_id);
+                return (
+                  <article
+                    key={item.file_id}
+                    data-missing-id={item.media_item_id}
+                    className={
+                      "mf-missing-card flex min-w-0 flex-col rounded-xl border bg-[var(--mf-panel-2)] p-3 transition " +
+                      (checked ? "border-red-400/60" : "border-[var(--mf-line)]")
+                    }
+                  >
+                    <div className="flex items-start gap-2">
+                      <input
+                        type="checkbox"
+                        aria-label={`Select missing title ${item.title}`}
+                        checked={checked}
+                        onChange={(e) => {
+                          setSelectedMissing((prev) => {
+                            const next = new Set(prev);
+                            if (e.target.checked) next.add(item.media_item_id);
+                            else next.delete(item.media_item_id);
+                            return next;
+                          });
+                        }}
+                        className="mt-0.5 h-4 w-4 shrink-0 accent-red-400"
+                      />
+                      <div className="min-w-0 flex-1">
+                        <span className="block truncate text-xs font-semibold text-[var(--mf-text)]" title={item.title}>
+                          {item.title}
+                        </span>
+                        <span
+                          className="mt-1 block truncate font-mono text-[10px] text-[var(--mf-text-3)]"
+                          title={item.relative_path}
+                        >
+                          {item.relative_path}
+                        </span>
+                        <span
+                          className="mt-0.5 block truncate font-mono text-[10px] text-[var(--mf-text-4)]"
+                          title={item.folder}
+                        >
+                          {item.folder}
+                        </span>
+                      </div>
+                      <span className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${badge}`}>
+                        {folderStatusLabel(status)}
+                      </span>
+                    </div>
+                    <div className="mt-3 flex flex-wrap gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => void checkMissing(item)}
+                        disabled={busyFolderRow}
+                        className="rounded-md border border-[var(--mf-line-2)] px-2 py-1 text-[11px] text-[var(--mf-text-2)] transition hover:bg-[var(--mf-hover)] disabled:opacity-40"
+                      >
+                        Check Again
+                      </button>
+                      {status === "available" && (
+                        <button
+                          type="button"
+                          onClick={() => void locateMissingItem(item)}
+                          className="rounded-md border border-[var(--mf-line-2)] px-2 py-1 text-[11px] text-[var(--mf-text-2)] transition hover:bg-[var(--mf-hover)]"
+                        >
+                          Locate File…
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => void locateMissingFolder(item)}
+                        disabled={busyFolderRow}
+                        className="rounded-md border border-[var(--mf-line-2)] px-2 py-1 text-[11px] text-[var(--mf-text-2)] transition hover:bg-[var(--mf-hover)] disabled:opacity-40"
+                      >
+                        Locate Folder…
+                      </button>
+                      {status === "available" && (
+                        <button
+                          type="button"
+                          onClick={() => void ignoreMissing(item)}
+                          title="Keep it in the library and hide this warning"
+                          className="rounded-md border border-[var(--mf-line-2)] px-2 py-1 text-[11px] text-[var(--mf-text-2)] transition hover:bg-[var(--mf-hover)]"
+                        >
+                          Ignore
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setConfirmMissing([item.media_item_id])}
+                        title="Remove from the library only; the file on disk is untouched"
+                        className="ml-auto rounded-md border border-red-400/50 px-2 py-1 text-[11px] text-red-400 transition hover:bg-red-500/10"
+                      >
+                        Remove from Library
+                      </button>
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          </section>
+        )}
+
+        {maint && maint.missing.length > 0 && onAndroid() && (
           <section
             aria-label="Missing content"
             className="rounded-xl border border-amber-400/40 bg-[var(--mf-panel)] p-4"
@@ -2363,6 +2636,8 @@ function Library({
                         group={g}
                         onOpen={(group) => onOpenSeries(group.key, null)}
                         onInfo={onInfo}
+                        onRemove={onAndroid() ? undefined : removeSeriesFromCard}
+                        onMenu={onAndroid() ? undefined : openSeriesMenu}
                       />
                     ))}
                   </div>
@@ -2397,8 +2672,8 @@ function Library({
                       Browse A–Z <span className="ml-1 text-[var(--mf-text-4)]">{browseCards.length}</span>
                     </h2>
                   </div>
-                  <div className="mf-az-wrap mt-2">
-                    <div className="mf-az-list">
+                  <div className={"mf-az-wrap mt-2" + (onAndroid() ? "" : " is-desktop")}>
+                    <div className="mf-az-list" ref={azListRef}>
                       <div className="mf-grid-5">
                         {azGroups.map((group) => (
                           <Fragment key={group.letter}>
@@ -2412,12 +2687,21 @@ function Library({
                     </div>
                     <AlphabetIndex
                       letters={azLetters}
-                      onPick={(letter) =>
-                        document.getElementById(`letter-${letter}`)?.scrollIntoView({
+                      onPick={(letter) => {
+                        const list = azListRef.current;
+                        const target = document.getElementById(`letter-${letter}`);
+                        if (!onAndroid() && list && target) {
+                          // Desktop: the A-Z browser is its own scroll area, so
+                          // jumping a letter never moves the main library page.
+                          const top = list.scrollTop + target.getBoundingClientRect().top - list.getBoundingClientRect().top;
+                          list.scrollTo({ top: Math.max(0, top), behavior: "smooth" });
+                          return;
+                        }
+                        target?.scrollIntoView({
                           behavior: "smooth",
                           block: "start",
-                        })
-                      }
+                        });
+                      }}
                     />
                   </div>
                 </section>
@@ -2427,6 +2711,8 @@ function Library({
                 entries={others}
                 onPlay={onPlay}
                 onInfo={onInfo}
+                onRemove={onAndroid() ? undefined : removeEntry}
+                onMenu={onAndroid() ? undefined : openEntryMenu}
               />
             </>
           )}
@@ -2438,6 +2724,50 @@ function Library({
                 ? `${view?.files ?? 0} files · schema v${db.schema_version}`
                 : ""}
           </p>
+
+          {cardMenu && (
+            <div
+              className="mf-ctx-backdrop"
+              onPointerDown={() => setCardMenu(null)}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                setCardMenu(null);
+              }}
+            >
+              <div
+                className="mf-ctx-menu"
+                role="menu"
+                aria-label={
+                  cardMenu.kind === "entry"
+                    ? `Actions for ${cardMenu.entry.meta_title ?? cardMenu.entry.title}`
+                    : `Actions for ${cardMenu.group.title}`
+                }
+                style={{ left: cardMenu.x, top: cardMenu.y }}
+                onPointerDown={(e) => e.stopPropagation()}
+                onContextMenu={(e) => e.preventDefault()}
+              >
+                <div className="mf-ctx-title">
+                  {cardMenu.kind === "entry"
+                    ? (cardMenu.entry.meta_title ?? cardMenu.entry.title)
+                    : cardMenu.group.title}
+                </div>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="mf-ctx-danger"
+                  onClick={() => {
+                    const menu = cardMenu;
+                    setCardMenu(null);
+                    if (menu.kind === "entry") void removeEntry(menu.entry);
+                    else void removeSeriesFromCard(menu.group);
+                  }}
+                >
+                  <Icon name="trash" size={14} /> Remove from Library
+                </button>
+                <span className="mf-ctx-note">Files on disk are not touched.</span>
+              </div>
+            </div>
+          )}
 
     </div>
   );

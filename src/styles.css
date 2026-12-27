@@ -814,6 +814,68 @@ button, a, input, select, .mf-card, .mf-panel, .mf-rail-item, .mf-row-track {
 .mf-az-list .mf-card { width: 100%; }
 .mf-az-list .mf-card .mf-card-image { aspect-ratio: 1 / 1 !important; }
 
+/* Desktop: the A-Z browser is its own scroll area. Letter jumps and wheel
+   scrolling inside it never move the main library page, and vice versa. */
+.mf-az-wrap.is-desktop .mf-az-list {
+  max-height: clamp(300px, 56vh, 620px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 2px 8px 6px 2px;
+  scrollbar-gutter: stable;
+}
+.mf-az-wrap.is-desktop .mf-az-index {
+  position: static;
+  flex: none;
+  max-height: clamp(300px, 56vh, 620px);
+}
+
+/* Right-click menu on library cards (desktop). */
+.mf-ctx-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 140;
+}
+.mf-ctx-menu {
+  position: fixed;
+  z-index: 141;
+  min-width: 224px;
+  max-width: 276px;
+  padding: 6px;
+  border: 1px solid var(--mf-line-2);
+  border-radius: 12px;
+  background: var(--mf-panel);
+  box-shadow: var(--mf-shadow);
+}
+.mf-ctx-title {
+  padding: 6px 10px 7px;
+  overflow: hidden;
+  color: var(--mf-text-3);
+  font-size: 11px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mf-ctx-menu button {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  text-align: left;
+  transition: background 140ms ease;
+}
+.mf-ctx-menu .mf-ctx-danger { color: #f87171; }
+.mf-ctx-menu .mf-ctx-danger:hover { background: rgba(248, 113, 113, 0.12); }
+.mf-ctx-note {
+  display: block;
+  padding: 5px 10px 4px;
+  color: var(--mf-text-4);
+  font-size: 10px;
+}
+
 .mf-series-hero {
   position: relative;
   display: grid;

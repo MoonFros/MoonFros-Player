@@ -872,6 +872,23 @@ fn is_video_path_rejects_text() {
 }
 
 #[test]
+fn is_video_path_is_a_strict_video_whitelist() {
+    for good in [
+        "Film.MKV", "film.mp4", "clip.webm", "show.m2ts", "movie.avi",
+        "raw.h265", "stream.vp9", "capture.wtv",
+    ] {
+        assert!(is_video_path(std::path::Path::new(good)), "{good}");
+    }
+    for bad in [
+        "song.mp3", "song.flac", "song.mp2", "song.m4a", "subs.srt", "subs.ass",
+        "poster.jpg", "cover.png", "app.exe", "lib.dll", "bundle.zip",
+        "bundle.rar", "bundle.7z", "data.dat", "script.ps", "notes.txt",
+    ] {
+        assert!(!is_video_path(std::path::Path::new(bad)), "{bad}");
+    }
+}
+
+#[test]
 fn path_parent_alone_does_not_make_an_episode() {
     let m = parse_path("Movies/Movie 2.mkv");
     assert!(m.is_movie());

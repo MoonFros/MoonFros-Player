@@ -35,27 +35,17 @@ use tauri::Manager;
 #[cfg(desktop)]
 use tauri::Emitter;
 
-/// Video files the app knows how to open from the shell or a file manager.
-const VIDEO_EXTENSIONS: &[&str] = &[
-    "mkv", "mp4", "m4v", "avi", "mov", "webm", "wmv", "flv", "mpg", "mpeg",
-    "ts", "m2ts", "mts", "ogv", "3gp", "3g2", "f4v", "vob", "ogm", "rmvb",
-    "divx", "asf", "rm", "ram", "nsv", "nuv", "dat", "m2v", "mp2", "mpe",
-    "mpv", "m2p", "ps", "ts", "m2t", "m2ts", "mts", "dvr-ms", "wtv", "divx",
-    "xvid", "h264", "h265", "hevc", "vp8", "vp9", "av1",
-];
-
 /// The video passed on the command line when the app started, until the screen
 /// asks for it.
 static STARTUP_FILE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
-/// The first argument that is a video file on disk.
+/// The first argument that is a video file on disk. Uses the same strict
+/// whitelist as library scans (`moonfros_core::parser::is_video_path`), so a
+/// subtitle, audio track, executable or archive is never opened as a video.
 fn video_from_args(args: impl Iterator<Item = String>) -> Option<String> {
     args.skip(1).find(|arg| {
-        let lower = arg.to_ascii_lowercase();
-        let known = VIDEO_EXTENSIONS
-            .iter()
-            .any(|ext| lower.ends_with(&format!(".{ext}")));
-        known && std::path::Path::new(arg).is_file()
+        moonfros_core::parser::is_video_path(std::path::Path::new(arg))
+            && std::path::Path::new(arg).is_file()
     })
 }
 
@@ -173,6 +163,16 @@ pub fn run() {
     #[cfg(mobile)]
     let builder = builder.plugin(mobile_media::init());
     builder
+        .on_window_event(|window, event| {
+            #[cfg(windows)]
+            if window.label() == "main" && matches!(event, tauri::WindowEvent::Focused(true)) {
+                // Re-park the native video popup right behind this window before
+                // anything else can be seen through the transparent player page.
+                player::surface_refresh();
+            }
+            #[cfg(not(windows))]
+            let _ = (window, event);
+        })
         .setup(|app| {
             // A phone has no `%APPDATA%`: take the folder Tauri gives the app.
             #[cfg(mobile)]

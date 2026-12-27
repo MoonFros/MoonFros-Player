@@ -220,6 +220,47 @@ html.mfp-underlay #root {
   flex: none;
 }
 
+.mfp-root:not(.is-mobile) .mfp-top-right {
+  gap: 10px;
+}
+
+/* Playback tools and desktop app-window buttons are separate groups so the
+   minimize / maximize / close buttons cannot be mistaken for player actions. */
+.mfp-playback-tools {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 13px;
+  background: rgba(7, 10, 18, 0.34);
+}
+
+.mfp-app-controls {
+  display: flex;
+  align-items: center;
+  padding-left: 10px;
+  border-left: 1px solid rgba(255, 255, 255, 0.18);
+}
+
+.mfp-app-controls .mf-win-controls {
+  margin-left: 0;
+}
+
+.mfp-app-controls .mf-win-controls button {
+  color: var(--mfp-ink-2);
+}
+
+.mfp-app-controls .mf-win-controls button:hover {
+  background: rgba(255, 255, 255, 0.13);
+  color: #fff;
+}
+
+.mfp-app-controls .mf-win-controls .mf-win-close:hover {
+  background: #e81123;
+  color: #fff;
+}
+
 .mfp-speed-pill {
   height: 26px;
   padding: 0 9px;
